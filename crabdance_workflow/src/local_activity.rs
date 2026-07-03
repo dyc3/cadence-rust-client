@@ -119,6 +119,24 @@ pub fn decode_local_activity_marker(
     serde_json::from_slice(bytes)
 }
 
+/// Decode local activity marker data through the configured [`DataConverter`].
+///
+/// Symmetric with [`encode_local_activity_marker`], which routes the whole
+/// marker struct through the converter (since #99): a custom converter that
+/// framed the marker on record is honoured on replay. Falls back to lenient
+/// plain JSON ([`decode_local_activity_marker`]) when the converter cannot read
+/// the bytes, so default-converter histories recorded before #99 (no trailing
+/// newline) still replay.
+pub fn decode_local_activity_marker_with(
+    converter: &dyn DataConverter,
+    bytes: &[u8],
+) -> Result<LocalActivityMarkerData, EncodingError> {
+    match converter.decode::<LocalActivityMarkerData>(bytes) {
+        Ok(marker) => Ok(marker),
+        Err(primary) => decode_local_activity_marker(bytes).map_err(|_| primary),
+    }
+}
+
 /// Convert marker data to a result for returning to workflow
 pub fn marker_data_to_result(
     data: LocalActivityMarkerData,
@@ -265,6 +283,40 @@ mod tests {
         let mut expected = serde_json::to_vec(&marker).unwrap();
         expected.push(b'\n');
         assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn test_decode_marker_with_custom_converter_round_trip() {
+        let converter = CountingConverter::default();
+        let marker =
+            LocalActivityMarkerData::success("a".to_string(), "T".to_string(), b"r".to_vec(), 3, 1);
+
+        // Encode with the custom converter (sentinel-framed, not plain JSON)...
+        let encoded = encode_local_activity_marker(&converter, &marker).expect("encode");
+        assert_eq!(encoded.first(), Some(&0xFEu8));
+        // ...and the symmetric converter-aware decode reads it back.
+        let decoded = decode_local_activity_marker_with(&converter, &encoded).expect("decode");
+
+        assert_eq!(decoded.activity_id, marker.activity_id);
+        assert_eq!(decoded.activity_type, marker.activity_type);
+        assert_eq!(decoded.result_json, marker.result_json);
+        assert_eq!(decoded.replay_time, marker.replay_time);
+        assert_eq!(decoded.attempt, marker.attempt);
+    }
+
+    #[test]
+    fn test_decode_marker_with_custom_converter_falls_back_to_plain_json() {
+        // A marker recorded by the default converter (or an older client without
+        // the trailing newline) must still decode when a custom converter is
+        // configured on replay.
+        let marker =
+            LocalActivityMarkerData::success("a".to_string(), "T".to_string(), b"r".to_vec(), 0, 0);
+        let plain = serde_json::to_vec(&marker).unwrap(); // no trailing newline
+
+        let decoded = decode_local_activity_marker_with(&CountingConverter::default(), &plain)
+            .expect("decode");
+        assert_eq!(decoded.activity_id, marker.activity_id);
+        assert_eq!(decoded.result_json, marker.result_json);
     }
 
     #[test]

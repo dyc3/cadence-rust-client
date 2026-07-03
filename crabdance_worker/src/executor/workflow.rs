@@ -1137,7 +1137,11 @@ impl WorkflowExecutor {
             let execution = cached.execution.lock().unwrap();
             (execution.engine.clone(), true)
         } else {
-            let engine = ReplayEngine::new();
+            let mut engine = ReplayEngine::new();
+            // Decode marker details through the same converter that encoded them
+            // (#99), keeping replay decode symmetric for custom converters (#105).
+            // The cached engine keeps this converter across sticky decision tasks.
+            engine.set_converter(self.data_converter.clone());
             (Arc::new(Mutex::new(engine)), false)
         };
 

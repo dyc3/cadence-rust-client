@@ -466,6 +466,7 @@ dependencies = [
  "crabdance_workflow",
  "dashmap",
  "dyn-clone",
+ "erased-serde",
  "futures",
  "metrics",
  "opentelemetry",
