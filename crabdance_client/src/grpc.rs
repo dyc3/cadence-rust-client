@@ -117,10 +117,10 @@ fn serialize_feature_flags(feature_flags: FeatureFlags) -> String {
 /// features. The header names and values match those sent by the Go client
 /// (`internal/internal_utils.go`).
 ///
-/// The interceptor sets a short default `grpc-timeout` ([`DEFAULT_RPC_TIMEOUT_HEADER`])
+/// The interceptor sets a short default `grpc-timeout` (`DEFAULT_RPC_TIMEOUT_HEADER`)
 /// for unary calls, but leaves an already-present `grpc-timeout` untouched. This
-/// lets long-poll call sites pre-set the longer [`LONG_POLL_TIMEOUT_HEADER`] via
-/// [`long_poll_request`] and be exempted from the unary default.
+/// lets long-poll call sites pre-set the longer `LONG_POLL_TIMEOUT_HEADER` via
+/// `long_poll_request` and be exempted from the unary default.
 #[derive(Clone)]
 pub struct CadenceHeadersInterceptor {
     feature_flags_header: MetadataValue<Ascii>,

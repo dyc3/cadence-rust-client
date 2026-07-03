@@ -2,7 +2,7 @@
 //! reproduces the same sequence of commands (decisions).
 //!
 //! This is the workflow-code determinism gate. It builds on the in-memory
-//! [`WorkflowDriver`](crabdance_workflow::WorkflowDriver): a [`ReplayResolver`]
+//! [`WorkflowDriver`], where a `ReplayResolver`
 //! resolves activity/child-workflow commands from recorded results, deterministic
 //! markers (side effects, versions) are seeded into the context's replay caches, and
 //! timers auto-fire on the mock clock. Running the workflow in replay mode must emit

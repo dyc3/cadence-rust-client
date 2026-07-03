@@ -85,7 +85,7 @@ pub enum QueryConsistencyLevel {
 pub struct ActivityOptions {
     /// The task list where the activity should be scheduled. Workers poll from task lists to pick up work. Empty string uses the default task list (same as the workflow's task list).
     pub task_list: String,
-    /// The total end-to-end timeout for the entire activity lifecycle, from when it's scheduled until it completes. If zero, defaults to the sum of [`self.schedule_to_start_timeout`] and [`self.start_to_close_timeout`].
+    /// The total end-to-end timeout for the entire activity lifecycle, from when it's scheduled until it completes. If zero, defaults to the sum of `schedule_to_start_timeout` and `start_to_close_timeout`.
     pub schedule_to_close_timeout: Duration,
     /// Maximum time the activity can wait in the queue before a worker picks it up. If exceeded, the activity is marked as timed out.
     pub schedule_to_start_timeout: Duration,

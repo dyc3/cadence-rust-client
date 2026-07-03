@@ -4,7 +4,7 @@
 //! Unlike the now-removed legacy `TestWorkflowContext` mimic (which reimplemented a
 //! parallel context and so could not test the workflows you actually deploy), this environment
 //! runs the genuine [`WorkflowContext`]/dispatcher via the in-memory
-//! [`WorkflowDriver`](crabdance_workflow::WorkflowDriver). It resolves activities by
+//! [`WorkflowDriver`]. It resolves activities by
 //! running real closures or mocked values, auto-fires timers on a mock clock, and
 //! supports signals, versions, side effects and child workflows in-test.
 //!

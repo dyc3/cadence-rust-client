@@ -247,7 +247,7 @@ impl ActivityTaskHandler {
     }
 
     /// Handle an activity task. Owns the lifecycle: emit `started`, run the activity
-    /// to an [`ActivityDisposition`], then report that disposition once.
+    /// to an `ActivityDisposition`, then report that disposition once.
     pub async fn handle(
         &self,
         task: PollForActivityTaskResponse,

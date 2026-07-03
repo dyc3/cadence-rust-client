@@ -275,12 +275,12 @@ impl PollerManager {
         self.activity_rate_limiter = Arc::new(RateLimiter::new(activity_per_second));
     }
 
-    /// Attach a decision-poller auto-scaler. Its control loop is started in [`start`].
+    /// Attach a decision-poller auto-scaler. Its control loop is started in [`Self::start`].
     pub fn set_decision_scaler(&mut self, scaler: Arc<PollerAutoScaler>) {
         self.decision_scaler = Some(scaler);
     }
 
-    /// Attach an activity-poller auto-scaler. Its control loop is started in [`start`].
+    /// Attach an activity-poller auto-scaler. Its control loop is started in [`Self::start`].
     pub fn set_activity_scaler(&mut self, scaler: Arc<PollerAutoScaler>) {
         self.activity_scaler = Some(scaler);
     }
