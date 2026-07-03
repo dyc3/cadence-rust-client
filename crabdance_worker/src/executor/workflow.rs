@@ -1150,32 +1150,64 @@ impl WorkflowExecutor {
             .unwrap_or_else(chrono::Utc::now)
         };
 
-        // Carry the run's memo and search attributes forward from the
-        // `WorkflowExecutionStarted` event so the workflow info mirrors Go's
-        // `workflowInfo`. Continue-as-new inherits these when its options omit
-        // them. Empty maps normalize to `None` so nothing spurious is emitted.
-        let (started_memo, started_search_attributes) = match events
-            .first()
-            .and_then(|event| event.attributes.as_ref())
-        {
+        // Carry the run's identity forward from the `WorkflowExecutionStarted`
+        // event so the workflow info mirrors Go's `workflowInfo` (populated in
+        // `createWorkflowContext`). The worker replays the full history against a
+        // fresh engine every decision task, so `events.first()` is the started
+        // event; when it is somehow absent we retain conservative defaults.
+        // Empty memo / search-attribute maps normalize to `None` so nothing
+        // spurious is emitted; continue-as-new inherits memo/search-attributes
+        // when its options omit them.
+        let started_attrs = match events.first().and_then(|event| event.attributes.as_ref()) {
             Some(
                 crabdance_proto::shared::EventAttributes::WorkflowExecutionStartedEventAttributes(
                     attrs,
                 ),
-            ) => (
-                attrs
-                    .memo
-                    .as_ref()
-                    .map(|memo| memo.fields.clone())
-                    .filter(|fields| !fields.is_empty()),
-                attrs
-                    .search_attributes
-                    .as_ref()
-                    .map(|sa| sa.indexed_fields.clone())
-                    .filter(|fields| !fields.is_empty()),
-            ),
-            _ => (None, None),
+            ) => Some(attrs.as_ref()),
+            _ => None,
         };
+
+        let started_memo = started_attrs.and_then(|attrs| {
+            attrs
+                .memo
+                .as_ref()
+                .map(|memo| memo.fields.clone())
+                .filter(|fields| !fields.is_empty())
+        });
+        let started_search_attributes = started_attrs.and_then(|attrs| {
+            attrs
+                .search_attributes
+                .as_ref()
+                .map(|sa| sa.indexed_fields.clone())
+                .filter(|fields| !fields.is_empty())
+        });
+
+        // Go takes these straight from the started event's getters, which yield
+        // 0 / "" / nil when the field is unset; a non-positive timeout maps to a
+        // zero `Duration`. When the started event is missing entirely we keep the
+        // historical fallback values.
+        let execution_start_to_close_timeout = started_attrs
+            .map(|attrs| {
+                Duration::from_secs(attrs.execution_start_to_close_timeout_seconds.max(0) as u64)
+            })
+            .unwrap_or_else(|| Duration::from_secs(3600));
+        let task_start_to_close_timeout = started_attrs
+            .map(|attrs| {
+                Duration::from_secs(attrs.task_start_to_close_timeout_seconds.max(0) as u64)
+            })
+            .unwrap_or_else(|| Duration::from_secs(10));
+        let attempt = started_attrs.map(|attrs| attrs.attempt).unwrap_or(1);
+        let continued_execution_run_id =
+            started_attrs.and_then(|attrs| attrs.continued_execution_run_id.clone());
+        let parent_workflow_execution = started_attrs.and_then(|attrs| {
+            attrs
+                .parent_workflow_execution
+                .as_ref()
+                .map(|exec| crabdance_core::WorkflowExecution {
+                    workflow_id: exec.workflow_id.clone(),
+                    run_id: exec.run_id.clone(),
+                })
+        });
 
         let workflow_info = WorkflowInfo {
             workflow_execution: crabdance_core::WorkflowExecution {
@@ -1187,11 +1219,11 @@ impl WorkflowExecutor {
             },
             task_list: self.task_list.clone(),
             start_time,
-            execution_start_to_close_timeout: Duration::from_secs(3600),
-            task_start_to_close_timeout: Duration::from_secs(10),
-            attempt: 1,
-            continued_execution_run_id: None,
-            parent_workflow_execution: None,
+            execution_start_to_close_timeout,
+            task_start_to_close_timeout,
+            attempt,
+            continued_execution_run_id,
+            parent_workflow_execution,
             cron_schedule: None,
             memo: started_memo,
             search_attributes: started_search_attributes,
@@ -1774,6 +1806,110 @@ mod tests {
                 Ok(nanos.to_le_bytes().to_vec())
             })
         }
+    }
+
+    /// Serializes the fields of `workflow_info()` that issue #93 sources from the
+    /// started event, so a test can assert they flow through unchanged.
+    #[derive(Clone)]
+    struct InfoWorkflow;
+
+    impl Workflow for InfoWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let info = ctx.workflow_info();
+                let parent = info
+                    .parent_workflow_execution
+                    .as_ref()
+                    .map(|p| (p.workflow_id.clone(), p.run_id.clone()));
+                let snapshot = serde_json::json!({
+                    "execution_timeout_secs": info.execution_start_to_close_timeout.as_secs(),
+                    "task_timeout_secs": info.task_start_to_close_timeout.as_secs(),
+                    "attempt": info.attempt,
+                    "continued_run_id": info.continued_execution_run_id,
+                    "parent": parent,
+                });
+                Ok(serde_json::to_vec(&snapshot).unwrap())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_workflow_info_populated_from_started_event() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("InfoWorkflow", Box::new(InfoWorkflow));
+        let executor = make_executor(registry, WorkerOptions::default());
+
+        let ts = 1_000_000_000_000i64;
+        // A started event carrying non-default timeouts, a non-1 attempt, a
+        // continued-execution run id, and a parent execution — the exact fields
+        // #93 says must flow into `WorkflowInfo` instead of being hardcoded.
+        let started = HistoryEvent {
+            event_id: 1,
+            event_type: EventType::WorkflowExecutionStarted,
+            attributes: Some(EventAttributes::WorkflowExecutionStartedEventAttributes(
+                Box::new(WorkflowExecutionStartedEventAttributes {
+                    workflow_type: Some(WorkflowType {
+                        name: "InfoWorkflow".to_string(),
+                    }),
+                    parent_workflow_execution: Some(WorkflowExecution {
+                        workflow_id: "parent-wf".to_string(),
+                        run_id: "parent-run".to_string(),
+                    }),
+                    task_list: Some(crabdance_proto::shared::TaskList {
+                        name: "test-list".to_string(),
+                        kind: crabdance_proto::shared::TaskListKind::Normal,
+                    }),
+                    input: vec![],
+                    execution_start_to_close_timeout_seconds: 42,
+                    task_start_to_close_timeout_seconds: 7,
+                    identity: "test-identity".to_string(),
+                    continued_execution_run_id: Some("prev-run".to_string()),
+                    initiator: None,
+                    continued_failure_details: None,
+                    last_completion_result: None,
+                    original_execution_run_id: None,
+                    first_execution_run_id: None,
+                    retry_policy: None,
+                    attempt: 3,
+                    expiration_timestamp: None,
+                    cron_schedule: None,
+                    first_decision_task_backoff_seconds: 0,
+                    memo: None,
+                    search_attributes: None,
+                }),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        };
+
+        let events = vec![started, decision_scheduled(2, ts), decision_started(3, ts)];
+        let task = decision_task("info-wf", "info-run", "InfoWorkflow", events, 0, 3);
+
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        assert_eq!(decisions.len(), 1);
+        let attr = match &decisions[0].attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::CompleteWorkflowExecutionDecisionAttributes(
+                    attr,
+                ),
+            ) => attr,
+            other => panic!("expected CompleteWorkflowExecution, got {other:?}"),
+        };
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(attr.result.as_ref().unwrap()).unwrap();
+
+        assert_eq!(snapshot["execution_timeout_secs"], 42);
+        assert_eq!(snapshot["task_timeout_secs"], 7);
+        assert_eq!(snapshot["attempt"], 3);
+        assert_eq!(snapshot["continued_run_id"], "prev-run");
+        assert_eq!(snapshot["parent"][0], "parent-wf");
+        assert_eq!(snapshot["parent"][1], "parent-run");
     }
 
     #[tokio::test]
