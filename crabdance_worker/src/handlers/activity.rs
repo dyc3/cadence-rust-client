@@ -498,9 +498,16 @@ impl ActivityTaskHandler {
             // records `ActivityTaskCanceled`. Preserve the activity's last-reported
             // heartbeat details as the cancel details — this also covers cancels
             // delivered via the heartbeat response (which flip `is_cancelled`).
-            Err(ActivityError::Cancelled) => {
+            Err(ActivityError::Cancelled { details }) => {
                 tracing::info!(activity_type, "activity cancelled");
-                let details = cancel_details.lock().await.clone();
+                // An activity that returned explicit cancel details (Go's
+                // `NewCanceledError(details)`) wins; otherwise fall back to the
+                // last-reported heartbeat details (covers cancels delivered via the
+                // heartbeat response, which flip `is_cancelled`).
+                let details = match details {
+                    Some(d) => Some(d),
+                    None => cancel_details.lock().await.clone(),
+                };
                 ActivityDisposition::Canceled { details }
             }
             Err(err) => {
@@ -670,7 +677,7 @@ mod tests {
         assert!(msg.contains("kaboom"));
 
         // Cancellation: cadenceInternal:Canceled, no details.
-        let (reason, details) = activity_failure_reason(&ActivityError::Cancelled);
+        let (reason, details) = activity_failure_reason(&ActivityError::cancelled());
         assert_eq!(reason, ERR_REASON_CANCELED);
         assert!(details.is_none());
 
@@ -1012,7 +1019,7 @@ mod tests {
                         > + Send,
                 >,
             > {
-                Box::pin(async { Err(ActivityError::Cancelled) })
+                Box::pin(async { Err(ActivityError::cancelled()) })
             }
         }
 

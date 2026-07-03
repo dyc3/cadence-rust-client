@@ -996,7 +996,7 @@ mod tests {
         assert!(generic.is_workflow_error());
         assert!(!generic.is_cancelled());
 
-        let cancelled: DefaultWorkflowError = WorkflowError::Cancelled;
+        let cancelled: DefaultWorkflowError = WorkflowError::cancelled();
         assert!(cancelled.is_cancelled());
         assert!(!cancelled.is_workflow_error());
 

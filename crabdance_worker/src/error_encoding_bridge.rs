@@ -58,7 +58,9 @@ pub fn activity_error_to_cadence(err: &ActivityError) -> CadenceError {
             Vec::new(),
             Vec::new(),
         )),
-        ActivityError::Cancelled => CadenceError::Canceled(CanceledError::new(Vec::new())),
+        ActivityError::Cancelled { details } => {
+            CadenceError::Canceled(CanceledError::new(details.clone().unwrap_or_default()))
+        }
         ActivityError::ExecutionFailed(e)
         | ActivityError::Retryable(e)
         | ActivityError::NonRetryable(e)
@@ -82,7 +84,12 @@ pub fn reconstruct_activity_error(reason: &str, details: &[u8]) -> ActivityError
         CadenceError::Timeout(err) => {
             ActivityError::Timeout(core_to_proto_timeout(err.timeout_type()))
         }
-        CadenceError::Canceled(_) => ActivityError::Cancelled,
+        CadenceError::Canceled(err) => {
+            let bytes = err.details();
+            ActivityError::Cancelled {
+                details: (!bytes.is_empty()).then(|| bytes.to_vec()),
+            }
+        }
         CadenceError::Panic(err) => ActivityError::Panic(crabdance_workflow::future::boxed_error(
             err.message().to_string(),
         )),
@@ -109,7 +116,9 @@ pub fn workflow_failure_reason_details(err: &WorkflowError) -> (String, Vec<u8>)
         WorkflowError::Panic(msg) => {
             CadenceError::Panic(PanicError::new(msg.clone(), String::new()))
         }
-        WorkflowError::Cancelled => CadenceError::Canceled(CanceledError::new(Vec::new())),
+        WorkflowError::Cancelled { details } => {
+            CadenceError::Canceled(CanceledError::new(details.clone().unwrap_or_default()))
+        }
         other => CadenceError::Generic(GenericError::new(other.to_string())),
     };
     crabdance_core::encode_error_details(&cadence_error)
@@ -188,6 +197,53 @@ mod tests {
         let (msg, st) = crabdance_core::decode_panic_details(&details);
         assert!(msg.contains("kaboom"));
         assert_eq!(st, "");
+    }
+
+    #[test]
+    fn test_activity_cancelled_details_round_trip() {
+        // A cancellation carrying details must survive the encode/reconstruct
+        // round-trip (Go's NewCanceledError(details)).
+        let err = ActivityError::Cancelled {
+            details: Some(vec![9, 8, 7]),
+        };
+        let cadence = activity_error_to_cadence(&err);
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        assert_eq!(reason, crabdance_core::ERR_REASON_CANCELED);
+        match reconstruct_activity_error(&reason, &details) {
+            ActivityError::Cancelled { details: Some(got) } => assert_eq!(got, vec![9, 8, 7]),
+            other => panic!("expected cancelled with details, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_activity_cancelled_without_details_round_trips_to_none() {
+        // A bare cancellation encodes to empty details and reconstructs back to
+        // `None` (empty and absent are indistinguishable on the wire).
+        let err = ActivityError::cancelled();
+        let cadence = activity_error_to_cadence(&err);
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        assert_eq!(reason, crabdance_core::ERR_REASON_CANCELED);
+        assert!(details.is_empty());
+        match reconstruct_activity_error(&reason, &details) {
+            ActivityError::Cancelled { details: None } => {}
+            other => panic!("expected cancelled with no details, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_workflow_cancelled_details_encode_go_scheme() {
+        // The workflow-failure encoder carries cancel details through the
+        // Go-scheme (reason, details) pair symmetrically with the activity path.
+        let err: WorkflowError = WorkflowError::Cancelled {
+            details: Some(vec![1, 2, 3]),
+        };
+        let (reason, details) = workflow_failure_reason_details(&err);
+        assert_eq!(reason, crabdance_core::ERR_REASON_CANCELED);
+        assert_eq!(details, vec![1, 2, 3]);
+        // And a detail-less cancellation encodes to empty details.
+        let (reason, details) = workflow_failure_reason_details(&WorkflowError::cancelled());
+        assert_eq!(reason, crabdance_core::ERR_REASON_CANCELED);
+        assert!(details.is_empty());
     }
 
     #[test]

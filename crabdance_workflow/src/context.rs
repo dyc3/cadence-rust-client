@@ -1760,7 +1760,7 @@ impl Future for CancellableTimer {
             Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
             // During replay of a cancelled timer, the recorded result is a
             // cancellation rather than a firing.
-            Poll::Ready(Err(WorkflowError::Cancelled)) => Poll::Ready(Err(TimerCanceled)),
+            Poll::Ready(Err(WorkflowError::Cancelled { .. })) => Poll::Ready(Err(TimerCanceled)),
             // Any other resolution is treated as the timer completing.
             Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
             Poll::Pending => {
@@ -1868,7 +1868,7 @@ impl Future for CancellableActivity {
                 // a cancel request resolves the future immediately as cancelled; with
                 // `true`, we keep waiting for the activity's terminal event.
                 if !self.wait_for_cancellation && self.handle.canceled.load(Ordering::SeqCst) {
-                    Poll::Ready(Err(WorkflowError::Cancelled))
+                    Poll::Ready(Err(WorkflowError::cancelled()))
                 } else {
                     Poll::Pending
                 }

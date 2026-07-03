@@ -117,8 +117,11 @@ where
     CancelFailed(E),
     #[error("Continue as new")]
     ContinueAsNew,
+    /// The workflow (or an awaited timer/activity/child it owns) was cancelled.
+    /// `details` carries the opaque cancel payload recorded by the server (Go's
+    /// `CanceledError` details); `None` means no details were supplied.
     #[error("Workflow cancelled")]
-    Cancelled,
+    Cancelled { details: Option<Vec<u8>> },
     #[error("Generic error: {0}")]
     Generic(E),
 }
@@ -179,8 +182,18 @@ where
     pub fn is_workflow_error(&self) -> bool {
         !matches!(
             self,
-            WorkflowError::Cancelled | WorkflowError::ContinueAsNew
+            WorkflowError::Cancelled { .. } | WorkflowError::ContinueAsNew
         )
+    }
+
+    /// Construct a cancellation carrying no details.
+    pub fn cancelled() -> Self {
+        WorkflowError::Cancelled { details: None }
+    }
+
+    /// Construct a cancellation carrying the given opaque cancel `details`.
+    pub fn cancelled_with_details(details: Option<Vec<u8>>) -> Self {
+        WorkflowError::Cancelled { details }
     }
 
     /// Whether this is a cancellation (Go's `IsCanceledError`).
@@ -188,7 +201,7 @@ where
     /// Only `Cancelled` counts — `CancelFailed` means a cancel *request* failed and is
     /// a genuine workflow error, so it is excluded.
     pub fn is_cancelled(&self) -> bool {
-        matches!(self, WorkflowError::Cancelled)
+        matches!(self, WorkflowError::Cancelled { .. })
     }
 
     /// Whether this is a continue-as-new signal (Go's `IsContinueAsNewError`).
@@ -228,8 +241,12 @@ where
     /// which is reserved for SDK-internal reasons (panic/generic/canceled/timeout).
     #[error("Custom activity error: {reason}")]
     Custom { reason: String, details: Vec<u8> },
+    /// The activity was cancelled. `details` carries the opaque cancel payload
+    /// (the server's `ActivityTaskCanceled` details, or an explicit
+    /// `NewCanceledError(details)` from the activity); `None` means none were
+    /// supplied.
     #[error("Activity cancelled")]
-    Cancelled,
+    Cancelled { details: Option<Vec<u8>> },
     #[error("Activity timed out: {0:?}")]
     Timeout(ProtoTimeoutType),
     /// Not an error: the activity will be completed asynchronously (out of band) via
@@ -256,6 +273,21 @@ where
     /// Whether this is the result-pending sentinel (async completion requested).
     pub fn is_result_pending(&self) -> bool {
         matches!(self, ActivityError::ResultPending)
+    }
+
+    /// Construct a cancellation carrying no details.
+    pub fn cancelled() -> Self {
+        Self::Cancelled { details: None }
+    }
+
+    /// Construct a cancellation carrying the given opaque cancel `details`.
+    pub fn cancelled_with_details(details: Option<Vec<u8>>) -> Self {
+        Self::Cancelled { details }
+    }
+
+    /// Whether this is a cancellation (Go's `IsCanceledError`).
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, ActivityError::Cancelled { .. })
     }
 }
 

@@ -279,7 +279,7 @@ fn should_retry(error: &ActivityError, retry_policy: &Option<RetryPolicy>, attem
             debug!("error is explicitly non-retryable");
             false
         }
-        ActivityError::Cancelled => {
+        ActivityError::Cancelled { .. } => {
             debug!("activity was cancelled, not retrying");
             false
         }

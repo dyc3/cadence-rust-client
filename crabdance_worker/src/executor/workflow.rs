@@ -88,10 +88,10 @@ fn activity_error_to_failure_info(error: &crate::registry::ActivityError) -> Act
             details: None,
             retryable: true,
         },
-        ActivityError::Cancelled => ActivityFailureInfo {
+        ActivityError::Cancelled { details } => ActivityFailureInfo {
             failure_type: ActivityFailureType::Cancelled,
             message: "Activity cancelled".to_string(),
-            details: None,
+            details: details.clone(),
             retryable: false,
         },
         // Result-pending is an async-completion signal handled at the activity-task
@@ -465,8 +465,8 @@ impl CommandSink for ReplayCommandSink {
                             // A cancelled activity (recorded ActivityTaskCanceled) resolves
                             // as WorkflowError::Cancelled, so a CancellableActivity future
                             // observes cancellation rather than a generic failure.
-                            Err(crate::registry::ActivityError::Cancelled) => {
-                                Err(WorkflowError::Cancelled)
+                            Err(crate::registry::ActivityError::Cancelled { details }) => {
+                                Err(WorkflowError::Cancelled { details })
                             }
                             Err(e) => Err(WorkflowError::ActivityFailed(
                                 activity_error_to_failure_info(&e),
@@ -533,7 +533,7 @@ impl CommandSink for ReplayCommandSink {
                         // the `CancellableTimer` future observes the cancellation.
                         return match result {
                             Ok(_) => Ok(Vec::new()),
-                            Err(_) => Err(WorkflowError::Cancelled),
+                            Err(_) => Err(WorkflowError::cancelled()),
                         };
                     }
 
@@ -613,6 +613,13 @@ impl CommandSink for ReplayCommandSink {
                     if let Some(result) = already_completed {
                         return match result {
                             Ok(data) => Ok(data),
+                            // A cancelled child workflow (recorded
+                            // ChildWorkflowExecutionCanceled) resolves as
+                            // WorkflowError::Cancelled with its details, mirroring
+                            // the activity arm, rather than a generic failure.
+                            Err(crate::registry::ActivityError::Cancelled { details }) => {
+                                Err(WorkflowError::Cancelled { details })
+                            }
                             Err(e) => Err(WorkflowError::child_workflow_failed(e.to_string())),
                         };
                     }
