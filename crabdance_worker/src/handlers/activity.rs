@@ -8,8 +8,8 @@ use tokio::sync::{broadcast, oneshot, Mutex};
 use tracing::{error, info, warn};
 
 use crabdance_core::{
-    CadenceError, ContextPropagator, DataConverter, InterceptorChain, InterceptorContext,
-    JsonDataConverter, Operation, Outcome, TransportError,
+    CadenceError, CanceledError, ContextPropagator, DataConverter, InterceptorChain,
+    InterceptorContext, JsonDataConverter, Operation, Outcome, TransportError,
 };
 use crabdance_proto::workflow_service::*;
 
@@ -53,6 +53,7 @@ impl crabdance_activity::ActivityRuntime for ActivityRuntimeImpl {
 /// and the interceptor `after`-hook are all derived from this in one place
 /// ([`ActivityTaskHandler::report_disposition`]), so the started/terminal balance
 /// can't drift per exit path.
+#[derive(Debug)]
 enum ActivityDisposition {
     /// The activity completed with this result payload.
     Completed(Vec<u8>),
@@ -62,6 +63,11 @@ enum ActivityDisposition {
         details: Option<Vec<u8>>,
         error: CadenceError,
     },
+    /// The activity ended cancelled; `details` go to the server via
+    /// `RespondActivityTaskCanceled` so history records `ActivityTaskCanceled` (not
+    /// `ActivityTaskFailed`). Mirrors Go's `convertActivityResultToRespondRequest`
+    /// branch for `*CanceledError` / `context.Canceled`.
+    Canceled { details: Option<Vec<u8>> },
     /// Async/external completion requested — **non-terminal on this worker**: no
     /// response, no terminal metric, no `after`-hook. The result arrives later via
     /// `Client::complete_activity[_by_id]`.
@@ -367,6 +373,10 @@ impl ActivityTaskHandler {
 
         // Create synchronization primitives
         let heartbeat_details = Arc::new(Mutex::new(None));
+        // Kept so a cancelled outcome can echo the activity's last-reported heartbeat
+        // details as the cancel details (the `heartbeat_details` handle itself is moved
+        // into the heartbeat manager below).
+        let cancel_details = heartbeat_details.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (server_cancel_tx, mut server_cancel_rx) = broadcast::channel(1);
 
@@ -495,6 +505,15 @@ impl ActivityTaskHandler {
             Ok(output) => ActivityDisposition::Completed(output),
             // Async completion: the activity asked not to be auto-responded.
             Err(err) if err.is_result_pending() => ActivityDisposition::Pending,
+            // Cancellation is reported to the server as canceled (not failed), so history
+            // records `ActivityTaskCanceled`. Preserve the activity's last-reported
+            // heartbeat details as the cancel details — this also covers cancels
+            // delivered via the heartbeat response (which flip `is_cancelled`).
+            Err(ActivityError::Cancelled) => {
+                tracing::info!(activity_type, "activity cancelled");
+                let details = cancel_details.lock().await.clone();
+                ActivityDisposition::Canceled { details }
+            }
             Err(err) => {
                 tracing::error!(activity_type, ?err, "activity failed");
                 let (reason, details) = activity_failure_reason(&err);
@@ -574,6 +593,19 @@ impl ActivityTaskHandler {
                     })
                     .await?;
                 Err(error)
+            }
+            ActivityDisposition::Canceled { details } => {
+                info!(activity_type, "sending activity canceled response");
+                self.service
+                    .respond_activity_task_canceled(RespondActivityTaskCanceledRequest {
+                        task_token: task.task_token.clone(),
+                        details: details.clone(),
+                        identity: self.identity.clone(),
+                    })
+                    .await?;
+                Err(CadenceError::Canceled(CanceledError::new(
+                    details.unwrap_or_default(),
+                )))
             }
             ActivityDisposition::Pending => unreachable!("pending handled above"),
         }
@@ -674,5 +706,344 @@ mod tests {
         let (reason, details) = activity_failure_reason(&ActivityError::ResultPending);
         assert_eq!(reason, "ResultPending");
         assert!(details.is_none());
+    }
+
+    /// The activity terminal response the worker sent to the server, captured by
+    /// [`RecordingService`] so tests can assert the *kind* (completed / failed /
+    /// canceled) rather than just the payload.
+    #[derive(Debug, Clone, PartialEq)]
+    enum RecordedResponse {
+        Completed { result: Option<Vec<u8>> },
+        Failed { details: Option<Vec<u8>> },
+        Canceled { details: Option<Vec<u8>> },
+    }
+
+    /// A [`WorkflowService`] test double that records the activity terminal response.
+    /// Only the activity-response RPCs are meaningful; every other method is
+    /// `unimplemented!` because the activity handler never calls them here.
+    #[derive(Default)]
+    struct RecordingService {
+        last: std::sync::Mutex<Option<RecordedResponse>>,
+    }
+
+    impl RecordingService {
+        fn recorded(&self) -> Option<RecordedResponse> {
+            self.last.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkflowService for RecordingService {
+        type Error = TransportError;
+
+        async fn respond_activity_task_completed(
+            &self,
+            request: RespondActivityTaskCompletedRequest,
+        ) -> Result<RespondActivityTaskCompletedResponse, Self::Error> {
+            *self.last.lock().unwrap() = Some(RecordedResponse::Completed {
+                result: request.result,
+            });
+            Ok(RespondActivityTaskCompletedResponse {})
+        }
+
+        async fn respond_activity_task_failed(
+            &self,
+            request: RespondActivityTaskFailedRequest,
+        ) -> Result<RespondActivityTaskFailedResponse, Self::Error> {
+            *self.last.lock().unwrap() = Some(RecordedResponse::Failed {
+                details: request.details,
+            });
+            Ok(RespondActivityTaskFailedResponse {})
+        }
+
+        async fn respond_activity_task_canceled(
+            &self,
+            request: RespondActivityTaskCanceledRequest,
+        ) -> Result<RespondActivityTaskCanceledResponse, Self::Error> {
+            *self.last.lock().unwrap() = Some(RecordedResponse::Canceled {
+                details: request.details,
+            });
+            Ok(RespondActivityTaskCanceledResponse {})
+        }
+
+        // Everything below is unused by the activity handler; `unimplemented!` keeps the
+        // mock focused on the activity terminal responses under test.
+        async fn start_workflow_execution(
+            &self,
+            _r: StartWorkflowExecutionRequest,
+        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn signal_workflow_execution(
+            &self,
+            _r: SignalWorkflowExecutionRequest,
+        ) -> Result<SignalWorkflowExecutionResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn signal_with_start_workflow_execution(
+            &self,
+            _r: SignalWithStartWorkflowExecutionRequest,
+        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn request_cancel_workflow_execution(
+            &self,
+            _r: RequestCancelWorkflowExecutionRequest,
+        ) -> Result<RequestCancelWorkflowExecutionResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn terminate_workflow_execution(
+            &self,
+            _r: TerminateWorkflowExecutionRequest,
+        ) -> Result<TerminateWorkflowExecutionResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn query_workflow(
+            &self,
+            _r: QueryWorkflowRequest,
+        ) -> Result<QueryWorkflowResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn poll_for_decision_task(
+            &self,
+            _r: PollForDecisionTaskRequest,
+        ) -> Result<PollForDecisionTaskResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn respond_decision_task_completed(
+            &self,
+            _r: RespondDecisionTaskCompletedRequest,
+        ) -> Result<RespondDecisionTaskCompletedResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn respond_decision_task_failed(
+            &self,
+            _r: RespondDecisionTaskFailedRequest,
+        ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn poll_for_activity_task(
+            &self,
+            _r: PollForActivityTaskRequest,
+        ) -> Result<PollForActivityTaskResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn record_activity_task_heartbeat(
+            &self,
+            _r: RecordActivityTaskHeartbeatRequest,
+        ) -> Result<RecordActivityTaskHeartbeatResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn get_workflow_execution_history(
+            &self,
+            _r: GetWorkflowExecutionHistoryRequest,
+        ) -> Result<GetWorkflowExecutionHistoryResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn describe_workflow_execution(
+            &self,
+            _r: DescribeWorkflowExecutionRequest,
+        ) -> Result<DescribeWorkflowExecutionResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn list_open_workflow_executions(
+            &self,
+            _r: ListOpenWorkflowExecutionsRequest,
+        ) -> Result<ListOpenWorkflowExecutionsResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn list_closed_workflow_executions(
+            &self,
+            _r: ListClosedWorkflowExecutionsRequest,
+        ) -> Result<ListClosedWorkflowExecutionsResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn register_domain(&self, _r: RegisterDomainRequest) -> Result<(), Self::Error> {
+            unimplemented!()
+        }
+        async fn describe_domain(
+            &self,
+            _r: DescribeDomainRequest,
+        ) -> Result<DescribeDomainResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn update_domain(
+            &self,
+            _r: UpdateDomainRequest,
+        ) -> Result<UpdateDomainResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn failover_domain(
+            &self,
+            _r: FailoverDomainRequest,
+        ) -> Result<FailoverDomainResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn respond_activity_task_completed_by_id(
+            &self,
+            _r: RespondActivityTaskCompletedByIdRequest,
+        ) -> Result<RespondActivityTaskCompletedByIdResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn respond_activity_task_failed_by_id(
+            &self,
+            _r: RespondActivityTaskFailedByIdRequest,
+        ) -> Result<RespondActivityTaskFailedByIdResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn respond_activity_task_canceled_by_id(
+            &self,
+            _r: RespondActivityTaskCanceledByIdRequest,
+        ) -> Result<RespondActivityTaskCanceledByIdResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn record_activity_task_heartbeat_by_id(
+            &self,
+            _r: RecordActivityTaskHeartbeatByIdRequest,
+        ) -> Result<RecordActivityTaskHeartbeatByIdResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn scan_workflow_executions(
+            &self,
+            _r: ScanWorkflowExecutionsRequest,
+        ) -> Result<ScanWorkflowExecutionsResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn count_workflow_executions(
+            &self,
+            _r: CountWorkflowExecutionsRequest,
+        ) -> Result<CountWorkflowExecutionsResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn get_search_attributes(
+            &self,
+            _r: GetSearchAttributesRequest,
+        ) -> Result<GetSearchAttributesResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn reset_workflow_execution(
+            &self,
+            _r: ResetWorkflowExecutionRequest,
+        ) -> Result<ResetWorkflowExecutionResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn describe_task_list(
+            &self,
+            _r: DescribeTaskListRequest,
+        ) -> Result<DescribeTaskListResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn refresh_workflow_tasks(
+            &self,
+            _r: RefreshWorkflowTasksRequest,
+        ) -> Result<RefreshWorkflowTasksResponse, Self::Error> {
+            unimplemented!()
+        }
+    }
+
+    fn handler_with(service: Arc<RecordingService>) -> ActivityTaskHandler {
+        ActivityTaskHandler::new(
+            service,
+            Arc::new(crate::registry::WorkflowRegistry::new()),
+            "test-identity".to_string(),
+            None,
+        )
+    }
+
+    fn task_with_token(token: &[u8]) -> PollForActivityTaskResponse {
+        PollForActivityTaskResponse {
+            task_token: token.to_vec(),
+            workflow_execution: None,
+            activity_id: "act-1".to_string(),
+            activity_type: Some(crabdance_proto::shared::ActivityType {
+                name: "TestActivity".to_string(),
+            }),
+            input: None,
+            scheduled_timestamp: None,
+            started_timestamp: None,
+            schedule_to_close_timeout_seconds: None,
+            start_to_close_timeout_seconds: None,
+            heartbeat_timeout_seconds: None,
+            attempt: 0,
+            scheduled_timestamp_of_this_attempt: None,
+            heartbeat_details: None,
+            workflow_type: None,
+            workflow_domain: None,
+            header: None,
+        }
+    }
+
+    /// A cancelled outcome is reported via `RespondActivityTaskCanceled` (not failed),
+    /// preserving the cancel details — so history records `ActivityTaskCanceled`.
+    #[tokio::test]
+    async fn canceled_disposition_responds_canceled_with_details() {
+        let service = Arc::new(RecordingService::default());
+        let handler = handler_with(service.clone());
+        let task = task_with_token(b"tok-cancel");
+
+        let result = handler
+            .report_disposition(
+                &task,
+                "TestActivity",
+                None,
+                Instant::now(),
+                ActivityDisposition::Canceled {
+                    details: Some(b"cancel-progress".to_vec()),
+                },
+            )
+            .await;
+
+        // The lifecycle surfaces the cancellation to the caller as a CanceledError...
+        assert!(matches!(result, Err(CadenceError::Canceled(_))));
+        // ...and the server saw a canceled response carrying the details, not a failure.
+        assert_eq!(
+            service.recorded(),
+            Some(RecordedResponse::Canceled {
+                details: Some(b"cancel-progress".to_vec())
+            })
+        );
+    }
+
+    /// An activity that ends in `ActivityError::Cancelled` (however triggered —
+    /// including a cancel delivered via the heartbeat response, which flips
+    /// `is_cancelled` and makes the activity return `Cancelled`) maps to a `Canceled`
+    /// disposition — not a `Failed` one — so it is later reported as canceled.
+    #[tokio::test]
+    async fn cancelled_error_maps_to_canceled_disposition() {
+        #[derive(Clone)]
+        struct CancelActivity;
+
+        impl crate::registry::Activity for CancelActivity {
+            fn execute(
+                &self,
+                _ctx: &crabdance_activity::ActivityContext,
+                _input: Option<Vec<u8>>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<u8>, crate::registry::ActivityErrorDefault>,
+                        > + Send,
+                >,
+            > {
+                Box::pin(async { Err(ActivityError::Cancelled) })
+            }
+        }
+
+        let service = Arc::new(RecordingService::default());
+        let registry = crate::registry::WorkflowRegistry::new();
+        registry.register_activity("TestActivity", Box::new(CancelActivity));
+        let handler = ActivityTaskHandler::new(
+            service,
+            Arc::new(registry),
+            "test-identity".to_string(),
+            None,
+        );
+        let task = task_with_token(b"tok-cancel-2");
+
+        let disposition = handler.run_activity(&task, "TestActivity", None).await;
+        assert!(
+            matches!(disposition, ActivityDisposition::Canceled { .. }),
+            "expected Canceled disposition, got {disposition:?}"
+        );
     }
 }

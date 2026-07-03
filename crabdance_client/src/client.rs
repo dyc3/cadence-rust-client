@@ -685,6 +685,33 @@ pub struct PollersInfo {
     pub last_access_time: chrono::DateTime<chrono::Utc>,
 }
 
+/// Which activity-completion RPC an out-of-band outcome routes to. A canceled error
+/// routes to the canceled RPC (so history records `ActivityTaskCanceled`, not
+/// `ActivityTaskFailed`), preserving the cancel details; any other error routes to
+/// failed; the absence of an error routes to completed. Mirrors Go's
+/// `convertActivityResultToRespondRequest`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ActivityCompletionRoute {
+    Completed,
+    Canceled { details: Vec<u8> },
+    Failed { reason: String },
+}
+
+/// Decide how a `complete_activity[_by_id]` outcome is reported to the server, from
+/// the optional terminal error. Kept as a pure function so the routing (and cancel
+/// detail preservation) is unit-testable without a live transport.
+pub(crate) fn route_activity_completion(error: Option<&CadenceError>) -> ActivityCompletionRoute {
+    match error {
+        None => ActivityCompletionRoute::Completed,
+        Some(CadenceError::Canceled(canceled)) => ActivityCompletionRoute::Canceled {
+            details: canceled.details().to_vec(),
+        },
+        Some(err) => ActivityCompletionRoute::Failed {
+            reason: err.to_string(),
+        },
+    }
+}
+
 /// Client implementation
 pub struct WorkflowClient {
     pub(crate) service: Arc<crate::grpc::GrpcWorkflowServiceClient>,
@@ -1202,27 +1229,44 @@ impl Client for WorkflowClient {
         result: Option<&[u8]>,
         error: Option<CadenceError>,
     ) -> CadenceResult<()> {
-        if let Some(err) = error {
-            let request = RespondActivityTaskFailedRequest {
-                task_token: task_token.to_vec(),
-                reason: Some(err.to_string()),
-                details: None,
-                identity: self.options.identity.clone(),
-            };
-            self.service
-                .respond_activity_task_failed(request)
-                .await
-                .map_err(|e| CadenceError::Other(e.to_string()))?;
-        } else {
-            let request = RespondActivityTaskCompletedRequest {
-                task_token: task_token.to_vec(),
-                result: result.map(|r| r.to_vec()),
-                identity: self.options.identity.clone(),
-            };
-            self.service
-                .respond_activity_task_completed(request)
-                .await
-                .map_err(|e| CadenceError::Other(e.to_string()))?;
+        // Route by outcome — a canceled error goes to RespondActivityTaskCanceled so
+        // history records `ActivityTaskCanceled` (not `ActivityTaskFailed`), matching
+        // Go's `CompleteActivity` / `convertActivityResultToRespondRequest`.
+        match route_activity_completion(error.as_ref()) {
+            ActivityCompletionRoute::Canceled { details } => {
+                let request = RespondActivityTaskCanceledRequest {
+                    task_token: task_token.to_vec(),
+                    details: Some(details),
+                    identity: self.options.identity.clone(),
+                };
+                self.service
+                    .respond_activity_task_canceled(request)
+                    .await
+                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+            }
+            ActivityCompletionRoute::Failed { reason } => {
+                let request = RespondActivityTaskFailedRequest {
+                    task_token: task_token.to_vec(),
+                    reason: Some(reason),
+                    details: None,
+                    identity: self.options.identity.clone(),
+                };
+                self.service
+                    .respond_activity_task_failed(request)
+                    .await
+                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+            }
+            ActivityCompletionRoute::Completed => {
+                let request = RespondActivityTaskCompletedRequest {
+                    task_token: task_token.to_vec(),
+                    result: result.map(|r| r.to_vec()),
+                    identity: self.options.identity.clone(),
+                };
+                self.service
+                    .respond_activity_task_completed(request)
+                    .await
+                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+            }
         }
         Ok(())
     }
@@ -1236,33 +1280,53 @@ impl Client for WorkflowClient {
         result: Option<&[u8]>,
         error: Option<CadenceError>,
     ) -> CadenceResult<()> {
-        if let Some(err) = error {
-            let request = RespondActivityTaskFailedByIdRequest {
-                domain: domain.to_string(),
-                workflow_id: workflow_id.to_string(),
-                run_id: run_id.map(|s| s.to_string()),
-                activity_id: activity_id.to_string(),
-                reason: Some(err.to_string()),
-                details: None,
-                identity: self.options.identity.clone(),
-            };
-            self.service
-                .respond_activity_task_failed_by_id(request)
-                .await
-                .map_err(|e| CadenceError::Other(e.to_string()))?;
-        } else {
-            let request = RespondActivityTaskCompletedByIdRequest {
-                domain: domain.to_string(),
-                workflow_id: workflow_id.to_string(),
-                run_id: run_id.map(|s| s.to_string()),
-                activity_id: activity_id.to_string(),
-                result: result.map(|r| r.to_vec()),
-                identity: self.options.identity.clone(),
-            };
-            self.service
-                .respond_activity_task_completed_by_id(request)
-                .await
-                .map_err(|e| CadenceError::Other(e.to_string()))?;
+        // Route by outcome — a canceled error goes to RespondActivityTaskCanceledByID so
+        // history records `ActivityTaskCanceled` (not `ActivityTaskFailed`), matching
+        // Go's `CompleteActivityByID` / `convertActivityResultToRespondRequestByID`.
+        match route_activity_completion(error.as_ref()) {
+            ActivityCompletionRoute::Canceled { details } => {
+                let request = RespondActivityTaskCanceledByIdRequest {
+                    domain: domain.to_string(),
+                    workflow_id: workflow_id.to_string(),
+                    run_id: run_id.map(|s| s.to_string()),
+                    activity_id: activity_id.to_string(),
+                    details: Some(details),
+                    identity: self.options.identity.clone(),
+                };
+                self.service
+                    .respond_activity_task_canceled_by_id(request)
+                    .await
+                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+            }
+            ActivityCompletionRoute::Failed { reason } => {
+                let request = RespondActivityTaskFailedByIdRequest {
+                    domain: domain.to_string(),
+                    workflow_id: workflow_id.to_string(),
+                    run_id: run_id.map(|s| s.to_string()),
+                    activity_id: activity_id.to_string(),
+                    reason: Some(reason),
+                    details: None,
+                    identity: self.options.identity.clone(),
+                };
+                self.service
+                    .respond_activity_task_failed_by_id(request)
+                    .await
+                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+            }
+            ActivityCompletionRoute::Completed => {
+                let request = RespondActivityTaskCompletedByIdRequest {
+                    domain: domain.to_string(),
+                    workflow_id: workflow_id.to_string(),
+                    run_id: run_id.map(|s| s.to_string()),
+                    activity_id: activity_id.to_string(),
+                    result: result.map(|r| r.to_vec()),
+                    identity: self.options.identity.clone(),
+                };
+                self.service
+                    .respond_activity_task_completed_by_id(request)
+                    .await
+                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+            }
         }
         Ok(())
     }
@@ -2084,6 +2148,41 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    // ---- complete_activity outcome routing (#58) ------------------------
+
+    /// A canceled error routes an out-of-band completion to the *canceled* RPC (so
+    /// history records `ActivityTaskCanceled`, not `ActivityTaskFailed`), preserving
+    /// the cancel details.
+    #[test]
+    fn route_activity_completion_canceled_error_routes_to_canceled_with_details() {
+        let err = CadenceError::Canceled(crabdance_core::CanceledError::new(b"bye".to_vec()));
+        assert_eq!(
+            route_activity_completion(Some(&err)),
+            ActivityCompletionRoute::Canceled {
+                details: b"bye".to_vec()
+            }
+        );
+    }
+
+    /// A non-canceled error routes to the failed RPC.
+    #[test]
+    fn route_activity_completion_other_error_routes_to_failed() {
+        let err = CadenceError::Other("boom".to_string());
+        assert!(matches!(
+            route_activity_completion(Some(&err)),
+            ActivityCompletionRoute::Failed { .. }
+        ));
+    }
+
+    /// No error routes to the completed RPC.
+    #[test]
+    fn route_activity_completion_no_error_routes_to_completed() {
+        assert_eq!(
+            route_activity_completion(None),
+            ActivityCompletionRoute::Completed
+        );
+    }
 
     // ---- HistoryEventIterator paging / long-poll (#54) ------------------
 

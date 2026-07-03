@@ -566,6 +566,22 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         Ok(response.into_inner().into())
     }
 
+    async fn respond_activity_task_canceled(
+        &self,
+        request: RespondActivityTaskCanceledRequest,
+    ) -> Result<RespondActivityTaskCanceledResponse, Self::Error> {
+        let pb_request: crabdance_proto::generated::RespondActivityTaskCanceledRequest =
+            request.into();
+
+        let mut client = self.worker_client.clone();
+        let response = client
+            .respond_activity_task_canceled(pb_request)
+            .await
+            .map_err(TransportError::from)?;
+
+        Ok(response.into_inner().into())
+    }
+
     async fn get_workflow_execution_history(
         &self,
         request: GetWorkflowExecutionHistoryRequest,

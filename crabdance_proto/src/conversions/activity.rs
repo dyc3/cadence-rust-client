@@ -113,6 +113,26 @@ impl From<pb::RespondActivityTaskFailedResponse> for api::RespondActivityTaskFai
 }
 
 // ============================================================================
+// Respond Activity Task Canceled
+// ============================================================================
+
+impl From<api::RespondActivityTaskCanceledRequest> for pb::RespondActivityTaskCanceledRequest {
+    fn from(req: api::RespondActivityTaskCanceledRequest) -> Self {
+        pb::RespondActivityTaskCanceledRequest {
+            task_token: req.task_token,
+            details: bytes_to_payload(req.details),
+            identity: req.identity,
+        }
+    }
+}
+
+impl From<pb::RespondActivityTaskCanceledResponse> for api::RespondActivityTaskCanceledResponse {
+    fn from(_: pb::RespondActivityTaskCanceledResponse) -> Self {
+        api::RespondActivityTaskCanceledResponse {}
+    }
+}
+
+// ============================================================================
 // Respond Activity Task Completed By ID
 // ============================================================================
 
