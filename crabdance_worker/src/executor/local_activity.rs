@@ -4,24 +4,49 @@
 //! activities synchronously in the workflow worker process without
 //! scheduling through the Cadence server.
 
+use crate::autoscaler::{RateLimiter, UNLIMITED_RPS};
 use crate::local_activity_queue::{LocalActivityQueue, LocalActivityTask};
 use crate::registry::{ActivityError, Registry};
 use crabdance_activity::ActivityContext;
 use crabdance_core::{DataConverter, JsonDataConverter, RetryPolicy};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
+
+/// Default ceiling on concurrently-executing local activities, matching the
+/// worker option default (`max_concurrent_local_activity_execution_size`).
+const DEFAULT_MAX_CONCURRENT_LOCAL_ACTIVITIES: usize = 1000;
+
+/// Shared, `'static` execution state cloned into every spawned local-activity
+/// task. Splitting this out of [`LocalActivityExecutor`] lets each task run
+/// independently (and concurrently) without borrowing the executor.
+struct ExecutionContext {
+    registry: Arc<dyn Registry>,
+    resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    data_converter: Arc<dyn DataConverter>,
+}
 
 /// Local activity executor
 ///
 /// Polls local activity tasks from the queue and executes them using
 /// the activity registry. Results are sent back to the workflow via
 /// the task's result channel.
+///
+/// Tasks execute concurrently, bounded by a semaphore sized to
+/// `max_concurrent_local_activity_execution_size`, and paced by a rate limiter
+/// wired to `worker_local_activities_per_second`. Each task — including its
+/// retry backoff — runs on its own spawned tokio task, so a slow activity or a
+/// task sitting in retry backoff never stalls unrelated local activities.
+/// Mirrors Go's `LocalActivityWorker` `baseWorker` (task permit + `taskLimiter`,
+/// one goroutine per `processTask`).
 pub struct LocalActivityExecutor {
-    registry: Arc<dyn Registry>,
+    ctx: Arc<ExecutionContext>,
     queue: LocalActivityQueue,
-    resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    data_converter: Arc<dyn DataConverter>,
+    /// Bounds the number of concurrently-executing local activities.
+    concurrency: Arc<Semaphore>,
+    /// Paces task dispatch to `worker_local_activities_per_second`.
+    rate_limiter: Arc<RateLimiter>,
 }
 
 impl LocalActivityExecutor {
@@ -32,24 +57,53 @@ impl LocalActivityExecutor {
         resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Self {
         Self {
-            registry,
+            ctx: Arc::new(ExecutionContext {
+                registry,
+                resources,
+                data_converter: Arc::new(JsonDataConverter),
+            }),
             queue,
-            resources,
-            data_converter: Arc::new(JsonDataConverter),
+            concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_LOCAL_ACTIVITIES)),
+            rate_limiter: Arc::new(RateLimiter::new(UNLIMITED_RPS)),
         }
     }
 
     /// Inject the worker's configured payload converter, threaded into every
     /// local `ActivityContext` this executor builds.
     pub fn with_data_converter(mut self, converter: Arc<dyn DataConverter>) -> Self {
-        self.data_converter = converter;
+        Arc::get_mut(&mut self.ctx)
+            .expect("data converter must be set before the executor is shared")
+            .data_converter = converter;
+        self
+    }
+
+    /// Cap the number of local activities that may execute concurrently
+    /// (`max_concurrent_local_activity_execution_size`). A value of zero is
+    /// treated as one, since a semaphore with no permits would deadlock.
+    pub fn with_concurrency_limit(mut self, max_concurrent: usize) -> Self {
+        self.concurrency = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        self
+    }
+
+    /// Pace local-activity dispatch to `worker_local_activities_per_second`.
+    /// Rates at or above [`UNLIMITED_RPS`] disable pacing.
+    pub fn with_rate_limit(mut self, per_second: f64) -> Self {
+        self.rate_limiter = Arc::new(RateLimiter::new(per_second));
         self
     }
 
     /// Run the executor loop
     ///
-    /// This method continuously polls for local activity tasks and executes them.
-    /// It runs until the queue is closed (all senders dropped).
+    /// This method continuously polls for local activity tasks and dispatches
+    /// them onto spawned tasks that execute concurrently up to the configured
+    /// ceiling. It runs until the queue is closed (all senders dropped).
+    ///
+    /// Dispatch acquires a concurrency permit (bounding parallelism) and then
+    /// waits on the rate limiter before spawning, mirroring Go's baseWorker
+    /// (task permit held across the `taskLimiter.Wait`). The permit is held for
+    /// the whole task lifetime — including retry backoff — and released when the
+    /// spawned task finishes, so at most `max_concurrent_...` activities run at
+    /// once.
     pub async fn run(&self) {
         info!("starting local activity executor loop");
 
@@ -61,13 +115,38 @@ impl LocalActivityExecutor {
                 "received local activity task"
             );
 
-            // Execute with retry - result is sent directly to the workflow via task.result_sender
-            let _ = self.execute_with_retry(task).await;
+            // Acquire a concurrency permit before dispatching. This blocks the
+            // loop only when the ceiling is saturated, bounding parallelism.
+            // The permit is moved into the spawned task and released on drop.
+            let permit = match Arc::clone(&self.concurrency).acquire_owned().await {
+                Ok(permit) => permit,
+                // The semaphore is never closed, so this is unreachable in
+                // practice; bail out of the loop defensively if it ever is.
+                Err(_) => break,
+            };
+
+            // Pace dispatch to the configured per-second limit (no-op when
+            // unlimited). Held permit during the wait matches Go's ordering.
+            self.rate_limiter.acquire().await;
+
+            let ctx = Arc::clone(&self.ctx);
+            // Each task — including its retry backoff — runs independently, so a
+            // task sitting in backoff cannot delay unrelated local activities.
+            // The spawned closure is also the natural home for a future
+            // `catch_unwind` (see issue #100) without touching the executor.
+            tokio::spawn(async move {
+                // Result is sent directly to the workflow via task.result_sender.
+                let _ = ctx.execute_with_retry(task).await;
+                // Permit released here, freeing a concurrency slot.
+                drop(permit);
+            });
         }
 
         info!("local activity executor loop ended");
     }
+}
 
+impl ExecutionContext {
     /// Execute a local activity with retry logic
     async fn execute_with_retry(
         &self,
@@ -999,5 +1078,222 @@ mod tests {
 
         drop(queue);
         let _ = tokio::time::timeout(Duration::from_secs(1), executor_handle).await;
+    }
+
+    /// Build a local-activity task for the given activity type with a generous
+    /// schedule-to-close deadline and no retries, returning the result receiver.
+    fn make_task(
+        activity_id: &str,
+        activity_type: &str,
+        retry_policy: Option<RetryPolicy>,
+    ) -> (
+        LocalActivityTask,
+        oneshot::Receiver<Result<Vec<u8>, ActivityError>>,
+    ) {
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = LocalActivityTask {
+            activity_id: activity_id.to_string(),
+            activity_type: activity_type.to_string(),
+            args: None,
+            options: LocalActivityOptions {
+                schedule_to_close_timeout: Duration::from_secs(3600),
+                retry_policy,
+            },
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            result_sender: result_tx,
+        };
+        (task, result_rx)
+    }
+
+    /// Activity that tracks how many instances run concurrently (via a live
+    /// counter and a high-water mark) while holding for a fixed duration.
+    #[derive(Clone)]
+    struct ConcurrencyProbeActivity {
+        live: Arc<AtomicI32>,
+        high_water: Arc<AtomicI32>,
+        hold: Duration,
+    }
+    impl Activity for ConcurrencyProbeActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let live = self.live.clone();
+            let high_water = self.high_water.clone();
+            let hold = self.hold;
+            Box::pin(async move {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                high_water.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(hold).await;
+                live.fetch_sub(1, Ordering::SeqCst);
+                Ok(b"ok".to_vec())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_local_activities_run_concurrently_up_to_ceiling() {
+        // N slow local activities with a concurrency ceiling of M must run M at a
+        // time: the high-water mark of concurrently-live activities reaches M and
+        // (bounded by the semaphore) never exceeds it. Under the old sequential
+        // loop the high-water mark would be 1.
+        const LIMIT: usize = 3;
+        const TOTAL: usize = 9;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        let live = Arc::new(AtomicI32::new(0));
+        let high_water = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "Probe",
+            Box::new(ConcurrencyProbeActivity {
+                live: live.clone(),
+                high_water: high_water.clone(),
+                hold: Duration::from_secs(1),
+            }),
+        );
+
+        let queue = LocalActivityQueue::new();
+        let executor =
+            LocalActivityExecutor::new(registry, queue.clone(), None).with_concurrency_limit(LIMIT);
+
+        let mut receivers = Vec::new();
+        for i in 0..TOTAL {
+            let (task, rx) = make_task(&format!("probe-{i}"), "Probe", None);
+            queue.send(task).expect("send task");
+            receivers.push(rx);
+        }
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        for rx in receivers {
+            let result = rx.await.expect("receive result");
+            assert!(result.is_ok());
+        }
+
+        assert_eq!(
+            high_water.load(Ordering::SeqCst),
+            LIMIT as i32,
+            "concurrency high-water mark must equal the configured ceiling"
+        );
+        assert_eq!(live.load(Ordering::SeqCst), 0, "all activities completed");
+
+        handle.abort();
+    }
+
+    // Activity that fails retryably a fixed number of times, counting attempts.
+    #[derive(Clone)]
+    struct CountingRetryableActivity {
+        attempts: Arc<AtomicI32>,
+    }
+    impl Activity for CountingRetryableActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let attempts = self.attempts.clone();
+            Box::pin(async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ActivityError::retryable("transient"))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_backoff_of_one_task_does_not_stall_another() {
+        // A local activity sitting in retry backoff must not delay an unrelated
+        // local activity. The retrying task uses a long initial backoff; the fast
+        // task must complete before any virtual time advances (i.e. before the
+        // retrying task ever gets a second attempt).
+        let registry = Arc::new(WorkflowRegistry::new());
+        let retry_attempts = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "Retrying",
+            Box::new(CountingRetryableActivity {
+                attempts: retry_attempts.clone(),
+            }),
+        );
+        registry.register_activity("Fast", Box::new(SuccessActivity));
+
+        let queue = LocalActivityQueue::new();
+        let executor =
+            LocalActivityExecutor::new(registry, queue.clone(), None).with_concurrency_limit(4);
+
+        // Retrying task: fails then sleeps on a 100s backoff between attempts.
+        let (retry_task, _retry_rx) = make_task(
+            "retrying",
+            "Retrying",
+            Some(RetryPolicy {
+                initial_interval: Duration::from_secs(100),
+                backoff_coefficient: 2.0,
+                maximum_interval: Duration::from_secs(1000),
+                maximum_attempts: 5,
+                non_retryable_error_types: vec![],
+                expiration_interval: Duration::from_secs(0),
+            }),
+        );
+        let (fast_task, fast_rx) = make_task("fast", "Fast", None);
+
+        queue.send(retry_task).expect("send retry task");
+        queue.send(fast_task).expect("send fast task");
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        // The fast task returns without waiting for the retrying task's backoff.
+        let result = fast_rx.await.expect("receive fast result");
+        assert!(result.is_ok(), "fast task must not be blocked by backoff");
+
+        // No virtual time elapsed, so the retrying task is still in its first
+        // backoff and has attempted at most once. If the fast task had been
+        // serialized behind the backoff, this would be >= 2.
+        assert!(
+            retry_attempts.load(Ordering::SeqCst) <= 1,
+            "fast task must not wait through the other task's retry backoff"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_local_activity_rate_limit_is_enforced() {
+        // With a 10/s rate limit and a burst of 10, dispatching 20 fast local
+        // activities must take ~1s of (virtual) time: the first 10 go through on
+        // the initial burst, the remaining 10 are paced at one per 100ms. Without
+        // the limiter this completes in ~0.
+        const RATE: f64 = 10.0;
+        const TOTAL: usize = 20;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity("Fast", Box::new(SuccessActivity));
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None)
+            .with_concurrency_limit(1000)
+            .with_rate_limit(RATE);
+
+        let mut receivers = Vec::new();
+        for i in 0..TOTAL {
+            let (task, rx) = make_task(&format!("fast-{i}"), "Fast", None);
+            queue.send(task).expect("send task");
+            receivers.push(rx);
+        }
+
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(async move { executor.run().await });
+        for rx in receivers {
+            rx.await.expect("receive result").expect("activity ok");
+        }
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "rate limiting must pace dispatch (elapsed {elapsed:?}), expected ~1s"
+        );
+
+        handle.abort();
     }
 }
