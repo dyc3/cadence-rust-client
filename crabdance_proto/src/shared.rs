@@ -120,6 +120,14 @@ pub enum EventType {
     ChildWorkflowExecutionTimedOut = 39,
     ChildWorkflowExecutionCanceled = 40,
     ChildWorkflowExecutionTerminated = 41,
+    RequestCancelActivityTaskFailed = 42,
+    CancelTimerFailed = 43,
+    StartChildWorkflowExecutionFailed = 44,
+    /// Sentinel for a history-event attribute type that has no mapping in this
+    /// client (e.g. an unknown or newer server event type). Surfaced explicitly
+    /// so consumers can detect and reject it rather than silently mislabeling it
+    /// as `WorkflowExecutionStarted`.
+    Unknown = -1,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,12 +143,17 @@ pub enum EventAttributes {
     DecisionTaskScheduledEventAttributes(Box<DecisionTaskScheduledEventAttributes>),
     DecisionTaskStartedEventAttributes(Box<DecisionTaskStartedEventAttributes>),
     DecisionTaskCompletedEventAttributes(Box<DecisionTaskCompletedEventAttributes>),
+    DecisionTaskTimedOutEventAttributes(Box<DecisionTaskTimedOutEventAttributes>),
+    DecisionTaskFailedEventAttributes(Box<DecisionTaskFailedEventAttributes>),
     ActivityTaskScheduledEventAttributes(Box<ActivityTaskScheduledEventAttributes>),
     ActivityTaskStartedEventAttributes(Box<ActivityTaskStartedEventAttributes>),
     ActivityTaskCompletedEventAttributes(Box<ActivityTaskCompletedEventAttributes>),
     ActivityTaskFailedEventAttributes(Box<ActivityTaskFailedEventAttributes>),
     ActivityTaskTimedOutEventAttributes(Box<ActivityTaskTimedOutEventAttributes>),
     ActivityTaskCancelRequestedEventAttributes(Box<ActivityTaskCancelRequestedEventAttributes>),
+    RequestCancelActivityTaskFailedEventAttributes(
+        Box<RequestCancelActivityTaskFailedEventAttributes>,
+    ),
     ActivityTaskCanceledEventAttributes(Box<ActivityTaskCanceledEventAttributes>),
     TimerStartedEventAttributes(Box<TimerStartedEventAttributes>),
     TimerFiredEventAttributes(Box<TimerFiredEventAttributes>),
@@ -148,13 +161,18 @@ pub enum EventAttributes {
         Box<WorkflowExecutionCancelRequestedEventAttributes>,
     ),
     WorkflowExecutionCanceledEventAttributes(Box<WorkflowExecutionCanceledEventAttributes>),
+    CancelTimerFailedEventAttributes(Box<CancelTimerFailedEventAttributes>),
     MarkerRecordedEventAttributes(Box<MarkerRecordedEventAttributes>),
     WorkflowExecutionSignaledEventAttributes(Box<WorkflowExecutionSignaledEventAttributes>),
+    WorkflowExecutionTerminatedEventAttributes(Box<WorkflowExecutionTerminatedEventAttributes>),
     SignalExternalWorkflowExecutionInitiatedEventAttributes(
         Box<SignalExternalWorkflowExecutionInitiatedEventAttributes>,
     ),
     StartChildWorkflowExecutionInitiatedEventAttributes(
         Box<StartChildWorkflowExecutionInitiatedEventAttributes>,
+    ),
+    StartChildWorkflowExecutionFailedEventAttributes(
+        Box<StartChildWorkflowExecutionFailedEventAttributes>,
     ),
     ChildWorkflowExecutionStartedEventAttributes(Box<ChildWorkflowExecutionStartedEventAttributes>),
     ChildWorkflowExecutionCompletedEventAttributes(
@@ -799,4 +817,65 @@ pub struct ChildWorkflowExecutionTerminatedEventAttributes {
     pub initiated_event_id: i64,
     pub started_event_id: i64,
     pub domain: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionTaskTimedOutEventAttributes {
+    pub scheduled_event_id: i64,
+    pub started_event_id: i64,
+    pub timeout_type: TimeoutType,
+    pub base_run_id: Option<String>,
+    pub new_run_id: Option<String>,
+    pub fork_event_version: i64,
+    pub reason: Option<String>,
+    pub cause: Option<String>, // DecisionTaskTimedOutCause
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionTaskFailedEventAttributes {
+    pub scheduled_event_id: i64,
+    pub started_event_id: i64,
+    pub cause: Option<String>, // DecisionTaskFailedCause
+    pub reason: Option<String>,
+    pub details: Option<Vec<u8>>,
+    pub identity: String,
+    pub base_run_id: Option<String>,
+    pub new_run_id: Option<String>,
+    pub fork_event_version: i64,
+    pub binary_checksum: String,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestCancelActivityTaskFailedEventAttributes {
+    pub activity_id: String,
+    pub cause: Option<String>,
+    pub decision_task_completed_event_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelTimerFailedEventAttributes {
+    pub timer_id: String,
+    pub cause: Option<String>,
+    pub decision_task_completed_event_id: i64,
+    pub identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowExecutionTerminatedEventAttributes {
+    pub reason: Option<String>,
+    pub details: Option<Vec<u8>>,
+    pub identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartChildWorkflowExecutionFailedEventAttributes {
+    pub domain: String,
+    pub workflow_id: String,
+    pub workflow_type: Option<WorkflowType>,
+    pub cause: Option<String>, // ChildWorkflowExecutionFailedCause
+    pub control: Option<String>,
+    pub initiated_event_id: i64,
+    pub decision_task_completed_event_id: i64,
 }
