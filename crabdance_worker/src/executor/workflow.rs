@@ -1206,6 +1206,11 @@ impl WorkflowExecutor {
         let attempt = started_attrs.map(|attrs| attrs.attempt).unwrap_or(1);
         let continued_execution_run_id =
             started_attrs.and_then(|attrs| attrs.continued_execution_run_id.clone());
+        // Mirror Go's `createWorkflowContext`, which sets `CronSchedule` from
+        // `attributes.CronSchedule`. The started-event mirror already exposes it as
+        // `Option<String>`, so a cron workflow reading `workflow_info().cron_schedule`
+        // sees the configured schedule instead of a hardcoded `None`.
+        let cron_schedule = started_attrs.and_then(|attrs| attrs.cron_schedule.clone());
         let parent_workflow_execution = started_attrs.and_then(|attrs| {
             attrs
                 .parent_workflow_execution
@@ -1231,7 +1236,7 @@ impl WorkflowExecutor {
             attempt,
             continued_execution_run_id,
             parent_workflow_execution,
-            cron_schedule: None,
+            cron_schedule,
             memo: started_memo,
             search_attributes: started_search_attributes,
         };
@@ -1839,6 +1844,7 @@ mod tests {
                     "attempt": info.attempt,
                     "continued_run_id": info.continued_execution_run_id,
                     "parent": parent,
+                    "cron_schedule": info.cron_schedule,
                 });
                 Ok(serde_json::to_vec(&snapshot).unwrap())
             })
@@ -1853,8 +1859,9 @@ mod tests {
 
         let ts = 1_000_000_000_000i64;
         // A started event carrying non-default timeouts, a non-1 attempt, a
-        // continued-execution run id, and a parent execution — the exact fields
-        // #93 says must flow into `WorkflowInfo` instead of being hardcoded.
+        // continued-execution run id, a parent execution, and a cron schedule —
+        // the exact fields #93 (and #97 for the cron schedule) say must flow into
+        // `WorkflowInfo` instead of being hardcoded.
         let started = HistoryEvent {
             event_id: 1,
             event_type: EventType::WorkflowExecutionStarted,
@@ -1884,7 +1891,7 @@ mod tests {
                     retry_policy: None,
                     attempt: 3,
                     expiration_timestamp: None,
-                    cron_schedule: None,
+                    cron_schedule: Some("*/5 * * * *".to_string()),
                     first_decision_task_backoff_seconds: 0,
                     memo: None,
                     search_attributes: None,
@@ -1917,6 +1924,7 @@ mod tests {
         assert_eq!(snapshot["continued_run_id"], "prev-run");
         assert_eq!(snapshot["parent"][0], "parent-wf");
         assert_eq!(snapshot["parent"][1], "parent-run");
+        assert_eq!(snapshot["cron_schedule"], "*/5 * * * *");
     }
 
     #[tokio::test]
