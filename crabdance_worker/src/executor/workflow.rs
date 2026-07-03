@@ -9,8 +9,8 @@ use crabdance_core::{
     Operation, Outcome, ReplayContext, WorkflowInfo,
 };
 use crabdance_proto::shared::{
-    ActivityType, ContinueAsNewWorkflowExecutionDecisionAttributes, Decision, EventType,
-    HistoryEvent, RequestCancelExternalWorkflowExecutionDecisionAttributes,
+    ActivityType, ContinueAsNewWorkflowExecutionDecisionAttributes, Decision,
+    RequestCancelExternalWorkflowExecutionDecisionAttributes,
     ScheduleActivityTaskDecisionAttributes, SignalExternalWorkflowExecutionDecisionAttributes,
     StartChildWorkflowExecutionDecisionAttributes, StartTimerDecisionAttributes, TaskList,
     TaskListKind, WorkflowType,
@@ -178,6 +178,29 @@ struct PendingLocalActivitySubmission {
     options: crabdance_workflow::LocalActivityOptions,
 }
 
+/// If a genuinely new decision (`added`) was emitted while execution was still
+/// replaying recorded history, capture its proto form as a divergence: a
+/// deterministic re-execution can only re-emit decisions history already
+/// contains, and those are absorbed by pre-initiated state machines.
+fn note_divergence_if_replaying(
+    engine: &mut ReplayEngine,
+    added: bool,
+    decision_type: StateMachineDecisionType,
+    id: &str,
+) {
+    if !added || !engine.is_replaying_now() {
+        return;
+    }
+    let decision_id = DecisionId::new(decision_type, id);
+    let divergent = engine
+        .decisions_helper
+        .get_decision(&decision_id)
+        .and_then(|machine| machine.get_decision());
+    if let Some(decision) = divergent {
+        engine.note_replay_divergence(decision);
+    }
+}
+
 impl CommandSink for ReplayCommandSink {
     fn submit(
         &self,
@@ -199,14 +222,9 @@ impl CommandSink for ReplayCommandSink {
                     debug!(activity_id = %cmd.activity_id, "scheduling activity");
 
                     // Check 1: Is the activity already completed?
-                    let already_completed: Option<Result<Vec<u8>, crate::registry::ActivityError>> = {
+                    let already_completed = {
                         let engine_lock = engine.lock().unwrap();
-                        engine_lock
-                            .get_activity_result(&cmd.activity_id)
-                            .map(|r| match r {
-                                Ok(data) => Ok(data.clone()),
-                                Err(e) => Err(e.clone()),
-                            })
+                        engine_lock.consume_activity_result(&cmd.activity_id)
                     };
 
                     if let Some(result) = already_completed {
@@ -275,7 +293,14 @@ impl CommandSink for ReplayCommandSink {
 
                     let added = {
                         let mut engine_lock = engine.lock().unwrap();
-                        engine_lock.decisions_helper.add_decision(decision)
+                        let added = engine_lock.decisions_helper.add_decision(decision);
+                        note_divergence_if_replaying(
+                            &mut engine_lock,
+                            added,
+                            StateMachineDecisionType::Activity,
+                            &cmd.activity_id,
+                        );
+                        added
                     };
 
                     if !added {
@@ -291,7 +316,7 @@ impl CommandSink for ReplayCommandSink {
                     // Check if timer already fired
                     let already_fired = {
                         let engine_lock = engine.lock().unwrap();
-                        engine_lock.get_timer_result(&cmd.timer_id).is_some()
+                        engine_lock.consume_timer_result(&cmd.timer_id).is_some()
                     };
 
                     if already_fired {
@@ -309,7 +334,14 @@ impl CommandSink for ReplayCommandSink {
 
                     let added = {
                         let mut engine_lock = engine.lock().unwrap();
-                        engine_lock.decisions_helper.add_decision(decision)
+                        let added = engine_lock.decisions_helper.add_decision(decision);
+                        note_divergence_if_replaying(
+                            &mut engine_lock,
+                            added,
+                            StateMachineDecisionType::Timer,
+                            &cmd.timer_id,
+                        );
+                        added
                     };
 
                     if !added {
@@ -331,18 +363,13 @@ impl CommandSink for ReplayCommandSink {
                     // Check if child workflow already completed
                     let already_completed = {
                         let engine_lock = engine.lock().unwrap();
-                        engine_lock
-                            .get_child_workflow_result(&cmd.workflow_id)
-                            .map(|r| match r {
-                                Ok(data) => Ok(data.clone()),
-                                Err(e) => Err(WorkflowError::child_workflow_failed(e.to_string())),
-                            })
+                        engine_lock.consume_child_workflow_result(&cmd.workflow_id)
                     };
 
                     if let Some(result) = already_completed {
                         return match result {
                             Ok(data) => Ok(data),
-                            Err(e) => Err(e),
+                            Err(e) => Err(WorkflowError::child_workflow_failed(e.to_string())),
                         };
                     }
 
@@ -392,7 +419,14 @@ impl CommandSink for ReplayCommandSink {
 
                     let added = {
                         let mut engine_lock = engine.lock().unwrap();
-                        engine_lock.decisions_helper.add_decision(decision)
+                        let added = engine_lock.decisions_helper.add_decision(decision);
+                        note_divergence_if_replaying(
+                            &mut engine_lock,
+                            added,
+                            StateMachineDecisionType::ChildWorkflow,
+                            &cmd.workflow_id,
+                        );
+                        added
                     };
 
                     if !added {
@@ -451,12 +485,12 @@ impl CommandSink for ReplayCommandSink {
                     let mut engine_lock = engine.lock().unwrap();
 
                     if let Some(result) =
-                        engine_lock.get_signal_external_workflow_result(&cmd.signal_id)
+                        engine_lock.consume_signal_external_workflow_result(&cmd.signal_id)
                     {
                         return match result {
                             Ok(_) => Ok(Vec::new()),
                             Err(e) => Err(WorkflowError::ActivityFailed(
-                                activity_error_to_failure_info(e),
+                                activity_error_to_failure_info(&e),
                             )),
                         };
                     }
@@ -485,12 +519,12 @@ impl CommandSink for ReplayCommandSink {
                     let mut engine_lock = engine.lock().unwrap();
 
                     if let Some(result) = engine_lock
-                        .get_request_cancel_external_workflow_result(&cmd.cancellation_id)
+                        .consume_request_cancel_external_workflow_result(&cmd.cancellation_id)
                     {
                         return match result {
                             Ok(_) => Ok(Vec::new()),
                             Err(e) => Err(WorkflowError::ActivityFailed(
-                                activity_error_to_failure_info(e),
+                                activity_error_to_failure_info(&e),
                             )),
                         };
                     }
@@ -516,7 +550,7 @@ impl CommandSink for ReplayCommandSink {
                     // Check if local activity result already exists in replay cache
                     let already_completed = {
                         let engine_lock = engine.lock().unwrap();
-                        engine_lock.get_local_activity_result(&cmd.activity_id)
+                        engine_lock.consume_local_activity_result(&cmd.activity_id)
                     };
 
                     if let Some(marker_data) = already_completed {
@@ -727,7 +761,9 @@ impl WorkflowExecutor {
                 name: workflow_type,
                 workflow_id,
                 run_id,
-                is_replaying: false,
+                // The task starts by replaying whenever a previous decision task
+                // exists; the fresh segment beyond it executes live.
+                is_replaying: task.previous_started_event_id > 0,
                 propagation: crabdance_core::PropagationContext::new(),
             };
             match interceptors.before(&ictx) {
@@ -824,23 +860,20 @@ impl WorkflowExecutor {
             );
         }
 
-        // Extract timestamps from ReplayEngine for deterministic time
-        let (workflow_start_time_nanos, workflow_task_time_nanos) = {
-            let engine = engine_arc.lock().unwrap();
-            (
-                engine.get_workflow_start_time_nanos(),
-                engine.get_workflow_task_time_nanos(),
-            )
+        // Position the engine's deterministic clock at the start of this decision
+        // task: the replay boundary comes from `previous_started_event_id` (events at
+        // or before it are replay, later ones are the live segment — Go's
+        // `IsReplayEvent`), and workflow time starts at the first
+        // `DecisionTaskStarted` boundary, advancing as execution consumes history.
+        let (workflow_start_time_nanos, current_time_nanos) = {
+            let mut engine = engine_arc.lock().unwrap();
+            let workflow_start_time_nanos = engine.get_workflow_start_time_nanos();
+            let fallback_time_nanos = workflow_start_time_nanos
+                .or(task.started_timestamp)
+                .unwrap_or(0);
+            engine.prepare_decision_task(task.previous_started_event_id, fallback_time_nanos);
+            (workflow_start_time_nanos, engine.clock().now_nanos())
         };
-
-        // Determine deterministic "now" with priority:
-        // 1. workflow_task_time_nanos (most recent DecisionTaskStarted)
-        // 2. workflow_start_time_nanos (WorkflowExecutionStarted)
-        // 3. task.started_timestamp (fallback if history missing)
-        let current_time_nanos = workflow_task_time_nanos
-            .or(workflow_start_time_nanos)
-            .or(task.started_timestamp)
-            .unwrap_or(0);
 
         // Convert start time to DateTime for WorkflowInfo
         let start_time = if let Some(start_nanos) = workflow_start_time_nanos {
@@ -897,11 +930,11 @@ impl WorkflowExecutor {
         });
 
         // Seed the context from the replay engine in one handoff: the engine produces
-        // a ReplayState (its caches + replay flags + deterministic clock), the context
+        // a ReplayState (its caches + the shared deterministic clock), the context
         // consumes it. No per-call-site cache repackaging or replay-flag setters.
         let replay_state = {
             let engine = engine_arc.lock().unwrap();
-            engine.to_replay_state(current_time_nanos)
+            engine.to_replay_state()
         };
 
         let context = WorkflowContext::with_replay_state(
@@ -1232,10 +1265,15 @@ impl WorkflowExecutor {
         self.cache.insert(key, cached);
 
         let mut engine = engine_arc.lock().unwrap();
-        let decisions = engine.decisions_helper.get_pending_decisions();
 
-        // Verify replay determinism if in replay mode
-        if engine.is_replay {
+        // Non-determinism check for the replayed segment: a deterministic
+        // re-execution can only re-emit decisions the history already contains
+        // (those are absorbed by pre-initiated state machines), so any decision
+        // recorded while the clock still said "replaying" diverges from history.
+        // Matching against an empty event list turns each into an
+        // ExtraReplayDecision error with the decision preserved.
+        let divergent = std::mem::take(&mut engine.replay_divergent_decisions);
+        if !divergent.is_empty() {
             let replay_context = ReplayContext::new(
                 &workflow_type,
                 &workflow_id,
@@ -1246,23 +1284,8 @@ impl WorkflowExecutor {
                 "",
             );
 
-            // Find the last DecisionTaskStarted event ID to extract only new events
-            let last_decision_task_completed_id = events
-                .iter()
-                .rev()
-                .find(|e| e.event_type == EventType::DecisionTaskCompleted)
-                .map(|e| e.event_id)
-                .unwrap_or(0);
-
-            // Extract events that occurred since the last decision task
-            let new_history_events: Vec<HistoryEvent> = events
-                .iter()
-                .filter(|e| e.event_id > last_decision_task_completed_id)
-                .cloned()
-                .collect();
-
             if let Err(non_deterministic_error) =
-                match_replay_with_history(&decisions, &new_history_events, &replay_context)
+                match_replay_with_history(&divergent, &[], &replay_context)
             {
                 error!(
                     workflow_id = %workflow_id,
@@ -1270,13 +1293,9 @@ impl WorkflowExecutor {
                     "non-determinism detected"
                 );
 
-                // For now, we log the error and continue
-                // In the future, this should apply NonDeterministicWorkflowPolicy:
-                // - BlockWorkflow: return error causing DecisionTaskFailed
-                // - FailWorkflow: generate FailWorkflowExecution decision
-
-                // TODO: Apply NonDeterministicWorkflowPolicy based on worker configuration
-                // For now, we'll fail the workflow execution
+                // TODO: Apply NonDeterministicWorkflowPolicy based on worker
+                // configuration (BlockWorkflow: fail the decision task instead).
+                // For now, we fail the workflow execution.
                 engine.decisions_helper.fail_workflow_execution(
                     format!(
                         "Non-deterministic workflow execution: {}",
@@ -1286,6 +1305,8 @@ impl WorkflowExecutor {
                 );
             }
         }
+
+        let decisions = engine.decisions_helper.get_pending_decisions();
 
         // Mark decisions as sent to prevent them from being returned again
         engine.decisions_helper.mark_decisions_sent();
@@ -1534,7 +1555,10 @@ mod tests {
             );
         }
 
-        // Test with a second decision task at T2
+        // Replay the same code against a history that has advanced to a second
+        // decision task at T2: the now() read at the same code point (workflow
+        // start, before any await) must be replay-stable and still observe T1,
+        // not the newest decision task's time.
         let events_with_t2 = vec![
             events[0].clone(),
             events[1].clone(),
@@ -1620,7 +1644,6 @@ mod tests {
         let result2 = executor.execute_decision_task(task2).await.unwrap();
         let (decisions2, _) = result2;
 
-        // Should complete workflow with the timestamp T2
         assert_eq!(decisions2.len(), 1);
         let decision2 = &decisions2[0];
         assert_eq!(
@@ -1628,7 +1651,8 @@ mod tests {
             crabdance_proto::shared::DecisionType::CompleteWorkflowExecution
         );
 
-        // Check that the returned time is T2 (second decision task time)
+        // The same code point must observe the same time on replay: T1, the
+        // decision task in effect where the read originally executed — never T2.
         if let Some(
             crabdance_proto::shared::DecisionAttributes::CompleteWorkflowExecutionDecisionAttributes(
                 attr,
@@ -1638,8 +1662,8 @@ mod tests {
             let result_bytes = attr.result.as_ref().unwrap();
             let returned_nanos = i64::from_le_bytes(result_bytes.as_slice().try_into().unwrap());
             assert_eq!(
-                returned_nanos, t2_nanos,
-                "Expected workflow time to be T2 (second decision task time)"
+                returned_nanos, t1_nanos,
+                "now() at a replayed code point must be replay-stable (T1)"
             );
         } else {
             panic!(
@@ -2039,5 +2063,629 @@ mod tests {
                 decision.attributes
             );
         }
+    }
+
+    // ---- Replay-mode / deterministic-time regression tests (issues #45, #46) ----
+
+    fn history_started(workflow_type: &str, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            event_type: EventType::WorkflowExecutionStarted,
+            attributes: Some(EventAttributes::WorkflowExecutionStartedEventAttributes(
+                Box::new(WorkflowExecutionStartedEventAttributes {
+                    workflow_type: Some(WorkflowType {
+                        name: workflow_type.to_string(),
+                    }),
+                    parent_workflow_execution: None,
+                    task_list: Some(crabdance_proto::shared::TaskList {
+                        name: "test-list".to_string(),
+                        kind: crabdance_proto::shared::TaskListKind::Normal,
+                    }),
+                    input: vec![],
+                    execution_start_to_close_timeout_seconds: 10,
+                    task_start_to_close_timeout_seconds: 10,
+                    identity: "test-identity".to_string(),
+                    continued_execution_run_id: None,
+                    initiator: None,
+                    continued_failure_details: None,
+                    last_completion_result: None,
+                    original_execution_run_id: None,
+                    first_execution_run_id: None,
+                    retry_policy: None,
+                    attempt: 0,
+                    expiration_timestamp: None,
+                    cron_schedule: None,
+                    first_decision_task_backoff_seconds: 0,
+                }),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn decision_scheduled(event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::DecisionTaskScheduled,
+            attributes: Some(EventAttributes::DecisionTaskScheduledEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::DecisionTaskScheduledEventAttributes {
+                        task_list: Some(crabdance_proto::shared::TaskList {
+                            name: "test-list".to_string(),
+                            kind: crabdance_proto::shared::TaskListKind::Normal,
+                        }),
+                        start_to_close_timeout_seconds: 10,
+                        attempt: 0,
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn decision_started(event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::DecisionTaskStarted,
+            attributes: Some(EventAttributes::DecisionTaskStartedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::DecisionTaskStartedEventAttributes {
+                        scheduled_event_id: event_id - 1,
+                        identity: "test-worker".to_string(),
+                        request_id: format!("req-{event_id}"),
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn decision_completed(event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::DecisionTaskCompleted,
+            attributes: Some(EventAttributes::DecisionTaskCompletedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::DecisionTaskCompletedEventAttributes {
+                        scheduled_event_id: event_id - 2,
+                        started_event_id: event_id - 1,
+                        identity: "test-worker".to_string(),
+                        binary_checksum: "checksum".to_string(),
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn timer_started(event_id: i64, timer_id: &str, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::TimerStarted,
+            attributes: Some(EventAttributes::TimerStartedEventAttributes(Box::new(
+                crabdance_proto::shared::TimerStartedEventAttributes {
+                    timer_id: timer_id.to_string(),
+                    start_to_fire_timeout_seconds: 10,
+                    decision_task_completed_event_id: event_id - 1,
+                },
+            ))),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn timer_fired(event_id: i64, started_event_id: i64, timer_id: &str, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::TimerFired,
+            attributes: Some(EventAttributes::TimerFiredEventAttributes(Box::new(
+                crabdance_proto::shared::TimerFiredEventAttributes {
+                    timer_id: timer_id.to_string(),
+                    started_event_id,
+                },
+            ))),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn activity_scheduled(
+        event_id: i64,
+        activity_id: &str,
+        activity_type: &str,
+        ts: i64,
+    ) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskScheduled,
+            attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
+                        activity_id: activity_id.to_string(),
+                        activity_type: Some(ActivityType {
+                            name: activity_type.to_string(),
+                        }),
+                        task_list: Some(crabdance_proto::shared::TaskList {
+                            name: "test-list".to_string(),
+                            kind: crabdance_proto::shared::TaskListKind::Normal,
+                        }),
+                        input: None,
+                        schedule_to_close_timeout_seconds: None,
+                        schedule_to_start_timeout_seconds: None,
+                        start_to_close_timeout_seconds: None,
+                        heartbeat_timeout_seconds: None,
+                        decision_task_completed_event_id: event_id - 1,
+                        retry_policy: None,
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn side_effect_marker(
+        event_id: i64,
+        side_effect_id: u64,
+        value: &[u8],
+        ts: i64,
+    ) -> HistoryEvent {
+        let details = crabdance_workflow::side_effect_serialization::encode_side_effect_details(
+            side_effect_id,
+            value,
+        );
+        HistoryEvent {
+            event_id,
+            event_type: EventType::MarkerRecorded,
+            attributes: Some(EventAttributes::MarkerRecordedEventAttributes(Box::new(
+                crabdance_proto::shared::MarkerRecordedEventAttributes {
+                    marker_name: crabdance_workflow::context::SIDE_EFFECT_MARKER_NAME.to_string(),
+                    details: Some(details),
+                    decision_task_completed_event_id: event_id - 1,
+                    header: None,
+                },
+            ))),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn decision_task(
+        workflow_id: &str,
+        run_id: &str,
+        workflow_type: &str,
+        events: Vec<HistoryEvent>,
+        previous_started_event_id: i64,
+        started_event_id: i64,
+    ) -> PollForDecisionTaskResponse {
+        let started_timestamp = events.last().map(|e| e.timestamp);
+        PollForDecisionTaskResponse {
+            task_token: vec![1],
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: workflow_id.to_string(),
+                run_id: run_id.to_string(),
+            }),
+            workflow_type: Some(WorkflowType {
+                name: workflow_type.to_string(),
+            }),
+            history: Some(History { events }),
+            previous_started_event_id,
+            started_event_id,
+            attempt: 0,
+            backlog_count_hint: 0,
+            queries: None,
+            next_page_token: Some(vec![]),
+            query: None,
+            workflow_execution_task_list: None,
+            scheduled_timestamp: started_timestamp,
+            started_timestamp,
+        }
+    }
+
+    fn make_executor(registry: Arc<WorkflowRegistry>, options: WorkerOptions) -> WorkflowExecutor {
+        WorkflowExecutor::new(
+            registry,
+            Arc::new(WorkflowCache::new(10)),
+            options,
+            "test-list".to_string(),
+            LocalActivityQueue::new(),
+            None,
+        )
+    }
+
+    fn complete_result(decisions: &[Decision]) -> Option<Vec<u8>> {
+        decisions.iter().find_map(|d| match &d.attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::CompleteWorkflowExecutionDecisionAttributes(a),
+            ) => a.result.clone(),
+            _ => None,
+        })
+    }
+
+    /// Reads now() before and after a timer — the two reads must differ, and each
+    /// must be replay-stable.
+    #[derive(Clone)]
+    struct TwoTimeReadsWorkflow;
+
+    impl Workflow for TwoTimeReadsWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let before = ctx.now().timestamp_nanos_opt().unwrap_or(0);
+                ctx.sleep(Duration::from_secs(10)).await;
+                let after = ctx.now().timestamp_nanos_opt().unwrap_or(0);
+                let mut out = before.to_le_bytes().to_vec();
+                out.extend_from_slice(&after.to_le_bytes());
+                Ok(out)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_now_advances_per_decision_task_and_is_replay_stable() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TwoTimeReads", Box::new(TwoTimeReadsWorkflow));
+
+        let t0 = 1_000_000_000_000i64;
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Task 1 ran at T1 (timer scheduled), timer fired, task 2 runs at T2.
+        let events = vec![
+            history_started("TwoTimeReads", t0),
+            decision_scheduled(2, t0),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            timer_fired(6, 5, "0", t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let read_times = |decisions: &[Decision]| {
+            let result = complete_result(decisions).expect("workflow should complete");
+            let before = i64::from_le_bytes(result[0..8].try_into().unwrap());
+            let after = i64::from_le_bytes(result[8..16].try_into().unwrap());
+            (before, after)
+        };
+
+        // Full replay of the task-1 segment plus the live task-2 segment.
+        let executor = make_executor(registry.clone(), WorkerOptions::default());
+        let task = decision_task("time-wf", "r1", "TwoTimeReads", events.clone(), 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (before, after) = read_times(&decisions);
+
+        assert_eq!(
+            before, t1,
+            "read before the timer sees its decision task's time"
+        );
+        assert_eq!(
+            after, t2,
+            "read after the timer sees the next decision task's time"
+        );
+        assert!(
+            before < after,
+            "workflow time must be monotonically non-decreasing"
+        );
+
+        // Replaying the identical history again (fresh executor = evicted cache)
+        // must observe the identical values at both code points.
+        let executor2 = make_executor(registry, WorkerOptions::default());
+        let task2 = decision_task("time-wf", "r1", "TwoTimeReads", events, 3, 8);
+        let (decisions2, _) = executor2.execute_decision_task(task2).await.unwrap();
+        assert_eq!(read_times(&decisions2), (before, after));
+    }
+
+    /// Runs a recorded side effect, then blocks on a timer; completes with the
+    /// side-effect value. The closure draws from a shared counter, so re-execution
+    /// during replay is observable.
+    #[derive(Clone)]
+    struct SideEffectWorkflow {
+        counter: Arc<AtomicU64>,
+    }
+
+    impl Workflow for SideEffectWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            let counter = self.counter.clone();
+            Box::pin(async move {
+                let value: u64 = ctx
+                    .side_effect(|| counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+                    .await;
+                ctx.sleep(Duration::from_secs(10)).await;
+                Ok(value.to_le_bytes().to_vec())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_side_effect_replays_recorded_value_without_reexecution() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "SideEffectWf",
+            Box::new(SideEffectWorkflow {
+                counter: counter.clone(),
+            }),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Task 1: live execution — the side effect runs once and records a marker.
+        let executor = make_executor(registry.clone(), WorkerOptions::default());
+        let task1_events = vec![
+            history_started("SideEffectWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let task1 = decision_task("se-wf", "r1", "SideEffectWf", task1_events, 0, 3);
+        let (decisions1, _) = executor.execute_decision_task(task1).await.unwrap();
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            decisions1
+                .iter()
+                .any(|d| d.decision_type == crabdance_proto::shared::DecisionType::RecordMarker),
+            "live execution records the side-effect marker"
+        );
+
+        // Task 2 history: the recorded marker (value 0), the timer, and its firing.
+        let recorded_value = serde_json::to_vec(&0u64).unwrap();
+        let task2_events = vec![
+            history_started("SideEffectWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            side_effect_marker(5, 0, &recorded_value, t1),
+            timer_started(6, "1", t1),
+            timer_fired(7, 6, "1", t2),
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+        ];
+
+        // Sticky replay: same executor, cached engine.
+        let task2 = decision_task("se-wf", "r1", "SideEffectWf", task2_events.clone(), 3, 9);
+        let (decisions2, _) = executor.execute_decision_task(task2).await.unwrap();
+        assert_eq!(
+            complete_result(&decisions2),
+            Some(0u64.to_le_bytes().to_vec()),
+            "replay returns the recorded side-effect value"
+        );
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the side-effect closure must not re-run during sticky replay"
+        );
+        assert!(
+            !decisions2
+                .iter()
+                .any(|d| d.decision_type == crabdance_proto::shared::DecisionType::RecordMarker),
+            "replay must not emit a duplicate side-effect marker"
+        );
+
+        // Post-eviction full replay: fresh executor (empty cache), same history.
+        let executor2 = make_executor(registry, WorkerOptions::default());
+        let task2_again = decision_task("se-wf", "r1", "SideEffectWf", task2_events, 3, 9);
+        let (decisions3, _) = executor2.execute_decision_task(task2_again).await.unwrap();
+        assert_eq!(
+            complete_result(&decisions3),
+            Some(0u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the side-effect closure must not re-run during a post-eviction full replay"
+        );
+        assert!(
+            !decisions3
+                .iter()
+                .any(|d| d.decision_type == crabdance_proto::shared::DecisionType::RecordMarker),
+            "full replay must not emit a duplicate side-effect marker"
+        );
+    }
+
+    /// Calls get_version for a change id, then blocks on a timer; completes with
+    /// the version.
+    #[derive(Clone)]
+    struct VersionedWorkflow;
+
+    impl Workflow for VersionedWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let version =
+                    ctx.get_version("change-1", crabdance_workflow::context::DEFAULT_VERSION, 1);
+                ctx.sleep(Duration::from_secs(10)).await;
+                Ok(version.to_le_bytes().to_vec())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_version_returns_default_version_on_replay() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("VersionedWf", Box::new(VersionedWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // History produced by code that predates the get_version call: no version
+        // marker anywhere. Replaying the new code must take the old path
+        // (DEFAULT_VERSION), not max_supported.
+        let events = vec![
+            history_started("VersionedWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            timer_fired(6, 5, "0", t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("ver-wf", "r1", "VersionedWf", events, 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert_eq!(
+            complete_result(&decisions),
+            Some(
+                crabdance_workflow::context::DEFAULT_VERSION
+                    .to_le_bytes()
+                    .to_vec()
+            ),
+            "a change id absent from history must resolve to DEFAULT_VERSION during replay"
+        );
+        assert!(
+            !decisions
+                .iter()
+                .any(|d| d.decision_type == crabdance_proto::shared::DecisionType::RecordMarker),
+            "replay must not record a version marker"
+        );
+    }
+
+    /// Diverges from recorded history: sleeps on a timer where the recorded
+    /// execution scheduled an activity.
+    #[derive(Clone)]
+    struct DivergentWorkflow;
+
+    impl Workflow for DivergentWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                ctx.sleep(Duration::from_secs(10)).await;
+                let res = ctx
+                    .execute_activity(
+                        "test_activity",
+                        None,
+                        crabdance_core::ActivityOptions::default(),
+                    )
+                    .await?;
+                Ok(res)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_divergent_replay_is_detected_on_production_path() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("DivergentWf", Box::new(DivergentWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The recorded execution scheduled an activity in its first decision task;
+        // the code now starts a timer there instead.
+        let events = vec![
+            history_started("DivergentWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("div-wf", "r1", "DivergentWf", events, 3, 7);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        let fail_reason = decisions.iter().find_map(|d| match &d.attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::FailWorkflowExecutionDecisionAttributes(a),
+            ) => a.reason.clone(),
+            _ => None,
+        });
+        let reason = fail_reason.expect("a replayed history mismatch must fail the workflow");
+        assert!(
+            reason.contains("Non-deterministic"),
+            "failure reason should identify non-determinism, got: {reason}"
+        );
+    }
+
+    /// Records the `is_replaying` flag each interceptor invocation observes.
+    struct ReplayCaptureInterceptor {
+        seen: Mutex<Vec<bool>>,
+    }
+
+    impl crabdance_core::Interceptor for ReplayCaptureInterceptor {
+        fn before(&self, ctx: &InterceptorContext) -> crabdance_core::CadenceResult<()> {
+            self.seen.lock().unwrap().push(ctx.is_replaying);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_interceptor_context_reflects_replay_state() {
+        let interceptor = Arc::new(ReplayCaptureInterceptor {
+            seen: Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TwoTimeReads", Box::new(TwoTimeReadsWorkflow));
+
+        let options = WorkerOptions {
+            interceptors: vec![interceptor.clone()],
+            ..Default::default()
+        };
+        let executor = make_executor(registry, options);
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // First-ever decision task: nothing to replay.
+        let task1_events = vec![
+            history_started("TwoTimeReads", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let task1 = decision_task("icpt-wf", "r1", "TwoTimeReads", task1_events, 0, 3);
+        executor.execute_decision_task(task1).await.unwrap();
+
+        // Second decision task replays the first segment.
+        let task2_events = vec![
+            history_started("TwoTimeReads", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            timer_fired(6, 5, "0", t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+        let task2 = decision_task("icpt-wf", "r1", "TwoTimeReads", task2_events, 3, 8);
+        executor.execute_decision_task(task2).await.unwrap();
+
+        assert_eq!(
+            *interceptor.seen.lock().unwrap(),
+            vec![false, true],
+            "interceptor must observe live on the first task and replaying afterwards"
+        );
     }
 }
