@@ -9,15 +9,18 @@ use crabdance_core::{
     Operation, Outcome, ReplayContext, WorkflowInfo,
 };
 use crabdance_proto::shared::{
-    ActivityType, ContinueAsNewWorkflowExecutionDecisionAttributes, Decision,
+    ActivityType, ContinueAsNewWorkflowExecutionDecisionAttributes, Decision, Memo,
     RequestCancelExternalWorkflowExecutionDecisionAttributes,
-    ScheduleActivityTaskDecisionAttributes, SignalExternalWorkflowExecutionDecisionAttributes,
+    ScheduleActivityTaskDecisionAttributes, SearchAttributes,
+    SignalExternalWorkflowExecutionDecisionAttributes,
     StartChildWorkflowExecutionDecisionAttributes, StartTimerDecisionAttributes, TaskList,
     TaskListKind, WorkflowType,
 };
 use crabdance_proto::workflow_service::PollForDecisionTaskResponse;
 use crabdance_proto::{QueryResultType, WorkflowQueryResult};
-use crabdance_workflow::commands::WorkflowCommand;
+use crabdance_workflow::commands::{
+    ContinueAsNewWorkflowCommand, StartChildWorkflowCommand, WorkflowCommand,
+};
 use crabdance_workflow::context::{CommandSink, WorkflowContext};
 use crabdance_workflow::dispatcher::{WorkflowDispatcher, WorkflowTask};
 use std::sync::atomic::AtomicU64;
@@ -199,6 +202,148 @@ fn note_divergence_if_replaying(
         .and_then(|machine| machine.get_decision());
     if let Some(decision) = divergent {
         engine.note_replay_divergence(decision);
+    }
+}
+
+/// Map the authoring-crate workflow-ID-reuse policy onto its wire enum.
+fn convert_workflow_id_reuse_policy(
+    policy: crabdance_core::WorkflowIdReusePolicy,
+) -> crabdance_proto::shared::WorkflowIdReusePolicy {
+    use crabdance_core::WorkflowIdReusePolicy as Core;
+    use crabdance_proto::shared::WorkflowIdReusePolicy as Wire;
+    match policy {
+        Core::AllowDuplicateFailedOnly => Wire::AllowDuplicateFailedOnly,
+        Core::AllowDuplicate => Wire::AllowDuplicate,
+        Core::RejectDuplicate => Wire::RejectDuplicate,
+        Core::TerminateIfRunning => Wire::TerminateIfRunning,
+    }
+}
+
+/// Map the authoring-crate parent-close policy onto its wire enum.
+fn convert_parent_close_policy(
+    policy: crabdance_core::ParentClosePolicy,
+) -> crabdance_proto::shared::ParentClosePolicy {
+    use crabdance_core::ParentClosePolicy as Core;
+    use crabdance_proto::shared::ParentClosePolicy as Wire;
+    match policy {
+        Core::Terminate => Wire::Terminate,
+        Core::RequestCancel => Wire::RequestCancel,
+        Core::Abandon => Wire::Abandon,
+    }
+}
+
+/// Build a wire `Memo` from an iterator of key/value payload pairs, returning
+/// `None` when there are no fields so the common path leaves the memo unset.
+fn memo_from_pairs<I>(pairs: Option<I>) -> Option<Memo>
+where
+    I: IntoIterator<Item = (String, Vec<u8>)>,
+{
+    let fields: HashMap<String, Vec<u8>> = pairs?.into_iter().collect();
+    if fields.is_empty() {
+        None
+    } else {
+        Some(Memo { fields })
+    }
+}
+
+/// Build wire `SearchAttributes` from an iterator of key/value payload pairs,
+/// returning `None` when there are no fields.
+fn search_attributes_from_pairs<I>(pairs: Option<I>) -> Option<SearchAttributes>
+where
+    I: IntoIterator<Item = (String, Vec<u8>)>,
+{
+    let indexed_fields: HashMap<String, Vec<u8>> = pairs?.into_iter().collect();
+    if indexed_fields.is_empty() {
+        None
+    } else {
+        Some(SearchAttributes { indexed_fields })
+    }
+}
+
+/// Map the authoring-crate retry policy onto its wire representation.
+fn convert_retry_policy(
+    policy: crabdance_core::RetryPolicy,
+) -> crabdance_proto::shared::RetryPolicy {
+    crabdance_proto::shared::RetryPolicy {
+        initial_interval_in_seconds: policy.initial_interval.as_secs() as i32,
+        backoff_coefficient: policy.backoff_coefficient,
+        maximum_interval_in_seconds: policy.maximum_interval.as_secs() as i32,
+        maximum_attempts: policy.maximum_attempts,
+        non_retryable_error_types: policy.non_retryable_error_types,
+        expiration_interval_in_seconds: policy.expiration_interval.as_secs() as i32,
+    }
+}
+
+/// Build the wire attributes for a `StartChildWorkflowExecution` decision,
+/// threading every option the authoring API accepts (parent-close and
+/// workflow-ID-reuse policies, memo, search attributes) plus the outbound
+/// propagation `header` onto the decision.
+fn build_start_child_workflow_attrs(
+    cmd: &StartChildWorkflowCommand,
+    header: Option<crabdance_proto::shared::Header>,
+) -> StartChildWorkflowExecutionDecisionAttributes {
+    StartChildWorkflowExecutionDecisionAttributes {
+        domain: cmd.options.domain.clone().unwrap_or_default(),
+        workflow_id: cmd.workflow_id.clone(),
+        workflow_type: Some(WorkflowType {
+            name: cmd.workflow_type.clone(),
+        }),
+        task_list: Some(TaskList {
+            name: cmd.options.task_list.clone().unwrap_or_default(),
+            kind: TaskListKind::Normal,
+        }),
+        input: cmd.args.clone(),
+        execution_start_to_close_timeout_seconds: Some(
+            cmd.options.execution_start_to_close_timeout.as_secs() as i32,
+        ),
+        task_start_to_close_timeout_seconds: Some(
+            cmd.options.task_start_to_close_timeout.as_secs() as i32,
+        ),
+        retry_policy: cmd.options.retry_policy.clone().map(convert_retry_policy),
+        cron_schedule: cmd.options.cron_schedule.clone(),
+        header,
+        memo: memo_from_pairs(cmd.options.memo.clone()),
+        search_attributes: search_attributes_from_pairs(cmd.options.search_attributes.clone()),
+        workflow_id_reuse_policy: Some(convert_workflow_id_reuse_policy(
+            cmd.options.workflow_id_reuse_policy,
+        )),
+        parent_close_policy: Some(convert_parent_close_policy(cmd.options.parent_close_policy)),
+        control: None,
+        decision_task_completed_event_id: 0,
+    }
+}
+
+/// Build the wire attributes for a `ContinueAsNewWorkflowExecution` decision,
+/// threading the memo and search attributes from the continue-as-new options
+/// plus the outbound propagation `header` onto the decision.
+fn build_continue_as_new_attrs(
+    cmd: ContinueAsNewWorkflowCommand,
+    header: Option<crabdance_proto::shared::Header>,
+) -> ContinueAsNewWorkflowExecutionDecisionAttributes {
+    ContinueAsNewWorkflowExecutionDecisionAttributes {
+        workflow_type: Some(WorkflowType {
+            name: cmd.workflow_type,
+        }),
+        task_list: Some(TaskList {
+            name: cmd.options.task_list,
+            kind: TaskListKind::Normal,
+        }),
+        input: cmd.input,
+        execution_start_to_close_timeout_seconds: Some(
+            cmd.options.execution_start_to_close_timeout.as_secs() as i32,
+        ),
+        task_start_to_close_timeout_seconds: Some(
+            cmd.options.task_start_to_close_timeout.as_secs() as i32,
+        ),
+        backoff_start_interval_in_seconds: None,
+        retry_policy: cmd.options.retry_policy.map(convert_retry_policy),
+        initiator: None,
+        failure_details: None,
+        last_completion_result: None,
+        cron_schedule: cmd.options.cron_schedule,
+        header,
+        memo: memo_from_pairs(cmd.options.memo),
+        search_attributes: search_attributes_from_pairs(cmd.options.search_attributes),
     }
 }
 
@@ -390,43 +535,7 @@ impl CommandSink for ReplayCommandSink {
                     return Ok(Vec::new());
                 }
                 WorkflowCommand::StartChildWorkflow(cmd) => {
-                    let attrs = StartChildWorkflowExecutionDecisionAttributes {
-                        domain: cmd.options.domain.unwrap_or_default(),
-                        workflow_id: cmd.workflow_id.clone(),
-                        workflow_type: Some(crabdance_proto::shared::WorkflowType {
-                            name: cmd.workflow_type,
-                        }),
-                        task_list: Some(TaskList {
-                            name: cmd.options.task_list.unwrap_or_default(),
-                            kind: TaskListKind::Normal,
-                        }),
-                        input: cmd.args,
-                        execution_start_to_close_timeout_seconds: Some(
-                            cmd.options.execution_start_to_close_timeout.as_secs() as i32,
-                        ),
-                        task_start_to_close_timeout_seconds: Some(
-                            cmd.options.task_start_to_close_timeout.as_secs() as i32,
-                        ),
-                        retry_policy: cmd.options.retry_policy.map(|p| {
-                            crabdance_proto::shared::RetryPolicy {
-                                initial_interval_in_seconds: p.initial_interval.as_secs() as i32,
-                                backoff_coefficient: p.backoff_coefficient,
-                                maximum_interval_in_seconds: p.maximum_interval.as_secs() as i32,
-                                maximum_attempts: p.maximum_attempts,
-                                non_retryable_error_types: p.non_retryable_error_types,
-                                expiration_interval_in_seconds: p.expiration_interval.as_secs()
-                                    as i32,
-                            }
-                        }),
-                        cron_schedule: cmd.options.cron_schedule,
-                        header: outbound_header.clone(),
-                        memo: None,
-                        search_attributes: None,
-                        workflow_id_reuse_policy: None,
-                        parent_close_policy: None,
-                        control: None,
-                        decision_task_completed_event_id: 0,
-                    };
+                    let attrs = build_start_child_workflow_attrs(&cmd, outbound_header.clone());
 
                     let decision_proto = Decision {
                         decision_type:
@@ -487,41 +596,7 @@ impl CommandSink for ReplayCommandSink {
                 WorkflowCommand::ContinueAsNewWorkflow(cmd) => {
                     let mut engine_lock = engine.lock().unwrap();
 
-                    let attrs = ContinueAsNewWorkflowExecutionDecisionAttributes {
-                        workflow_type: Some(WorkflowType {
-                            name: cmd.workflow_type,
-                        }),
-                        task_list: Some(TaskList {
-                            name: cmd.options.task_list,
-                            kind: TaskListKind::Normal,
-                        }),
-                        input: cmd.input,
-                        execution_start_to_close_timeout_seconds: Some(
-                            cmd.options.execution_start_to_close_timeout.as_secs() as i32,
-                        ),
-                        task_start_to_close_timeout_seconds: Some(
-                            cmd.options.task_start_to_close_timeout.as_secs() as i32,
-                        ),
-                        backoff_start_interval_in_seconds: None,
-                        retry_policy: cmd.options.retry_policy.map(|p| {
-                            crabdance_proto::shared::RetryPolicy {
-                                initial_interval_in_seconds: p.initial_interval.as_secs() as i32,
-                                backoff_coefficient: p.backoff_coefficient,
-                                maximum_interval_in_seconds: p.maximum_interval.as_secs() as i32,
-                                maximum_attempts: p.maximum_attempts,
-                                non_retryable_error_types: p.non_retryable_error_types,
-                                expiration_interval_in_seconds: p.expiration_interval.as_secs()
-                                    as i32,
-                            }
-                        }),
-                        initiator: None,
-                        failure_details: None,
-                        last_completion_result: None,
-                        cron_schedule: cmd.options.cron_schedule,
-                        header: None,
-                        memo: None,
-                        search_attributes: None,
-                    };
+                    let attrs = build_continue_as_new_attrs(cmd, outbound_header);
 
                     engine_lock
                         .decisions_helper
@@ -3255,5 +3330,143 @@ mod tests {
             vec![false, true],
             "interceptor must observe live on the first task and replaying afterwards"
         );
+    }
+
+    fn test_header(key: &str, value: &[u8]) -> crabdance_proto::shared::Header {
+        let mut fields = HashMap::new();
+        fields.insert(key.to_string(), value.to_vec());
+        crabdance_proto::shared::Header { fields }
+    }
+
+    #[test]
+    fn test_build_start_child_workflow_attrs_carries_all_options() {
+        let mut memo = HashMap::new();
+        memo.insert("memo-key".to_string(), b"memo-value".to_vec());
+        let mut search = HashMap::new();
+        search.insert("sa-key".to_string(), b"sa-value".to_vec());
+
+        let cmd = StartChildWorkflowCommand {
+            workflow_id: "child-wf".to_string(),
+            workflow_type: "ChildType".to_string(),
+            args: Some(b"input".to_vec()),
+            options: crabdance_core::ChildWorkflowOptions {
+                domain: Some("child-domain".to_string()),
+                workflow_id: "child-wf".to_string(),
+                task_list: Some("child-list".to_string()),
+                retry_policy: None,
+                cron_schedule: Some("* * * * *".to_string()),
+                execution_start_to_close_timeout: Duration::from_secs(30),
+                task_start_to_close_timeout: Duration::from_secs(10),
+                wait_for_cancellation: false,
+                workflow_id_reuse_policy: crabdance_core::WorkflowIdReusePolicy::RejectDuplicate,
+                parent_close_policy: crabdance_core::ParentClosePolicy::Abandon,
+                memo: Some(memo),
+                search_attributes: Some(search),
+            },
+        };
+
+        let header = test_header("traceparent", b"00-trace-01");
+        let attrs = build_start_child_workflow_attrs(&cmd, Some(header.clone()));
+
+        assert_eq!(attrs.domain, "child-domain");
+        assert_eq!(attrs.workflow_id, "child-wf");
+        assert_eq!(
+            attrs.parent_close_policy,
+            Some(crabdance_proto::shared::ParentClosePolicy::Abandon)
+        );
+        assert_eq!(
+            attrs.workflow_id_reuse_policy,
+            Some(crabdance_proto::shared::WorkflowIdReusePolicy::RejectDuplicate)
+        );
+        assert_eq!(
+            attrs.memo.as_ref().unwrap().fields.get("memo-key"),
+            Some(&b"memo-value".to_vec())
+        );
+        assert_eq!(
+            attrs
+                .search_attributes
+                .as_ref()
+                .unwrap()
+                .indexed_fields
+                .get("sa-key"),
+            Some(&b"sa-value".to_vec())
+        );
+        assert_eq!(attrs.header, Some(header));
+    }
+
+    #[test]
+    fn test_build_start_child_workflow_attrs_uses_defaults() {
+        let cmd = StartChildWorkflowCommand {
+            workflow_id: "child-wf".to_string(),
+            workflow_type: "ChildType".to_string(),
+            args: None,
+            options: crabdance_core::ChildWorkflowOptions::default(),
+        };
+
+        let attrs = build_start_child_workflow_attrs(&cmd, None);
+
+        // Policies are always sent (Go parity), defaulting to the option defaults.
+        assert_eq!(
+            attrs.parent_close_policy,
+            Some(crabdance_proto::shared::ParentClosePolicy::Terminate)
+        );
+        assert_eq!(
+            attrs.workflow_id_reuse_policy,
+            Some(crabdance_proto::shared::WorkflowIdReusePolicy::AllowDuplicateFailedOnly)
+        );
+        assert!(attrs.memo.is_none());
+        assert!(attrs.search_attributes.is_none());
+        assert!(attrs.header.is_none());
+    }
+
+    #[test]
+    fn test_build_continue_as_new_attrs_carries_all_options() {
+        let cmd = ContinueAsNewWorkflowCommand {
+            workflow_type: "NextRun".to_string(),
+            input: Some(b"next-input".to_vec()),
+            options: crabdance_workflow::context::ContinueAsNewOptions {
+                task_list: "can-list".to_string(),
+                execution_start_to_close_timeout: Duration::from_secs(60),
+                task_start_to_close_timeout: Duration::from_secs(20),
+                retry_policy: None,
+                cron_schedule: Some("0 * * * *".to_string()),
+                memo: Some(vec![("memo-key".to_string(), b"memo-value".to_vec())]),
+                search_attributes: Some(vec![("sa-key".to_string(), b"sa-value".to_vec())]),
+            },
+        };
+
+        let header = test_header("traceparent", b"00-trace-02");
+        let attrs = build_continue_as_new_attrs(cmd, Some(header.clone()));
+
+        assert_eq!(attrs.input, Some(b"next-input".to_vec()));
+        assert_eq!(
+            attrs.memo.as_ref().unwrap().fields.get("memo-key"),
+            Some(&b"memo-value".to_vec())
+        );
+        assert_eq!(
+            attrs
+                .search_attributes
+                .as_ref()
+                .unwrap()
+                .indexed_fields
+                .get("sa-key"),
+            Some(&b"sa-value".to_vec())
+        );
+        assert_eq!(attrs.header, Some(header));
+    }
+
+    #[test]
+    fn test_build_continue_as_new_attrs_uses_defaults() {
+        let cmd = ContinueAsNewWorkflowCommand {
+            workflow_type: "NextRun".to_string(),
+            input: None,
+            options: crabdance_workflow::context::ContinueAsNewOptions::default(),
+        };
+
+        let attrs = build_continue_as_new_attrs(cmd, None);
+
+        assert!(attrs.memo.is_none());
+        assert!(attrs.search_attributes.is_none());
+        assert!(attrs.header.is_none());
     }
 }
