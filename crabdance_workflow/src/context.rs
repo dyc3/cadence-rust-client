@@ -1878,9 +1878,7 @@ impl Future for CancellableActivity {
 }
 
 // Re-export types from future module
-pub use crate::future::{
-    ActivityError, DefaultActivityError, DefaultWorkflowError, TimerFuture, WorkflowError,
-};
+pub use crate::future::{ActivityError, DefaultActivityError, DefaultWorkflowError, WorkflowError};
 
 // Workflow logging is native via `tracing` — see WorkflowContext::log_info etc., which
 // emit through `tracing` with a replay-aware guard. The previous `Logger`/`ConsoleLogger`
