@@ -247,6 +247,18 @@ fn should_retry(error: &ActivityError, retry_policy: &Option<RetryPolicy>, attem
         return false;
     }
 
+    // An error whose Go-scheme reason is declared non-retryable by the policy is
+    // never retried, regardless of variant. Mirrors the Go client's
+    // `getRetryBackoffWithNowTime` `NonRetriableErrorReasons` check, where the
+    // reason is derived from `getErrorDetails`.
+    if !policy.non_retryable_error_types.is_empty() {
+        let reason = error_reason(error);
+        if policy.non_retryable_error_types.contains(&reason) {
+            debug!(%reason, "error reason listed as non-retryable in policy");
+            return false;
+        }
+    }
+
     // Check error type - non-retryable errors should not be retried
     match error {
         ActivityError::NonRetryable(_) => {
@@ -273,11 +285,25 @@ fn should_retry(error: &ActivityError, retry_policy: &Option<RetryPolicy>, attem
         | ActivityError::Panic(_)
         | ActivityError::Application(_)
         | ActivityError::Custom { .. } => {
-            // TODO: Check against non_retryable_error_types in policy
             debug!("execution error, will retry");
             true
         }
     }
+}
+
+/// Compute the Go-scheme failure reason for an activity error, used to match
+/// against the retry policy's `non_retryable_error_types`.
+///
+/// Mirrors the Go client's `getErrorDetails`: a custom error yields its
+/// caller-chosen reason, while every other variant collapses to an
+/// SDK-internal reason (`cadenceInternal:Generic`, `:Panic`, `:Canceled`, or a
+/// `:Timeout <type>`). The mapping is delegated to the single canonical bridge
+/// so this stays in lockstep with the wire encoding.
+fn error_reason(error: &ActivityError) -> String {
+    let cadence_error = crate::error_encoding_bridge::activity_error_to_cadence(error);
+    crabdance_core::encode_error_details(&cadence_error)
+        .map(|(reason, _)| reason)
+        .unwrap_or_else(|_| crabdance_core::ERR_REASON_GENERIC.to_string())
 }
 
 /// Calculate backoff duration for a retry attempt
@@ -525,6 +551,137 @@ mod tests {
                 }
             })
         }
+    }
+
+    fn retry_policy_with_non_retryable(non_retryable: Vec<String>) -> RetryPolicy {
+        RetryPolicy {
+            initial_interval: Duration::from_millis(10),
+            backoff_coefficient: 2.0,
+            maximum_interval: Duration::from_secs(1),
+            maximum_attempts: 5,
+            non_retryable_error_types: non_retryable,
+            expiration_interval: Duration::from_secs(0),
+        }
+    }
+
+    #[test]
+    fn test_should_retry_custom_error_reason_not_in_list_is_retried() {
+        let policy = Some(retry_policy_with_non_retryable(vec![
+            "OtherReason".to_string()
+        ]));
+        let err = ActivityError::custom_with_details("BizFailure", Vec::new());
+        assert!(
+            should_retry(&err, &policy, 0),
+            "custom error whose reason is not listed should be retried"
+        );
+    }
+
+    #[test]
+    fn test_should_retry_custom_error_reason_in_list_is_not_retried() {
+        let policy = Some(retry_policy_with_non_retryable(vec![
+            "BizFailure".to_string()
+        ]));
+        let err = ActivityError::custom_with_details("BizFailure", Vec::new());
+        assert!(
+            !should_retry(&err, &policy, 0),
+            "custom error whose reason is listed as non-retryable must not be retried"
+        );
+    }
+
+    #[test]
+    fn test_should_retry_generic_error_matches_internal_generic_reason() {
+        // Non-custom variants collapse to `cadenceInternal:Generic`, so listing
+        // that reason makes an execution failure non-retryable (Go parity).
+        let policy = Some(retry_policy_with_non_retryable(vec![
+            crabdance_core::ERR_REASON_GENERIC.to_string(),
+        ]));
+        let err = ActivityError::execution_failed("boom");
+        assert!(
+            !should_retry(&err, &policy, 0),
+            "generic failure should not be retried when its internal reason is listed"
+        );
+
+        // Without the reason listed, the same error is retryable.
+        let policy = Some(retry_policy_with_non_retryable(vec![]));
+        assert!(should_retry(&err, &policy, 0));
+    }
+
+    // Test activity that always fails with a custom error, counting attempts.
+    #[derive(Clone)]
+    struct CustomFailActivity {
+        attempts: Arc<AtomicI32>,
+        reason: String,
+    }
+    impl Activity for CustomFailActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let attempts = self.attempts.clone();
+            let reason = self.reason.clone();
+            Box::pin(async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ActivityError::custom_with_details(reason, Vec::new()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_non_retryable_custom_error_runs_once() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        let attempts = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "CustomFailActivity",
+            Box::new(CustomFailActivity {
+                attempts: attempts.clone(),
+                reason: "BizFailure".to_string(),
+            }),
+        );
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = LocalActivityTask {
+            activity_id: "test-nonretry".to_string(),
+            activity_type: "CustomFailActivity".to_string(),
+            args: None,
+            options: LocalActivityOptions {
+                schedule_to_close_timeout: Duration::from_secs(10),
+                retry_policy: Some(retry_policy_with_non_retryable(vec![
+                    "BizFailure".to_string()
+                ])),
+            },
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            result_sender: result_tx,
+        };
+
+        queue.send(task).expect("Failed to send task");
+
+        let executor_handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = executor.run() => {},
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            }
+        });
+
+        let result = result_rx.await.expect("Failed to receive result");
+        assert!(
+            result.is_err(),
+            "non-retryable error should surface as failure"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "activity with non-retryable reason must run exactly once"
+        );
+
+        drop(queue);
+        let _ = tokio::time::timeout(Duration::from_secs(1), executor_handle).await;
     }
 
     #[tokio::test]

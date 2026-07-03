@@ -17,9 +17,6 @@ pub type ChildWorkflowFuture =
 pub type ActivityFuture =
     Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultActivityError>> + Send>>;
 
-/// Future for timer
-pub type TimerFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
-
 /// Classification of activity failure types
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivityFailureType {

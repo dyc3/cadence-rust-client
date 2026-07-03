@@ -323,14 +323,6 @@ pub struct FeatureFlags {
     pub enable_async_workflow_consistency: bool,
 }
 
-/// Non-deterministic workflow policy
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum NonDeterministicWorkflowPolicy {
-    #[default]
-    BlockWorkflow,
-    FailWorkflow,
-}
-
 /// Shadow mode for workflow shadower
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShadowMode {

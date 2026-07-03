@@ -141,7 +141,6 @@ struct ReplayCommandSink {
     default_task_list: String,
     #[expect(dead_code)]
     local_activity_queue: LocalActivityQueue,
-    #[expect(dead_code)]
     workflow_info: WorkflowInfo,
     // Track pending local activity submissions
     pending_local_activity_submissions: Arc<Mutex<Vec<PendingLocalActivitySubmission>>>,
@@ -319,13 +318,26 @@ fn build_start_child_workflow_attrs(
     }
 }
 
-/// Build the wire attributes for a `ContinueAsNewWorkflowExecution` decision,
-/// threading the memo and search attributes from the continue-as-new options
-/// plus the outbound propagation `header` onto the decision.
+/// Build the wire attributes for a `ContinueAsNewWorkflowExecution` decision.
+///
+/// Memo and search attributes follow Go's semantics: when the continue-as-new
+/// options specify them they win, otherwise the current run's values
+/// (`inherited_memo` / `inherited_search_attributes`, sourced from the
+/// `WorkflowInfo`) are carried forward. The outbound propagation `header` is
+/// threaded on unconditionally.
 fn build_continue_as_new_attrs(
     cmd: ContinueAsNewWorkflowCommand,
     header: Option<crabdance_proto::shared::Header>,
+    inherited_memo: Option<HashMap<String, Vec<u8>>>,
+    inherited_search_attributes: Option<HashMap<String, Vec<u8>>>,
 ) -> ContinueAsNewWorkflowExecutionDecisionAttributes {
+    let memo =
+        memo_from_pairs(cmd.options.memo).or_else(|| inherited_memo.map(|fields| Memo { fields }));
+    let search_attributes =
+        search_attributes_from_pairs(cmd.options.search_attributes).or_else(|| {
+            inherited_search_attributes.map(|indexed_fields| SearchAttributes { indexed_fields })
+        });
+
     ContinueAsNewWorkflowExecutionDecisionAttributes {
         workflow_type: Some(WorkflowType {
             name: cmd.workflow_type,
@@ -348,8 +360,8 @@ fn build_continue_as_new_attrs(
         last_completion_result: None,
         cron_schedule: cmd.options.cron_schedule,
         header,
-        memo: memo_from_pairs(cmd.options.memo),
-        search_attributes: search_attributes_from_pairs(cmd.options.search_attributes),
+        memo,
+        search_attributes,
     }
 }
 
@@ -363,6 +375,10 @@ impl CommandSink for ReplayCommandSink {
         let pending_local_activity_submissions = self.pending_local_activity_submissions.clone();
         let local_activity_wakers = self.local_activity_wakers.clone();
         let marker_sequence = self.marker_sequence.clone();
+        // Snapshot the current run's memo / search attributes so continue-as-new can
+        // inherit them when its options omit them (Go parity).
+        let inherited_memo = self.workflow_info.memo.clone();
+        let inherited_search_attributes = self.workflow_info.search_attributes.clone();
         // Snapshot the outbound propagation header now (reads the live propagation
         // context), so the returned future does not borrow `self`.
         let outbound_header = self.outbound_header();
@@ -629,7 +645,12 @@ impl CommandSink for ReplayCommandSink {
                 WorkflowCommand::ContinueAsNewWorkflow(cmd) => {
                     let mut engine_lock = engine.lock().unwrap();
 
-                    let attrs = build_continue_as_new_attrs(cmd, outbound_header);
+                    let attrs = build_continue_as_new_attrs(
+                        cmd,
+                        outbound_header,
+                        inherited_memo,
+                        inherited_search_attributes,
+                    );
 
                     engine_lock
                         .decisions_helper
@@ -1129,6 +1150,33 @@ impl WorkflowExecutor {
             .unwrap_or_else(chrono::Utc::now)
         };
 
+        // Carry the run's memo and search attributes forward from the
+        // `WorkflowExecutionStarted` event so the workflow info mirrors Go's
+        // `workflowInfo`. Continue-as-new inherits these when its options omit
+        // them. Empty maps normalize to `None` so nothing spurious is emitted.
+        let (started_memo, started_search_attributes) = match events
+            .first()
+            .and_then(|event| event.attributes.as_ref())
+        {
+            Some(
+                crabdance_proto::shared::EventAttributes::WorkflowExecutionStartedEventAttributes(
+                    attrs,
+                ),
+            ) => (
+                attrs
+                    .memo
+                    .as_ref()
+                    .map(|memo| memo.fields.clone())
+                    .filter(|fields| !fields.is_empty()),
+                attrs
+                    .search_attributes
+                    .as_ref()
+                    .map(|sa| sa.indexed_fields.clone())
+                    .filter(|fields| !fields.is_empty()),
+            ),
+            _ => (None, None),
+        };
+
         let workflow_info = WorkflowInfo {
             workflow_execution: crabdance_core::WorkflowExecution {
                 workflow_id: workflow_id.clone(),
@@ -1145,8 +1193,8 @@ impl WorkflowExecutor {
             continued_execution_run_id: None,
             parent_workflow_execution: None,
             cron_schedule: None,
-            memo: None,
-            search_attributes: None,
+            memo: started_memo,
+            search_attributes: started_search_attributes,
         };
 
         // Create sink with workflow_info. The propagation context is shared with the
@@ -1780,6 +1828,8 @@ mod tests {
                         expiration_timestamp: None,
                         cron_schedule: None,
                         first_decision_task_backoff_seconds: 0,
+                        memo: None,
+                        search_attributes: None,
                     }),
                 )),
                 timestamp: t0_nanos,
@@ -2046,6 +2096,8 @@ mod tests {
                         expiration_timestamp: None,
                         cron_schedule: None,
                         first_decision_task_backoff_seconds: 0,
+                        memo: None,
+                        search_attributes: None,
                     }),
                 )),
                 timestamp: t0,
@@ -2181,6 +2233,8 @@ mod tests {
                         expiration_timestamp: None,
                         cron_schedule: None,
                         first_decision_task_backoff_seconds: 0,
+                        memo: None,
+                        search_attributes: None,
                     }),
                 )),
                 timestamp: 0,
@@ -2419,6 +2473,8 @@ mod tests {
                     expiration_timestamp: None,
                     cron_schedule: None,
                     first_decision_task_backoff_seconds: 0,
+                    memo: None,
+                    search_attributes: None,
                 }),
             )),
             timestamp: ts,
@@ -4177,7 +4233,19 @@ mod tests {
         };
 
         let header = test_header("traceparent", b"00-trace-02");
-        let attrs = build_continue_as_new_attrs(cmd, Some(header.clone()));
+        // Provide inherited values too, to prove explicit options win over them.
+        let attrs = build_continue_as_new_attrs(
+            cmd,
+            Some(header.clone()),
+            Some(HashMap::from([(
+                "memo-key".to_string(),
+                b"inherited-memo".to_vec(),
+            )])),
+            Some(HashMap::from([(
+                "sa-key".to_string(),
+                b"inherited-sa".to_vec(),
+            )])),
+        );
 
         assert_eq!(attrs.input, Some(b"next-input".to_vec()));
         assert_eq!(
@@ -4204,11 +4272,49 @@ mod tests {
             options: crabdance_workflow::context::ContinueAsNewOptions::default(),
         };
 
-        let attrs = build_continue_as_new_attrs(cmd, None);
+        let attrs = build_continue_as_new_attrs(cmd, None, None, None);
 
         assert!(attrs.memo.is_none());
         assert!(attrs.search_attributes.is_none());
         assert!(attrs.header.is_none());
+    }
+
+    #[test]
+    fn test_build_continue_as_new_attrs_inherits_when_options_omit() {
+        // Options carry no memo / search attributes, so the current run's values
+        // (as they would come from `WorkflowInfo`) are carried forward — Go parity.
+        let cmd = ContinueAsNewWorkflowCommand {
+            workflow_type: "NextRun".to_string(),
+            input: None,
+            options: crabdance_workflow::context::ContinueAsNewOptions::default(),
+        };
+
+        let attrs = build_continue_as_new_attrs(
+            cmd,
+            None,
+            Some(HashMap::from([(
+                "memo-key".to_string(),
+                b"inherited-memo".to_vec(),
+            )])),
+            Some(HashMap::from([(
+                "sa-key".to_string(),
+                b"inherited-sa".to_vec(),
+            )])),
+        );
+
+        assert_eq!(
+            attrs.memo.as_ref().unwrap().fields.get("memo-key"),
+            Some(&b"inherited-memo".to_vec())
+        );
+        assert_eq!(
+            attrs
+                .search_attributes
+                .as_ref()
+                .unwrap()
+                .indexed_fields
+                .get("sa-key"),
+            Some(&b"inherited-sa".to_vec())
+        );
     }
 
     /// Inserts a live (non-terminal) engine into the sticky cache under the

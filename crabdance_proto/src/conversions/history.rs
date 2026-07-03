@@ -61,6 +61,9 @@ fn pb_attributes_to_api_attributes(
         Attributes::ActivityTaskCancelRequestedEventAttributes(a) => Some(
             ApiAttr::ActivityTaskCancelRequestedEventAttributes(Box::new(a.into())),
         ),
+        Attributes::RequestCancelActivityTaskFailedEventAttributes(a) => Some(
+            ApiAttr::RequestCancelActivityTaskFailedEventAttributes(Box::new(a.into())),
+        ),
         Attributes::ActivityTaskCanceledEventAttributes(a) => Some(
             ApiAttr::ActivityTaskCanceledEventAttributes(Box::new(a.into())),
         ),
@@ -82,6 +85,12 @@ fn pb_attributes_to_api_attributes(
         Attributes::DecisionTaskCompletedEventAttributes(a) => Some(
             ApiAttr::DecisionTaskCompletedEventAttributes(Box::new(a.into())),
         ),
+        Attributes::DecisionTaskTimedOutEventAttributes(a) => Some(
+            ApiAttr::DecisionTaskTimedOutEventAttributes(Box::new(a.into())),
+        ),
+        Attributes::DecisionTaskFailedEventAttributes(a) => Some(
+            ApiAttr::DecisionTaskFailedEventAttributes(Box::new(a.into())),
+        ),
         Attributes::TimerStartedEventAttributes(a) => {
             Some(ApiAttr::TimerStartedEventAttributes(Box::new(a.into())))
         }
@@ -91,6 +100,9 @@ fn pb_attributes_to_api_attributes(
         Attributes::TimerCanceledEventAttributes(a) => {
             Some(ApiAttr::TimerCanceledEventAttributes(Box::new(a.into())))
         }
+        Attributes::CancelTimerFailedEventAttributes(a) => Some(
+            ApiAttr::CancelTimerFailedEventAttributes(Box::new(a.into())),
+        ),
         Attributes::WorkflowExecutionCancelRequestedEventAttributes(a) => Some(
             ApiAttr::WorkflowExecutionCancelRequestedEventAttributes(Box::new(a.into())),
         ),
@@ -102,6 +114,9 @@ fn pb_attributes_to_api_attributes(
         }
         Attributes::WorkflowExecutionSignaledEventAttributes(a) => Some(
             ApiAttr::WorkflowExecutionSignaledEventAttributes(Box::new(a.into())),
+        ),
+        Attributes::WorkflowExecutionTerminatedEventAttributes(a) => Some(
+            ApiAttr::WorkflowExecutionTerminatedEventAttributes(Box::new(a.into())),
         ),
         Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(a) => Some(
             ApiAttr::SignalExternalWorkflowExecutionInitiatedEventAttributes(Box::new(a.into())),
@@ -128,6 +143,9 @@ fn pb_attributes_to_api_attributes(
         Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(a) => {
             Some(ApiAttr::StartChildWorkflowExecutionInitiatedEventAttributes(Box::new(a.into())))
         }
+        Attributes::StartChildWorkflowExecutionFailedEventAttributes(a) => Some(
+            ApiAttr::StartChildWorkflowExecutionFailedEventAttributes(Box::new(a.into())),
+        ),
         Attributes::ChildWorkflowExecutionStartedEventAttributes(a) => Some(
             ApiAttr::ChildWorkflowExecutionStartedEventAttributes(Box::new(a.into())),
         ),
@@ -146,7 +164,9 @@ fn pb_attributes_to_api_attributes(
         Attributes::ChildWorkflowExecutionTerminatedEventAttributes(a) => Some(
             ApiAttr::ChildWorkflowExecutionTerminatedEventAttributes(Box::new(a.into())),
         ),
-        _ => None,
+        Attributes::UpsertWorkflowSearchAttributesEventAttributes(a) => Some(
+            ApiAttr::UpsertWorkflowSearchAttributesEventAttributes(Box::new(a.into())),
+        ),
     }
 }
 
@@ -209,6 +229,8 @@ impl From<pb::WorkflowExecutionStartedEventAttributes>
                 pb.first_decision_task_backoff,
             )
             .unwrap_or(0),
+            memo: pb.memo.map(pb_memo_to_api),
+            search_attributes: pb.search_attributes.map(pb_search_attributes_to_api),
         }
     }
 }
@@ -731,6 +753,17 @@ impl From<pb::TimerCanceledEventAttributes> for api_types::TimerCanceledEventAtt
     }
 }
 
+impl From<pb::UpsertWorkflowSearchAttributesEventAttributes>
+    for api_types::UpsertWorkflowSearchAttributesEventAttributes
+{
+    fn from(pb: pb::UpsertWorkflowSearchAttributesEventAttributes) -> Self {
+        api_types::UpsertWorkflowSearchAttributesEventAttributes {
+            decision_task_completed_event_id: pb.decision_task_completed_event_id,
+            search_attributes: pb.search_attributes.map(pb_search_attributes_to_api),
+        }
+    }
+}
+
 impl From<pb::WorkflowExecutionCancelRequestedEventAttributes>
     for api_types::WorkflowExecutionCancelRequestedEventAttributes
 {
@@ -774,6 +807,116 @@ impl From<pb::ExternalWorkflowExecutionCancelRequestedEventAttributes>
                 Some(pb.domain)
             },
             workflow_execution: pb.workflow_execution.map(Into::into),
+        }
+    }
+}
+
+impl From<pb::DecisionTaskTimedOutEventAttributes>
+    for api_types::DecisionTaskTimedOutEventAttributes
+{
+    fn from(pb: pb::DecisionTaskTimedOutEventAttributes) -> Self {
+        use api_types::TimeoutType;
+
+        let timeout_type = match pb.timeout_type {
+            1 => TimeoutType::StartToClose,
+            2 => TimeoutType::ScheduleToStart,
+            3 => TimeoutType::ScheduleToClose,
+            4 => TimeoutType::Heartbeat,
+            _ => TimeoutType::StartToClose, // Default fallback
+        };
+
+        let cause = pb::DecisionTaskTimedOutCause::try_from(pb.cause)
+            .unwrap_or(pb::DecisionTaskTimedOutCause::Invalid);
+
+        api_types::DecisionTaskTimedOutEventAttributes {
+            scheduled_event_id: pb.scheduled_event_id,
+            started_event_id: pb.started_event_id,
+            timeout_type,
+            base_run_id: Some(pb.base_run_id).filter(|s| !s.is_empty()),
+            new_run_id: Some(pb.new_run_id).filter(|s| !s.is_empty()),
+            fork_event_version: pb.fork_event_version,
+            reason: Some(pb.reason).filter(|s| !s.is_empty()),
+            cause: Some(cause.as_str_name().to_string()),
+            request_id: Some(pb.request_id).filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+impl From<pb::DecisionTaskFailedEventAttributes> for api_types::DecisionTaskFailedEventAttributes {
+    fn from(pb: pb::DecisionTaskFailedEventAttributes) -> Self {
+        let cause = pb::DecisionTaskFailedCause::try_from(pb.cause)
+            .unwrap_or(pb::DecisionTaskFailedCause::Invalid);
+
+        api_types::DecisionTaskFailedEventAttributes {
+            scheduled_event_id: pb.scheduled_event_id,
+            started_event_id: pb.started_event_id,
+            cause: Some(cause.as_str_name().to_string()),
+            reason: pb.failure.as_ref().map(|f| f.reason.clone()),
+            details: pb.failure.as_ref().map(|f| f.details.clone()),
+            identity: pb.identity,
+            base_run_id: Some(pb.base_run_id).filter(|s| !s.is_empty()),
+            new_run_id: Some(pb.new_run_id).filter(|s| !s.is_empty()),
+            fork_event_version: pb.fork_event_version,
+            binary_checksum: pb.binary_checksum,
+            request_id: Some(pb.request_id).filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+impl From<pb::RequestCancelActivityTaskFailedEventAttributes>
+    for api_types::RequestCancelActivityTaskFailedEventAttributes
+{
+    fn from(pb: pb::RequestCancelActivityTaskFailedEventAttributes) -> Self {
+        api_types::RequestCancelActivityTaskFailedEventAttributes {
+            activity_id: pb.activity_id,
+            cause: Some(pb.cause).filter(|s| !s.is_empty()),
+            decision_task_completed_event_id: pb.decision_task_completed_event_id,
+        }
+    }
+}
+
+impl From<pb::CancelTimerFailedEventAttributes> for api_types::CancelTimerFailedEventAttributes {
+    fn from(pb: pb::CancelTimerFailedEventAttributes) -> Self {
+        api_types::CancelTimerFailedEventAttributes {
+            timer_id: pb.timer_id,
+            cause: Some(pb.cause).filter(|s| !s.is_empty()),
+            decision_task_completed_event_id: pb.decision_task_completed_event_id,
+            identity: pb.identity,
+        }
+    }
+}
+
+impl From<pb::WorkflowExecutionTerminatedEventAttributes>
+    for api_types::WorkflowExecutionTerminatedEventAttributes
+{
+    fn from(pb: pb::WorkflowExecutionTerminatedEventAttributes) -> Self {
+        api_types::WorkflowExecutionTerminatedEventAttributes {
+            reason: Some(pb.reason).filter(|s| !s.is_empty()),
+            details: payload_to_bytes(pb.details),
+            identity: pb.identity,
+        }
+    }
+}
+
+impl From<pb::StartChildWorkflowExecutionFailedEventAttributes>
+    for api_types::StartChildWorkflowExecutionFailedEventAttributes
+{
+    fn from(pb: pb::StartChildWorkflowExecutionFailedEventAttributes) -> Self {
+        let cause = pb::ChildWorkflowExecutionFailedCause::try_from(pb.cause)
+            .unwrap_or(pb::ChildWorkflowExecutionFailedCause::Invalid);
+
+        api_types::StartChildWorkflowExecutionFailedEventAttributes {
+            domain: pb.domain,
+            workflow_id: pb.workflow_id,
+            workflow_type: pb.workflow_type.map(Into::into),
+            cause: Some(cause.as_str_name().to_string()),
+            control: if pb.control.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&pb.control).into_owned())
+            },
+            initiated_event_id: pb.initiated_event_id,
+            decision_task_completed_event_id: pb.decision_task_completed_event_id,
         }
     }
 }
@@ -837,12 +980,18 @@ fn pb_attributes_to_event_type(
         Some(Attributes::ActivityTaskCancelRequestedEventAttributes(_)) => {
             api_types::EventType::ActivityTaskCancelRequested
         }
+        Some(Attributes::RequestCancelActivityTaskFailedEventAttributes(_)) => {
+            api_types::EventType::RequestCancelActivityTaskFailed
+        }
         Some(Attributes::ActivityTaskCanceledEventAttributes(_)) => {
             api_types::EventType::ActivityTaskCanceled
         }
         Some(Attributes::TimerStartedEventAttributes(_)) => api_types::EventType::TimerStarted,
         Some(Attributes::TimerFiredEventAttributes(_)) => api_types::EventType::TimerFired,
         Some(Attributes::TimerCanceledEventAttributes(_)) => api_types::EventType::TimerCanceled,
+        Some(Attributes::CancelTimerFailedEventAttributes(_)) => {
+            api_types::EventType::CancelTimerFailed
+        }
         Some(Attributes::WorkflowExecutionCancelRequestedEventAttributes(_)) => {
             api_types::EventType::WorkflowExecutionCancelRequested
         }
@@ -880,6 +1029,9 @@ fn pb_attributes_to_event_type(
         Some(Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(_)) => {
             api_types::EventType::StartChildWorkflowExecutionInitiated
         }
+        Some(Attributes::StartChildWorkflowExecutionFailedEventAttributes(_)) => {
+            api_types::EventType::StartChildWorkflowExecutionFailed
+        }
         Some(Attributes::ChildWorkflowExecutionStartedEventAttributes(_)) => {
             api_types::EventType::ChildWorkflowExecutionStarted
         }
@@ -898,7 +1050,10 @@ fn pb_attributes_to_event_type(
         Some(Attributes::ChildWorkflowExecutionTerminatedEventAttributes(_)) => {
             api_types::EventType::ChildWorkflowExecutionTerminated
         }
-        _ => api_types::EventType::WorkflowExecutionStarted, // Default fallback
+        // No attributes present, or an attribute type this client does not model
+        // (e.g. an unknown / newer server event type). Surface it explicitly
+        // instead of silently mislabeling it as `WorkflowExecutionStarted`.
+        _ => api_types::EventType::Unknown,
     }
 }
 
@@ -1065,5 +1220,165 @@ mod tests {
             pb_attributes_to_event_type(&attr),
             api_types::EventType::TimerFired
         );
+    }
+
+    /// Every history-event attribute type this client models must map to a
+    /// distinct, non-default `EventType`, and previously-missing types must not
+    /// silently collapse into `WorkflowExecutionStarted`.
+    #[test]
+    fn test_previously_missing_attributes_map_to_correct_event_type() {
+        use pb::history_event::Attributes;
+
+        let cases: Vec<(Attributes, api_types::EventType)> = vec![
+            (
+                Attributes::DecisionTaskTimedOutEventAttributes(Default::default()),
+                api_types::EventType::DecisionTaskTimedOut,
+            ),
+            (
+                Attributes::DecisionTaskFailedEventAttributes(Default::default()),
+                api_types::EventType::DecisionTaskFailed,
+            ),
+            (
+                Attributes::RequestCancelActivityTaskFailedEventAttributes(Default::default()),
+                api_types::EventType::RequestCancelActivityTaskFailed,
+            ),
+            (
+                Attributes::CancelTimerFailedEventAttributes(Default::default()),
+                api_types::EventType::CancelTimerFailed,
+            ),
+            (
+                Attributes::WorkflowExecutionTerminatedEventAttributes(Default::default()),
+                api_types::EventType::WorkflowExecutionTerminated,
+            ),
+            (
+                Attributes::StartChildWorkflowExecutionFailedEventAttributes(Default::default()),
+                api_types::EventType::StartChildWorkflowExecutionFailed,
+            ),
+        ];
+
+        for (attr, expected) in cases {
+            assert_eq!(pb_attributes_to_event_type(&Some(attr)), expected);
+        }
+    }
+
+    /// An event with no attributes (or an attribute type this client does not
+    /// model) must surface as `EventType::Unknown`, never as the default
+    /// `WorkflowExecutionStarted`.
+    #[test]
+    fn test_unknown_attributes_surface_distinctly() {
+        assert_eq!(
+            pb_attributes_to_event_type(&None),
+            api_types::EventType::Unknown
+        );
+    }
+
+    /// Previously-missing attribute types must round-trip through the full
+    /// `HistoryEvent` conversion, carrying their payload instead of dropping to
+    /// `None`.
+    #[test]
+    fn test_previously_missing_attributes_round_trip() {
+        use pb::history_event::Attributes;
+
+        // DecisionTaskFailed carries a failure and reset run linkage.
+        let event = pb::HistoryEvent {
+            event_id: 7,
+            attributes: Some(Attributes::DecisionTaskFailedEventAttributes(
+                pb::DecisionTaskFailedEventAttributes {
+                    scheduled_event_id: 3,
+                    started_event_id: 4,
+                    cause: pb::DecisionTaskFailedCause::UnhandledDecision as i32,
+                    failure: Some(pb::Failure {
+                        reason: "boom".to_string(),
+                        details: b"stack".to_vec(),
+                    }),
+                    identity: "worker-1".to_string(),
+                    new_run_id: "run-2".to_string(),
+                    binary_checksum: "abc123".to_string(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+
+        let api = pb_history_event_to_api(event);
+        assert_eq!(api.event_type, api_types::EventType::DecisionTaskFailed);
+        match api.attributes {
+            Some(api_types::EventAttributes::DecisionTaskFailedEventAttributes(a)) => {
+                assert_eq!(a.scheduled_event_id, 3);
+                assert_eq!(a.started_event_id, 4);
+                assert_eq!(
+                    a.cause.as_deref(),
+                    Some("DECISION_TASK_FAILED_CAUSE_UNHANDLED_DECISION")
+                );
+                assert_eq!(a.reason.as_deref(), Some("boom"));
+                assert_eq!(a.details, Some(b"stack".to_vec()));
+                assert_eq!(a.identity, "worker-1");
+                assert_eq!(a.new_run_id.as_deref(), Some("run-2"));
+                assert_eq!(a.binary_checksum, "abc123");
+            }
+            other => panic!("expected DecisionTaskFailed attributes, got {other:?}"),
+        }
+
+        // WorkflowExecutionTerminated carries reason/details/identity.
+        let event = pb::HistoryEvent {
+            attributes: Some(Attributes::WorkflowExecutionTerminatedEventAttributes(
+                pb::WorkflowExecutionTerminatedEventAttributes {
+                    reason: "terminated".to_string(),
+                    details: Some(pb::Payload {
+                        data: b"why".to_vec(),
+                    }),
+                    identity: "admin".to_string(),
+                },
+            )),
+            ..Default::default()
+        };
+        let api = pb_history_event_to_api(event);
+        assert_eq!(
+            api.event_type,
+            api_types::EventType::WorkflowExecutionTerminated
+        );
+        match api.attributes {
+            Some(api_types::EventAttributes::WorkflowExecutionTerminatedEventAttributes(a)) => {
+                assert_eq!(a.reason.as_deref(), Some("terminated"));
+                assert_eq!(a.details, Some(b"why".to_vec()));
+                assert_eq!(a.identity, "admin");
+            }
+            other => panic!("expected WorkflowExecutionTerminated attributes, got {other:?}"),
+        }
+
+        // StartChildWorkflowExecutionFailed carries the failure cause.
+        let event = pb::HistoryEvent {
+            attributes: Some(
+                Attributes::StartChildWorkflowExecutionFailedEventAttributes(
+                    pb::StartChildWorkflowExecutionFailedEventAttributes {
+                        domain: "d".to_string(),
+                        workflow_id: "child-1".to_string(),
+                        cause: pb::ChildWorkflowExecutionFailedCause::WorkflowAlreadyRunning as i32,
+                        initiated_event_id: 9,
+                        decision_task_completed_event_id: 8,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let api = pb_history_event_to_api(event);
+        assert_eq!(
+            api.event_type,
+            api_types::EventType::StartChildWorkflowExecutionFailed
+        );
+        match api.attributes {
+            Some(api_types::EventAttributes::StartChildWorkflowExecutionFailedEventAttributes(
+                a,
+            )) => {
+                assert_eq!(a.workflow_id, "child-1");
+                assert_eq!(
+                    a.cause.as_deref(),
+                    Some("CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_RUNNING")
+                );
+                assert_eq!(a.initiated_event_id, 9);
+            }
+            other => panic!("expected StartChildWorkflowExecutionFailed attributes, got {other:?}"),
+        }
     }
 }

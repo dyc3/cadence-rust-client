@@ -6,6 +6,7 @@
 use crabdance_core::{NonDeterminismReason, NonDeterministicError, ReplayContext};
 use crabdance_proto::shared::{
     Decision, DecisionAttributes, DecisionType, EventAttributes, EventType, HistoryEvent,
+    SearchAttributes,
 };
 
 /// Marker names that should be skipped during deterministic check
@@ -133,10 +134,13 @@ pub(crate) fn is_decision_match_event(decision: &Decision, event: &HistoryEvent)
 
         // RequestCancelActivityTask <-> ActivityTaskCancelRequested
         (DecisionType::RequestCancelActivityTask, EventType::ActivityTaskCancelRequested) => {
-            // Activity cancel is initiated by workflow, history tracks the request
-            // For simplicity, we consider these to match at the type level
-            // Detailed matching would require tracking scheduled_event_id mappings
-            true
+            match (&decision.attributes, &event.attributes) {
+                (
+                    Some(DecisionAttributes::RequestCancelActivityTaskDecisionAttributes(dec_attr)),
+                    Some(EventAttributes::ActivityTaskCancelRequestedEventAttributes(event_attr)),
+                ) => dec_attr.activity_id == event_attr.activity_id,
+                _ => false,
+            }
         }
 
         // StartTimer <-> TimerStarted
@@ -151,7 +155,15 @@ pub(crate) fn is_decision_match_event(decision: &Decision, event: &HistoryEvent)
         }
 
         // CancelTimer <-> TimerCanceled
-        (DecisionType::CancelTimer, EventType::TimerCanceled) => true,
+        (DecisionType::CancelTimer, EventType::TimerCanceled) => {
+            match (&decision.attributes, &event.attributes) {
+                (
+                    Some(DecisionAttributes::CancelTimerDecisionAttributes(dec_attr)),
+                    Some(EventAttributes::TimerCanceledEventAttributes(event_attr)),
+                ) => dec_attr.timer_id == event_attr.timer_id,
+                _ => false,
+            }
+        }
 
         // CompleteWorkflowExecution <-> WorkflowExecutionCompleted
         (DecisionType::CompleteWorkflowExecution, EventType::WorkflowExecutionCompleted) => true,
@@ -229,7 +241,15 @@ pub(crate) fn is_decision_match_event(decision: &Decision, event: &HistoryEvent)
         }
 
         // CancelWorkflowExecution <-> WorkflowExecutionCanceled
-        (DecisionType::CancelWorkflowExecution, EventType::WorkflowExecutionCanceled) => true,
+        (DecisionType::CancelWorkflowExecution, EventType::WorkflowExecutionCanceled) => {
+            match (&decision.attributes, &event.attributes) {
+                (
+                    Some(DecisionAttributes::CancelWorkflowExecutionDecisionAttributes(dec_attr)),
+                    Some(EventAttributes::WorkflowExecutionCanceledEventAttributes(event_attr)),
+                ) => dec_attr.details == event_attr.details,
+                _ => false,
+            }
+        }
 
         // ContinueAsNewWorkflowExecution - Note: There's no corresponding WorkflowExecutionContinuedAsNew event
         // The workflow continues as new immediately without a specific event for this
@@ -275,7 +295,18 @@ pub(crate) fn is_decision_match_event(decision: &Decision, event: &HistoryEvent)
         (
             DecisionType::UpsertWorkflowSearchAttributes,
             EventType::UpsertWorkflowSearchAttributes,
-        ) => true,
+        ) => match (&decision.attributes, &event.attributes) {
+            (
+                Some(DecisionAttributes::UpsertWorkflowSearchAttributesDecisionAttributes(
+                    dec_attr,
+                )),
+                Some(EventAttributes::UpsertWorkflowSearchAttributesEventAttributes(event_attr)),
+            ) => is_search_attributes_matched(
+                event_attr.search_attributes.as_ref(),
+                dec_attr.search_attributes.as_ref(),
+            ),
+            _ => false,
+        },
 
         // No match
         _ => false,
@@ -330,6 +361,22 @@ fn is_decision_relevant_event(event_type: EventType) -> bool {
             | EventType::StartChildWorkflowExecutionInitiated
             | EventType::UpsertWorkflowSearchAttributes
     )
+}
+
+/// Compare search attributes between a history event and a decision.
+///
+/// Mirrors Go's `isSearchAttributesMatched`: both sides absent matches, both
+/// present matches when their indexed fields are equal, and a present/absent
+/// mismatch does not match.
+fn is_search_attributes_matched(
+    attr_from_event: Option<&SearchAttributes>,
+    attr_from_decision: Option<&SearchAttributes>,
+) -> bool {
+    match (attr_from_event, attr_from_decision) {
+        (Some(event), Some(decision)) => event.indexed_fields == decision.indexed_fields,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Extract the last component of a name (used for activity/workflow types).
@@ -749,5 +796,248 @@ mod tests {
 
         let result = match_replay_with_history(&[decision], &[event], &context);
         assert!(result.is_ok());
+    }
+
+    fn request_cancel_activity_decision(activity_id: &str) -> Decision {
+        Decision {
+            decision_type: DecisionType::RequestCancelActivityTask,
+            attributes: Some(
+                DecisionAttributes::RequestCancelActivityTaskDecisionAttributes(Box::new(
+                    crabdance_proto::shared::RequestCancelActivityTaskDecisionAttributes {
+                        activity_id: activity_id.to_string(),
+                    },
+                )),
+            ),
+        }
+    }
+
+    fn activity_cancel_requested_event(activity_id: &str) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 1000,
+            event_type: EventType::ActivityTaskCancelRequested,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskCancelRequestedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskCancelRequestedEventAttributes {
+                        activity_id: activity_id.to_string(),
+                        decision_task_completed_event_id: 0,
+                    },
+                ),
+            )),
+        }
+    }
+
+    #[test]
+    fn test_request_cancel_activity_match() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[request_cancel_activity_decision("activity-1")],
+            &[activity_cancel_requested_event("activity-1")],
+            &context,
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_request_cancel_activity_mismatch() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[request_cancel_activity_decision("activity-1")],
+            &[activity_cancel_requested_event("activity-2")],
+            &context,
+        );
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+    }
+
+    fn cancel_timer_decision(timer_id: &str) -> Decision {
+        Decision {
+            decision_type: DecisionType::CancelTimer,
+            attributes: Some(DecisionAttributes::CancelTimerDecisionAttributes(Box::new(
+                crabdance_proto::shared::CancelTimerDecisionAttributes {
+                    timer_id: timer_id.to_string(),
+                },
+            ))),
+        }
+    }
+
+    fn timer_canceled_event(timer_id: &str) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 1000,
+            event_type: EventType::TimerCanceled,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::TimerCanceledEventAttributes(Box::new(
+                crabdance_proto::shared::TimerCanceledEventAttributes {
+                    timer_id: timer_id.to_string(),
+                    started_event_id: 0,
+                    decision_task_completed_event_id: 0,
+                    identity: String::new(),
+                },
+            ))),
+        }
+    }
+
+    #[test]
+    fn test_cancel_timer_match() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[cancel_timer_decision("timer-1")],
+            &[timer_canceled_event("timer-1")],
+            &context,
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_cancel_timer_mismatch() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[cancel_timer_decision("timer-1")],
+            &[timer_canceled_event("timer-2")],
+            &context,
+        );
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+    }
+
+    fn cancel_workflow_decision(details: Option<Vec<u8>>) -> Decision {
+        Decision {
+            decision_type: DecisionType::CancelWorkflowExecution,
+            attributes: Some(
+                DecisionAttributes::CancelWorkflowExecutionDecisionAttributes(Box::new(
+                    crabdance_proto::shared::CancelWorkflowExecutionDecisionAttributes { details },
+                )),
+            ),
+        }
+    }
+
+    fn workflow_canceled_event(details: Option<Vec<u8>>) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 1000,
+            event_type: EventType::WorkflowExecutionCanceled,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::WorkflowExecutionCanceledEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::WorkflowExecutionCanceledEventAttributes {
+                        details,
+                        decision_task_completed_event_id: 0,
+                        identity: String::new(),
+                    },
+                ),
+            )),
+        }
+    }
+
+    #[test]
+    fn test_cancel_workflow_match() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[cancel_workflow_decision(Some(vec![1, 2, 3]))],
+            &[workflow_canceled_event(Some(vec![1, 2, 3]))],
+            &context,
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_cancel_workflow_mismatch() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[cancel_workflow_decision(Some(vec![1, 2, 3]))],
+            &[workflow_canceled_event(Some(vec![4, 5, 6]))],
+            &context,
+        );
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+    }
+
+    fn search_attributes(key: &str, value: &[u8]) -> SearchAttributes {
+        let mut indexed_fields = std::collections::HashMap::new();
+        indexed_fields.insert(key.to_string(), value.to_vec());
+        SearchAttributes { indexed_fields }
+    }
+
+    fn upsert_search_attributes_decision(attrs: Option<SearchAttributes>) -> Decision {
+        Decision {
+            decision_type: DecisionType::UpsertWorkflowSearchAttributes,
+            attributes: Some(
+                DecisionAttributes::UpsertWorkflowSearchAttributesDecisionAttributes(Box::new(
+                    crabdance_proto::shared::UpsertWorkflowSearchAttributesDecisionAttributes {
+                        search_attributes: attrs,
+                    },
+                )),
+            ),
+        }
+    }
+
+    fn upsert_search_attributes_event(attrs: Option<SearchAttributes>) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 1000,
+            event_type: EventType::UpsertWorkflowSearchAttributes,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::UpsertWorkflowSearchAttributesEventAttributes(Box::new(
+                    crabdance_proto::shared::UpsertWorkflowSearchAttributesEventAttributes {
+                        decision_task_completed_event_id: 0,
+                        search_attributes: attrs,
+                    },
+                )),
+            ),
+        }
+    }
+
+    #[test]
+    fn test_upsert_search_attributes_match() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[upsert_search_attributes_decision(Some(search_attributes(
+                "CustomKeywordField",
+                b"value",
+            )))],
+            &[upsert_search_attributes_event(Some(search_attributes(
+                "CustomKeywordField",
+                b"value",
+            )))],
+            &context,
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_upsert_search_attributes_mismatch() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[upsert_search_attributes_decision(Some(search_attributes(
+                "CustomKeywordField",
+                b"value",
+            )))],
+            &[upsert_search_attributes_event(Some(search_attributes(
+                "CustomKeywordField",
+                b"changed",
+            )))],
+            &context,
+        );
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
     }
 }

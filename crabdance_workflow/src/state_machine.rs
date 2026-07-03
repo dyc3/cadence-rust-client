@@ -1983,4 +1983,106 @@ mod activity_state_machine_tests {
         assert_eq!(sm.state(), DecisionState::Completed);
         assert_eq!(decision_type(&sm), None);
     }
+
+    /// Regression test for #80. Sticky-replay advance: when the activity machine
+    /// already exists in `DecisionSent` (a sticky worker replaying the task that
+    /// emitted `ScheduleActivityTask`), the `add_initiated_activity` pre-seed is a
+    /// no-op, so replay must also call `handle_activity_scheduled` to advance
+    /// `DecisionSent -> Initiated`. Only then does a subsequent `cancel()` take the
+    /// `Initiated -> CanceledAfterInitiated` transition and emit a
+    /// `RequestCancelActivityTask`, rather than the wrong `DecisionSent ->
+    /// CanceledBeforeInitiated` path.
+    #[test]
+    fn test_sticky_replay_advances_activity_to_initiated() {
+        let mut helper = DecisionsHelper::new();
+
+        // A sticky worker already holds the machine in DecisionSent from the
+        // decision task that emitted ScheduleActivityTask.
+        let mut sm = new_activity();
+        sm.handle_decision_sent(); // Created -> DecisionSent
+        assert_eq!(sm.state(), DecisionState::DecisionSent);
+        assert!(helper.add_decision(Box::new(sm)));
+
+        let id = DecisionId::new(StateMachineDecisionType::Activity, "activity-1");
+
+        // The pre-seed is a no-op on an existing machine: it stays DecisionSent.
+        helper.add_initiated_activity("activity-1".to_string());
+        assert_eq!(
+            helper.get_decision(&id).unwrap().state(),
+            DecisionState::DecisionSent
+        );
+
+        // Replaying ActivityTaskScheduled advances DecisionSent -> Initiated.
+        helper.handle_activity_scheduled(10, "activity-1");
+        assert_eq!(
+            helper.get_decision(&id).unwrap().state(),
+            DecisionState::Initiated
+        );
+
+        // A cancel now reaches CanceledAfterInitiated and emits the cancel decision.
+        let sm = helper.get_decision(&id).unwrap();
+        sm.cancel();
+        assert_eq!(sm.state(), DecisionState::CanceledAfterInitiated);
+        assert_eq!(
+            sm.get_decision().map(|d| d.decision_type),
+            Some(ProtoDecisionType::RequestCancelActivityTask)
+        );
+    }
+
+    /// Regression test for #80, child-workflow variant. A sticky-replay machine
+    /// stuck in `DecisionSent` must be advanced to `Initiated` on
+    /// `StartChildWorkflowExecutionInitiated` (via `handle_child_workflow_initiated`),
+    /// since the `add_initiated_child_workflow` pre-seed no-ops for an existing
+    /// machine. Only then does `cancel()` reach `CanceledAfterInitiated`.
+    #[test]
+    fn test_sticky_replay_advances_child_workflow_to_initiated() {
+        let mut helper = DecisionsHelper::new();
+
+        // A sticky worker already holds the machine in DecisionSent from the
+        // decision task that emitted StartChildWorkflowExecution.
+        let attrs = StartChildWorkflowExecutionDecisionAttributes {
+            domain: String::new(),
+            workflow_id: "child-1".to_string(),
+            workflow_type: None,
+            task_list: None,
+            input: None,
+            execution_start_to_close_timeout_seconds: None,
+            task_start_to_close_timeout_seconds: None,
+            retry_policy: None,
+            cron_schedule: None,
+            header: None,
+            memo: None,
+            search_attributes: None,
+            workflow_id_reuse_policy: None,
+            parent_close_policy: None,
+            control: None,
+            decision_task_completed_event_id: 0,
+        };
+        let mut sm = ChildWorkflowDecisionStateMachine::new("child-1".to_string(), attrs);
+        sm.handle_decision_sent(); // Created -> DecisionSent
+        assert_eq!(sm.state(), DecisionState::DecisionSent);
+        assert!(helper.add_decision(Box::new(sm)));
+
+        let id = DecisionId::new(StateMachineDecisionType::ChildWorkflow, "child-1");
+
+        // The pre-seed is a no-op on an existing machine: it stays DecisionSent.
+        helper.add_initiated_child_workflow("child-1".to_string());
+        assert_eq!(
+            helper.get_decision(&id).unwrap().state(),
+            DecisionState::DecisionSent
+        );
+
+        // Replaying StartChildWorkflowExecutionInitiated advances it to Initiated.
+        helper.handle_child_workflow_initiated("child-1");
+        assert_eq!(
+            helper.get_decision(&id).unwrap().state(),
+            DecisionState::Initiated
+        );
+
+        // A cancel now reaches CanceledAfterInitiated instead of the wrong
+        // CanceledBeforeInitiated path.
+        let sm = helper.get_decision(&id).unwrap();
+        sm.cancel();
+        assert_eq!(sm.state(), DecisionState::CanceledAfterInitiated);
+    }
 }

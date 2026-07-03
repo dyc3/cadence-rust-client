@@ -77,8 +77,22 @@ fn test_workflow_execution_started_conversion() {
             nanos: 0,
         }),
         header: None,
-        search_attributes: None,
-        memo: None,
+        search_attributes: Some(pb::SearchAttributes {
+            indexed_fields: HashMap::from([(
+                "sa-key".to_string(),
+                pb::Payload {
+                    data: b"sa-val".to_vec(),
+                },
+            )]),
+        }),
+        memo: Some(pb::Memo {
+            fields: HashMap::from([(
+                "memo-key".to_string(),
+                pb::Payload {
+                    data: b"memo-val".to_vec(),
+                },
+            )]),
+        }),
         prev_auto_reset_points: None,
         partition_config: HashMap::new(),
         request_id: "".to_string(),
@@ -157,6 +171,21 @@ fn test_workflow_execution_started_conversion() {
     );
     assert_eq!(api_attributes.cron_schedule, Some("0 * * * *".to_string()));
     assert_eq!(api_attributes.first_decision_task_backoff_seconds, 5);
+
+    // Memo and search attributes carry through so continue-as-new can inherit
+    // the current run's values (Go parity).
+    assert_eq!(
+        api_attributes.memo.unwrap().fields.get("memo-key"),
+        Some(&b"memo-val".to_vec())
+    );
+    assert_eq!(
+        api_attributes
+            .search_attributes
+            .unwrap()
+            .indexed_fields
+            .get("sa-key"),
+        Some(&b"sa-val".to_vec())
+    );
 }
 
 #[test]
