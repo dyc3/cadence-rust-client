@@ -169,6 +169,13 @@ fn api_decision_to_pb(d: api_types::Decision) -> pb::Decision {
                 },
             )
         }
+        ApiAttr::RequestCancelActivityTaskDecisionAttributes(a) => {
+            PbAttr::RequestCancelActivityTaskDecisionAttributes(
+                pb::RequestCancelActivityTaskDecisionAttributes {
+                    activity_id: a.activity_id,
+                },
+            )
+        }
         ApiAttr::CancelTimerDecisionAttributes(a) => {
             PbAttr::CancelTimerDecisionAttributes(pb::CancelTimerDecisionAttributes {
                 timer_id: a.timer_id,

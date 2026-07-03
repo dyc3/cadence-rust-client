@@ -60,6 +60,9 @@ pub enum CommandRecord {
     CancelTimer {
         timer_id: String,
     },
+    RequestCancelActivity {
+        activity_id: String,
+    },
     SignalExternalWorkflow {
         workflow_id: String,
         signal_name: String,
@@ -102,6 +105,9 @@ impl CommandRecord {
             },
             WorkflowCommand::CancelTimer(c) => CommandRecord::CancelTimer {
                 timer_id: c.timer_id.clone(),
+            },
+            WorkflowCommand::RequestCancelActivity(c) => CommandRecord::RequestCancelActivity {
+                activity_id: c.activity_id.clone(),
             },
             WorkflowCommand::SignalExternalWorkflow(c) => CommandRecord::SignalExternalWorkflow {
                 workflow_id: c.workflow_id.clone(),
@@ -293,6 +299,12 @@ impl CommandSink for InMemoryCommandSink {
             // ever advances the mock clock if later fired). Recorded above so
             // `recorded_commands` reflects the cancellation.
             WorkflowCommand::CancelTimer(_) => Box::pin(async { Ok(Vec::new()) }),
+            // Requesting activity cancellation is a deterministic acknowledgement in an
+            // in-memory run: the paired `CancellableActivity` future resolves from its own
+            // `wait_for_cancellation` flag (immediately, when false), and the in-flight
+            // schedule is simply abandoned. Recorded above so `recorded_commands` reflects
+            // the cancellation request.
+            WorkflowCommand::RequestCancelActivity(_) => Box::pin(async { Ok(Vec::new()) }),
             // Markers (side effects, mutable side effects, version) and search-attribute
             // upserts are deterministic acknowledgements in an in-memory run.
             WorkflowCommand::RecordMarker(_) | WorkflowCommand::UpsertSearchAttributes(_) => {
@@ -671,6 +683,138 @@ mod tests {
             .recorded_commands()
             .into_iter()
             .filter(|c| matches!(c, CommandRecord::CancelTimer { .. }))
+            .count();
+        assert_eq!(cancels, 1);
+    }
+
+    /// A resolver that blocks every activity forever (an in-flight, never-completing
+    /// activity), used to exercise cancellation of a running activity.
+    fn blocking_resolver() -> Arc<dyn CommandResolver> {
+        Arc::new(|_: &WorkflowCommand| Resolution::Blocked)
+    }
+
+    /// AC #1 / AC #3 (false): cancelling a started activity emits a
+    /// `RequestCancelActivity` command, and with `wait_for_cancellation: false` the
+    /// future resolves as cancelled immediately rather than waiting out the (blocked)
+    /// activity.
+    #[test]
+    fn cancelled_activity_resolves_as_cancelled_when_not_waiting() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let activity = ctx.execute_activity_cancellable(
+                "slow",
+                None,
+                crabdance_core::ActivityOptions {
+                    wait_for_cancellation: false,
+                    ..Default::default()
+                },
+            );
+            let handle = activity.cancel_handle();
+            handle.cancel();
+            let was_cancelled = matches!(activity.await, Err(ref e) if e.is_cancelled());
+            Ok(vec![was_cancelled as u8])
+        });
+
+        let result = outcome.into_completed().expect("should complete").unwrap();
+        assert_eq!(
+            result,
+            vec![1],
+            "activity future should resolve as cancelled"
+        );
+
+        // Both the ScheduleActivity and the RequestCancelActivity were recorded.
+        let commands = driver.recorded_commands();
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::ScheduleActivity { .. })));
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::RequestCancelActivity { .. })));
+    }
+
+    /// AC #3 (true): `wait_for_cancellation: true` does not resolve the future on the
+    /// cancel request alone; it blocks until the activity's terminal event (never
+    /// delivered here, so the run reports Blocked).
+    #[test]
+    fn cancellable_activity_waits_for_terminal_event_when_configured() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let activity = ctx.execute_activity_cancellable(
+                "slow",
+                None,
+                crabdance_core::ActivityOptions {
+                    wait_for_cancellation: true,
+                    ..Default::default()
+                },
+            );
+            activity.cancel_handle().cancel();
+            let _ = activity.await;
+            Ok(Vec::new())
+        });
+
+        assert!(
+            outcome.is_blocked(),
+            "wait_for_cancellation=true must not resolve on the cancel request alone"
+        );
+    }
+
+    /// AC #3 (true): with `wait_for_cancellation: true`, a cancel request does not
+    /// pre-empt a terminal result that arrives — the future resolves on the activity's
+    /// completion (the echo resolver completes it here).
+    #[test]
+    fn cancellable_activity_resolves_on_completion_when_waiting() {
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let activity = ctx.execute_activity_cancellable(
+                "greet",
+                None,
+                crabdance_core::ActivityOptions {
+                    wait_for_cancellation: true,
+                    ..Default::default()
+                },
+            );
+            activity.cancel_handle().cancel();
+            let result = activity.await?;
+            Ok(result)
+        });
+
+        let result = outcome.into_completed().expect("should complete").unwrap();
+        assert_eq!(result, b"greet".to_vec());
+    }
+
+    /// The activity cancel handle is idempotent: repeated `cancel()` calls submit only a
+    /// single `RequestCancelActivity` command.
+    #[test]
+    fn activity_cancel_handle_is_idempotent() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let _ = driver.run(async move {
+            let activity = ctx.execute_activity_cancellable(
+                "slow",
+                None,
+                crabdance_core::ActivityOptions {
+                    wait_for_cancellation: false,
+                    ..Default::default()
+                },
+            );
+            let handle = activity.cancel_handle();
+            handle.cancel();
+            handle.cancel(); // second cancel is a no-op
+            let _ = activity.await;
+            Ok(Vec::new())
+        });
+
+        let cancels = driver
+            .recorded_commands()
+            .into_iter()
+            .filter(|c| matches!(c, CommandRecord::RequestCancelActivity { .. }))
             .count();
         assert_eq!(cancels, 1);
     }

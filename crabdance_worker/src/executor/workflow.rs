@@ -446,6 +446,12 @@ impl CommandSink for ReplayCommandSink {
                         debug!(activity_id = %cmd.activity_id, "activity completed immediately from history");
                         return match result {
                             Ok(data) => Ok(data),
+                            // A cancelled activity (recorded ActivityTaskCanceled) resolves
+                            // as WorkflowError::Cancelled, so a CancellableActivity future
+                            // observes cancellation rather than a generic failure.
+                            Err(crate::registry::ActivityError::Cancelled) => {
+                                Err(WorkflowError::Cancelled)
+                            }
                             Err(e) => Err(WorkflowError::ActivityFailed(
                                 activity_error_to_failure_info(&e),
                             )),
@@ -541,6 +547,21 @@ impl CommandSink for ReplayCommandSink {
                 WorkflowCommand::CancelTimer(cmd) => {
                     let mut engine_lock = engine.lock().unwrap();
                     let id = DecisionId::new(StateMachineDecisionType::Timer, cmd.timer_id);
+                    if let Some(decision) = engine_lock.decisions_helper.get_decision(&id) {
+                        decision.cancel();
+                    }
+                    return Ok(Vec::new());
+                }
+                WorkflowCommand::RequestCancelActivity(cmd) => {
+                    // Mirror the CancelTimer arm: drive the activity decision state
+                    // machine's cancel transition. From `Initiated` this reaches
+                    // `CanceledAfterInitiated`, whose `get_decision` emits
+                    // `RequestCancelActivityTask`. Cancelling a machine that already
+                    // reached a terminal state during replay (its `ActivityTaskCanceled`
+                    // is in history) is a no-op, so a cancel already recorded in history is
+                    // never re-emitted.
+                    let mut engine_lock = engine.lock().unwrap();
+                    let id = DecisionId::new(StateMachineDecisionType::Activity, cmd.activity_id);
                     if let Some(decision) = engine_lock.decisions_helper.get_decision(&id) {
                         decision.cancel();
                     }
@@ -3009,6 +3030,66 @@ mod tests {
     }
 
     /// Pulls the reason out of a `FailWorkflowExecution` decision, if present.
+    fn activity_started(event_id: i64, scheduled_event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskStarted,
+            attributes: Some(EventAttributes::ActivityTaskStartedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskStartedEventAttributes {
+                        scheduled_event_id,
+                        identity: "test-worker".to_string(),
+                        request_id: "req-1".to_string(),
+                        attempt: 0,
+                        last_failure_details: None,
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn activity_cancel_requested(event_id: i64, activity_id: &str, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskCancelRequested,
+            attributes: Some(EventAttributes::ActivityTaskCancelRequestedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskCancelRequestedEventAttributes {
+                        activity_id: activity_id.to_string(),
+                        decision_task_completed_event_id: event_id - 1,
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn activity_canceled(event_id: i64, scheduled_event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskCanceled,
+            attributes: Some(EventAttributes::ActivityTaskCanceledEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskCanceledEventAttributes {
+                        details: None,
+                        latest_cancel_requested_event_id: event_id - 1,
+                        scheduled_event_id,
+                        started_event_id: scheduled_event_id + 1,
+                        identity: "test-worker".to_string(),
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
     fn fail_reason(decisions: &[Decision]) -> Option<String> {
         decisions.iter().find_map(|d| match &d.attributes {
             Some(
@@ -3308,6 +3389,372 @@ mod tests {
             complete_result(&decisions),
             Some(vec![1]),
             "the replayed timer future must still resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    fn has_request_cancel_activity(decisions: &[Decision], activity_id: &str) -> bool {
+        decisions.iter().any(|d| match &d.attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::RequestCancelActivityTaskDecisionAttributes(
+                    a,
+                ),
+            ) => a.activity_id == activity_id,
+            _ => false,
+        })
+    }
+
+    fn has_schedule_activity(decisions: &[Decision], activity_id: &str) -> bool {
+        decisions.iter().any(|d| match &d.attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::ScheduleActivityTaskDecisionAttributes(
+                    a,
+                ),
+            ) => a.activity_id == activity_id,
+            _ => false,
+        })
+    }
+
+    /// Starts a cancellable activity (`wait_for_cancellation: false`), waits for the
+    /// `cancel` signal, then cancels the activity and reports whether the activity
+    /// future resolved as cancelled.
+    #[derive(Clone)]
+    struct CancelActivityOnSignalWorkflow;
+
+    impl Workflow for CancelActivityOnSignalWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let activity = ctx.execute_activity_cancellable(
+                    "slow_activity",
+                    None,
+                    crabdance_core::ActivityOptions {
+                        wait_for_cancellation: false,
+                        ..Default::default()
+                    },
+                );
+                let handle = activity.cancel_handle();
+                let mut signal = ctx.get_signal_channel("cancel");
+                let _ = signal.recv().await;
+                handle.cancel();
+                let cancelled = matches!(activity.await, Err(ref e) if e.is_cancelled());
+                Ok(vec![cancelled as u8])
+            })
+        }
+    }
+
+    /// AC #1: cancelling a started activity emits a `RequestCancelActivityTask` decision
+    /// and the activity future resolves as cancelled (the workflow completes with `[1]`).
+    #[tokio::test]
+    async fn test_cancel_started_activity_emits_request_cancel_decision() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "CancelActivityOnSignal",
+            Box::new(CancelActivityOnSignalWorkflow),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Task 1 scheduled the activity (id "0") and it started; the `cancel` signal
+        // then arrives, so task 2 cancels the still-running activity.
+        let events = vec![
+            history_started("CancelActivityOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            HistoryEvent {
+                event_id: 7,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "cancel-act-wf",
+            "r1",
+            "CancelActivityOnSignal",
+            events,
+            3,
+            9,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "cancelling a started activity must not fail the workflow: {decisions:?}"
+        );
+        assert!(
+            has_request_cancel_activity(&decisions, "0"),
+            "a RequestCancelActivityTask decision must be emitted for the started activity: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the activity future must resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    /// AC #4 (cancel-after-started): replaying a history that already contains
+    /// `ActivityTaskCanceled` matches — the workflow re-runs, observes the
+    /// cancellation, and does *not* re-emit a `RequestCancelActivityTask` decision.
+    #[tokio::test]
+    async fn test_replay_cancel_after_started_does_not_reemit_cancel() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "CancelActivityOnSignal",
+            Box::new(CancelActivityOnSignalWorkflow),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        let t3 = 4_000_000_000_000i64;
+
+        // Full replay of a completed cancellation: the activity was scheduled (evt5)
+        // and started (evt6), the signal arrived (evt7), the RequestCancelActivityTask
+        // decision was made and recorded as ActivityTaskCancelRequested (evt11) then
+        // ActivityTaskCanceled (evt12); now the final task re-runs the workflow.
+        let events = vec![
+            history_started("CancelActivityOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            HistoryEvent {
+                event_id: 7,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+            decision_completed(10, t2),
+            activity_cancel_requested(11, "0", t2),
+            activity_canceled(12, 5, t2),
+            decision_scheduled(13, t3),
+            decision_started(14, t3),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "replay-cancel-after-wf",
+            "r1",
+            "CancelActivityOnSignal",
+            events,
+            9,
+            14,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "replaying an ActivityTaskCanceled history must match, not fail: {decisions:?}"
+        );
+        assert!(
+            !has_request_cancel_activity(&decisions, "0"),
+            "a RequestCancelActivityTask already in history must not be re-emitted: {decisions:?}"
+        );
+        assert!(
+            !has_schedule_activity(&decisions, "0"),
+            "the already-scheduled activity must not be re-scheduled: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the replayed activity future must still resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    /// AC #4 (cancel-before-started): the activity was cancelled while scheduled but
+    /// before it started running (no `ActivityTaskStarted` event). Full replay of the
+    /// completed cancellation must still match and resolve the future as cancelled.
+    #[tokio::test]
+    async fn test_replay_cancel_before_started_does_not_reemit_cancel() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "CancelActivityOnSignal",
+            Box::new(CancelActivityOnSignalWorkflow),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        let t3 = 4_000_000_000_000i64;
+
+        // Full replay: activity scheduled (evt5) but never started; the signal arrived
+        // (evt6); the cancel was requested and the activity canceled (evt11, evt12).
+        let events = vec![
+            history_started("CancelActivityOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            HistoryEvent {
+                event_id: 6,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+            decision_completed(9, t2),
+            activity_cancel_requested(10, "0", t2),
+            activity_canceled(11, 5, t2),
+            decision_scheduled(12, t3),
+            decision_started(13, t3),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "replay-cancel-before-wf",
+            "r1",
+            "CancelActivityOnSignal",
+            events,
+            8,
+            13,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "replaying a cancel-before-started history must match, not fail: {decisions:?}"
+        );
+        assert!(
+            !has_request_cancel_activity(&decisions, "0"),
+            "a RequestCancelActivityTask already in history must not be re-emitted: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the replayed activity future must still resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    /// Schedules a cancellable activity and immediately cancels it within the same
+    /// decision task, before the schedule decision is sent. Used for AC #2.
+    #[derive(Clone)]
+    struct ScheduleThenCancelActivityWorkflow;
+
+    impl Workflow for ScheduleThenCancelActivityWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let activity = ctx.execute_activity_cancellable(
+                    "slow_activity",
+                    None,
+                    crabdance_core::ActivityOptions {
+                        wait_for_cancellation: false,
+                        ..Default::default()
+                    },
+                );
+                let handle = activity.cancel_handle();
+                // Poll the schedule once (registering the decision as Created), then
+                // cancel it in the same task before it is sent to the server.
+                let cancelled = {
+                    let mut activity = Box::pin(activity);
+                    let poll_once = futures::future::poll_fn(|cx| {
+                        let _ = activity.as_mut().poll(cx);
+                        std::task::Poll::Ready(())
+                    });
+                    poll_once.await;
+                    handle.cancel();
+                    matches!(activity.await, Err(ref e) if e.is_cancelled())
+                };
+                Ok(vec![cancelled as u8])
+            })
+        }
+    }
+
+    /// AC #2: cancelling an activity before its `ScheduleActivityTask` decision is sent
+    /// produces no net activity decisions — the state machine goes `Created -> Completed`
+    /// and emits neither `ScheduleActivityTask` nor `RequestCancelActivityTask`.
+    #[tokio::test]
+    async fn test_cancel_before_schedule_sent_produces_no_net_activity_decisions() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "ScheduleThenCancelActivity",
+            Box::new(ScheduleThenCancelActivityWorkflow),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+
+        // A fresh first decision task (not replaying).
+        let events = vec![
+            history_started("ScheduleThenCancelActivity", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "no-net-wf",
+            "r1",
+            "ScheduleThenCancelActivity",
+            events,
+            0,
+            3,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "cancel-before-send must not fail the workflow: {decisions:?}"
+        );
+        assert!(
+            !has_schedule_activity(&decisions, "0"),
+            "a cancelled-before-send activity must not emit ScheduleActivityTask: {decisions:?}"
+        );
+        assert!(
+            !has_request_cancel_activity(&decisions, "0"),
+            "a never-sent activity must not emit RequestCancelActivityTask: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the activity future must resolve as cancelled: {decisions:?}"
         );
     }
 

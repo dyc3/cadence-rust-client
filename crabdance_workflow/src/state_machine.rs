@@ -7,7 +7,8 @@ use crabdance_proto::shared::{
     CancelTimerDecisionAttributes, CompleteWorkflowExecutionDecisionAttributes,
     ContinueAsNewWorkflowExecutionDecisionAttributes, Decision as ProtoDecision,
     DecisionAttributes, DecisionType as ProtoDecisionType, FailWorkflowExecutionDecisionAttributes,
-    RecordMarkerDecisionAttributes, RequestCancelExternalWorkflowExecutionDecisionAttributes,
+    RecordMarkerDecisionAttributes, RequestCancelActivityTaskDecisionAttributes,
+    RequestCancelExternalWorkflowExecutionDecisionAttributes,
     ScheduleActivityTaskDecisionAttributes, SignalExternalWorkflowExecutionDecisionAttributes,
     StartChildWorkflowExecutionDecisionAttributes, StartTimerDecisionAttributes,
     UpsertWorkflowSearchAttributesDecisionAttributes,
@@ -122,14 +123,21 @@ impl DecisionStateMachineBase {
     }
 }
 
-/// Activity decision state machine
+/// Activity decision state machine.
+///
+/// Mirrors Go's `activityDecisionStateMachine` (`internal_decision_state_machine.go`):
+/// the base transition table drives scheduling and cancellation, with activity-specific
+/// overrides of `getDecision` (which also emits `RequestCancelActivityTask` from
+/// `CanceledAfterInitiated`), `handleDecisionSent` and `handleCancelFailedEvent`.
+///
+/// Unlike a timer, an activity has no distinct "started" decision state — the base
+/// `handleStartedEvent` only records history and leaves the machine in `Initiated`
+/// (an `ActivityTaskStarted` event does not change the decision state), so a cancel
+/// requested while the activity is running still transitions `Initiated ->
+/// CanceledAfterInitiated` and emits `RequestCancelActivityTask`.
 pub struct ActivityDecisionStateMachine {
     base: DecisionStateMachineBase,
     attributes: ScheduleActivityTaskDecisionAttributes,
-    #[expect(dead_code)]
-    scheduled_event_id: Option<i64>,
-    #[expect(dead_code)]
-    started_event_id: Option<i64>,
 }
 
 impl ActivityDecisionStateMachine {
@@ -140,8 +148,6 @@ impl ActivityDecisionStateMachine {
                 id,
             )),
             attributes,
-            scheduled_event_id: None,
-            started_event_id: None,
         }
     }
 }
@@ -156,15 +162,19 @@ impl DecisionStateMachine for ActivityDecisionStateMachine {
     }
 
     fn is_done(&self) -> bool {
+        // Mirrors Go's base `isDone`: only the terminal completion states.
         matches!(
             self.base.state,
-            DecisionState::Completed
-                | DecisionState::CanceledBeforeInitiated
-                | DecisionState::CanceledAfterInitiated
+            DecisionState::Completed | DecisionState::CompletedAfterCancellationDecisionSent
         )
     }
 
     fn get_decision(&self) -> Option<ProtoDecision> {
+        // Mirrors Go's `activityDecisionStateMachine.getDecision`: `Created` schedules
+        // the activity; `CanceledAfterInitiated` (a running activity that was cancelled)
+        // emits `RequestCancelActivityTask`. Cancelling before the schedule decision is
+        // sent moves the machine to `Completed` (see `cancel`), which emits nothing, so a
+        // created-then-cancelled activity produces no net decisions.
         match self.base.state {
             DecisionState::Created => Some(ProtoDecision {
                 decision_type: ProtoDecisionType::ScheduleActivityTask,
@@ -172,13 +182,31 @@ impl DecisionStateMachine for ActivityDecisionStateMachine {
                     Box::new(self.attributes.clone()),
                 )),
             }),
+            DecisionState::CanceledAfterInitiated => Some(ProtoDecision {
+                decision_type: ProtoDecisionType::RequestCancelActivityTask,
+                attributes: Some(
+                    DecisionAttributes::RequestCancelActivityTaskDecisionAttributes(Box::new(
+                        RequestCancelActivityTaskDecisionAttributes {
+                            activity_id: self.attributes.activity_id.clone(),
+                        },
+                    )),
+                ),
+            }),
             _ => None,
         }
     }
 
     fn cancel(&mut self) {
+        // Mirrors Go's `decisionStateMachineBase.cancel`:
+        //   Created                        -> Completed               (no decisions ever sent)
+        //   DecisionSent                   -> CanceledBeforeInitiated  (await ActivityTaskScheduled)
+        //   Initiated                      -> CanceledAfterInitiated   (emits RequestCancelActivityTask)
+        //   Completed / already-cancelled  -> no-op (cancelling a finished activity is legal)
         match self.base.state {
             DecisionState::Created => {
+                self.base.transition_to(DecisionState::Completed);
+            }
+            DecisionState::DecisionSent => {
                 self.base
                     .transition_to(DecisionState::CanceledBeforeInitiated);
             }
@@ -186,73 +214,119 @@ impl DecisionStateMachine for ActivityDecisionStateMachine {
                 self.base
                     .transition_to(DecisionState::CanceledAfterInitiated);
             }
-            DecisionState::Started => {
-                self.base.transition_to(DecisionState::CanceledAfterStarted);
-            }
+            // Completed / CompletedAfterCancellationDecisionSent and the intermediate
+            // cancel states are legitimate no-ops (Go treats a repeat cancel as legal).
             _ => {}
         }
     }
 
     fn handle_started_event(&mut self) {
-        if self.base.state == DecisionState::Initiated {
-            self.base.transition_to(DecisionState::Started);
-        }
+        // Mirrors Go's base `handleStartedEvent`: an `ActivityTaskStarted` event only
+        // appends to history and does not change the decision state (activities have no
+        // distinct started decision state; they stay `Initiated`).
     }
 
     fn handle_cancel_initiated_event(&mut self) {
-        if matches!(
-            self.base.state,
-            DecisionState::CanceledAfterInitiated | DecisionState::CanceledAfterStarted
-        ) {
-            self.base
-                .transition_to(DecisionState::CancellationDecisionSent);
-        }
+        // Mirrors Go's base `handleCancelInitiatedEvent`: valid only from
+        // `CancellationDecisionSent`, where it performs no state change. Tolerant no-op
+        // otherwise (the crate's pre-seed replay model may observe this out of the strict
+        // order Go's interleaved decider would).
     }
 
     fn handle_canceled_event(&mut self) {
-        if self.base.state == DecisionState::CancellationDecisionSent {
+        // Go's base `handleCanceledEvent`: CancellationDecisionSent -> Completed.
+        //
+        // Extended for this crate's pre-seed replay model (mirrors the timer machine): a
+        // full (cache-miss) replay reconstructs the activity only up to `Initiated` from
+        // the `ActivityTaskScheduled` event, so a recorded `ActivityTaskCanceled` must
+        // also drive it to a terminal, no-decision state. Without this, the re-executing
+        // workflow's `cancel()` would move the machine `Initiated -> CanceledAfterInitiated`
+        // and wrongly re-emit a `RequestCancelActivityTask` decision already in history.
+        if matches!(
+            self.base.state,
+            DecisionState::CancellationDecisionSent
+                | DecisionState::Initiated
+                | DecisionState::CanceledAfterInitiated
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
 
     fn handle_cancel_failed_event(&mut self) {
-        // Cancellation failed, decision should complete normally
-        if self.base.state == DecisionState::CancellationDecisionSent {
-            // Stay in current state or transition to completed
+        // Mirrors Go's `activityDecisionStateMachine.handleCancelFailedEvent`:
+        //   CancellationDecisionSent               -> Initiated (cancel didn't take)
+        //   CompletedAfterCancellationDecisionSent -> Completed (base)
+        match self.base.state {
+            DecisionState::CancellationDecisionSent => {
+                self.base.transition_to(DecisionState::Initiated);
+            }
+            DecisionState::CompletedAfterCancellationDecisionSent => {
+                self.base.transition_to(DecisionState::Completed);
+            }
+            _ => {}
         }
     }
 
     fn handle_completion_event(&mut self) {
+        // Mirrors Go's base `handleCompletionEvent`:
+        //   Initiated | CanceledAfterInitiated -> Completed
+        //   CancellationDecisionSent           -> CompletedAfterCancellationDecisionSent
+        match self.base.state {
+            DecisionState::Initiated | DecisionState::CanceledAfterInitiated => {
+                self.base.transition_to(DecisionState::Completed);
+            }
+            DecisionState::CancellationDecisionSent => {
+                self.base
+                    .transition_to(DecisionState::CompletedAfterCancellationDecisionSent);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_initiation_failed_event(&mut self) {
+        // Mirrors Go's base `handleInitiationFailedEvent`.
         if matches!(
             self.base.state,
             DecisionState::Initiated
-                | DecisionState::Started
-                | DecisionState::CancellationDecisionSent
+                | DecisionState::DecisionSent
+                | DecisionState::CanceledBeforeInitiated
         ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
 
-    fn handle_initiation_failed_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
-            self.base.transition_to(DecisionState::Completed);
-        }
-    }
-
     fn handle_initiated_event(&mut self) {
-        if matches!(
-            self.base.state,
-            DecisionState::DecisionSent | DecisionState::CanceledBeforeInitiated
-        ) && self.base.state == DecisionState::DecisionSent
-        {
-            self.base.transition_to(DecisionState::Initiated);
+        // Mirrors Go's base `handleInitiatedEvent`:
+        //   DecisionSent             -> Initiated
+        //   CanceledBeforeInitiated  -> CanceledAfterInitiated (an activity cancelled while
+        //                               the ScheduleActivityTask was in flight now owes a
+        //                               RequestCancelActivityTask)
+        match self.base.state {
+            DecisionState::DecisionSent => {
+                self.base.transition_to(DecisionState::Initiated);
+            }
+            DecisionState::CanceledBeforeInitiated => {
+                self.base
+                    .transition_to(DecisionState::CanceledAfterInitiated);
+            }
+            _ => {}
         }
-        // If canceled before initiated, the cancellation is pending
     }
 
     fn handle_decision_sent(&mut self) {
-        if self.base.state == DecisionState::Created {
-            self.base.transition_to(DecisionState::DecisionSent);
+        // Mirrors Go's `activityDecisionStateMachine.handleDecisionSent`:
+        //   CanceledAfterInitiated -> CancellationDecisionSent (RequestCancelActivityTask sent)
+        //   Created                -> DecisionSent              (ScheduleActivityTask sent)
+        match self.base.state {
+            DecisionState::CanceledAfterInitiated => {
+                self.base
+                    .transition_to(DecisionState::CancellationDecisionSent);
+            }
+            DecisionState::Created => {
+                self.base.transition_to(DecisionState::DecisionSent);
+            }
+            _ => {}
         }
     }
 }
@@ -1186,6 +1260,26 @@ impl DecisionsHelper {
         }
     }
 
+    /// Handle an `ActivityTaskCancelRequested` history event (the server accepted a
+    /// `RequestCancelActivityTask` decision). Mirrors Go's
+    /// `handleActivityTaskCancelRequested`.
+    pub fn handle_activity_cancel_requested(&mut self, activity_id: &str) {
+        let id = DecisionId::new(StateMachineDecisionType::Activity, activity_id.to_string());
+        if let Some(decision) = self.decisions.get_mut(&id) {
+            decision.handle_cancel_initiated_event();
+        }
+    }
+
+    /// Handle an `ActivityTaskCanceled` history event. Mirrors Go's
+    /// `handleActivityTaskCanceled`; the activity machine's `handle_canceled_event`
+    /// drives the pre-seeded (replay) machine to a terminal, no-decision state.
+    pub fn handle_activity_canceled(&mut self, activity_id: &str) {
+        let id = DecisionId::new(StateMachineDecisionType::Activity, activity_id.to_string());
+        if let Some(decision) = self.decisions.get_mut(&id) {
+            decision.handle_canceled_event();
+        }
+    }
+
     /// Handle timer started event
     pub fn handle_timer_started(&mut self, timer_id: &str) {
         let id = DecisionId::new(StateMachineDecisionType::Timer, timer_id.to_string());
@@ -1692,6 +1786,195 @@ mod timer_state_machine_tests {
     #[test]
     fn test_cancel_after_completed_is_noop() {
         let mut sm = new_timer();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.handle_completion_event();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        sm.cancel();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert_eq!(decision_type(&sm), None);
+    }
+}
+
+#[cfg(test)]
+mod activity_state_machine_tests {
+    //! Mirrors Go's `activityDecisionStateMachine` cancel transition table
+    //! (`internal_decision_state_machine.go`), the activity analogue of the timer
+    //! tests above.
+    use super::*;
+
+    fn new_activity() -> ActivityDecisionStateMachine {
+        ActivityDecisionStateMachine::new(
+            "activity-1".to_string(),
+            ScheduleActivityTaskDecisionAttributes {
+                activity_id: "activity-1".to_string(),
+                activity_type: None,
+                task_list: None,
+                input: None,
+                schedule_to_close_timeout_seconds: None,
+                schedule_to_start_timeout_seconds: None,
+                start_to_close_timeout_seconds: None,
+                heartbeat_timeout_seconds: None,
+                retry_policy: None,
+                header: None,
+            },
+        )
+    }
+
+    fn decision_type(sm: &ActivityDecisionStateMachine) -> Option<ProtoDecisionType> {
+        sm.get_decision().map(|d| d.decision_type)
+    }
+
+    /// A freshly created activity offers the `ScheduleActivityTask` decision.
+    #[test]
+    fn test_created_offers_schedule_activity() {
+        let sm = new_activity();
+        assert_eq!(sm.state(), DecisionState::Created);
+        assert_eq!(
+            decision_type(&sm),
+            Some(ProtoDecisionType::ScheduleActivityTask)
+        );
+        assert!(!sm.is_done());
+    }
+
+    /// AC #2: cancelling before the `ScheduleActivityTask` decision is sent (`Created`)
+    /// moves straight to `Completed` and emits *no* decision — no net activity
+    /// decisions. Mirrors Go's `Created --cancel--> Completed`.
+    #[test]
+    fn test_cancel_in_created_yields_no_decision() {
+        let mut sm = new_activity();
+        sm.cancel();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert_eq!(decision_type(&sm), None);
+        assert!(sm.is_done());
+    }
+
+    /// AC #1: a started (Initiated) activity that is cancelled reaches
+    /// `CanceledAfterInitiated` and emits a `RequestCancelActivityTask` decision; once
+    /// that decision is sent it moves to `CancellationDecisionSent`, and the
+    /// `ActivityTaskCanceled` history event completes it. An `ActivityTaskStarted`
+    /// event (via `handle_started_event`) does not change the decision state.
+    #[test]
+    fn test_cancel_after_initiated_emits_request_cancel() {
+        let mut sm = new_activity();
+        sm.handle_decision_sent(); // Created -> DecisionSent
+        assert_eq!(sm.state(), DecisionState::DecisionSent);
+        sm.handle_initiated_event(); // DecisionSent -> Initiated (ActivityTaskScheduled)
+        assert_eq!(sm.state(), DecisionState::Initiated);
+        sm.handle_started_event(); // ActivityTaskStarted: no decision-state change
+        assert_eq!(sm.state(), DecisionState::Initiated);
+        assert_eq!(decision_type(&sm), None); // a running activity emits nothing on its own
+
+        sm.cancel(); // Initiated -> CanceledAfterInitiated
+        assert_eq!(sm.state(), DecisionState::CanceledAfterInitiated);
+        assert_eq!(
+            decision_type(&sm),
+            Some(ProtoDecisionType::RequestCancelActivityTask)
+        );
+
+        sm.handle_decision_sent(); // CanceledAfterInitiated -> CancellationDecisionSent
+        assert_eq!(sm.state(), DecisionState::CancellationDecisionSent);
+        assert_eq!(decision_type(&sm), None);
+
+        sm.handle_canceled_event(); // ActivityTaskCanceled -> Completed
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert!(sm.is_done());
+    }
+
+    /// Cancelling after the `ScheduleActivityTask` is sent but before
+    /// `ActivityTaskScheduled` (`DecisionSent`) parks in `CanceledBeforeInitiated`; when
+    /// the initiated event later arrives it advances to `CanceledAfterInitiated` and only
+    /// then emits the `RequestCancelActivityTask` decision. Mirrors Go's base transitions.
+    #[test]
+    fn test_cancel_before_initiated_defers_request_cancel() {
+        let mut sm = new_activity();
+        sm.handle_decision_sent(); // Created -> DecisionSent
+        sm.cancel(); // DecisionSent -> CanceledBeforeInitiated
+        assert_eq!(sm.state(), DecisionState::CanceledBeforeInitiated);
+        assert_eq!(decision_type(&sm), None);
+
+        sm.handle_initiated_event(); // CanceledBeforeInitiated -> CanceledAfterInitiated
+        assert_eq!(sm.state(), DecisionState::CanceledAfterInitiated);
+        assert_eq!(
+            decision_type(&sm),
+            Some(ProtoDecisionType::RequestCancelActivityTask)
+        );
+    }
+
+    /// An activity that completes normally: Created -> DecisionSent -> Initiated ->
+    /// Completed via the `ActivityTaskCompleted` (completion) event.
+    #[test]
+    fn test_activity_completes_normally() {
+        let mut sm = new_activity();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.handle_completion_event(); // ActivityTaskCompleted
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert!(sm.is_done());
+        assert_eq!(decision_type(&sm), None);
+    }
+
+    /// Mirrors Go's `activityDecisionStateMachine.handleCancelFailedEvent`: a failed
+    /// cancel from `CancellationDecisionSent` reverts the activity to `Initiated`.
+    #[test]
+    fn test_cancel_failed_reverts_to_initiated() {
+        let mut sm = new_activity();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.cancel(); // -> CanceledAfterInitiated
+        sm.handle_decision_sent(); // -> CancellationDecisionSent
+        sm.handle_cancel_failed_event(); // -> Initiated
+        assert_eq!(sm.state(), DecisionState::Initiated);
+    }
+
+    /// An activity that completes after its cancel decision was sent moves through the
+    /// `CompletedAfterCancellationDecisionSent` state (Go's completion transition).
+    #[test]
+    fn test_completion_after_cancellation_decision_sent() {
+        let mut sm = new_activity();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.cancel();
+        sm.handle_decision_sent(); // -> CancellationDecisionSent
+        sm.handle_completion_event(); // completion race -> CompletedAfterCancellationDecisionSent
+        assert_eq!(
+            sm.state(),
+            DecisionState::CompletedAfterCancellationDecisionSent
+        );
+        assert!(sm.is_done());
+    }
+
+    /// AC #4: full-replay seeding. `add_initiated_activity` reconstructs the machine to
+    /// `Initiated`, and a recorded `ActivityTaskCanceled` (`handle_activity_canceled`)
+    /// drives it to a terminal, no-decision state so a re-executing `cancel()` cannot
+    /// re-emit a `RequestCancelActivityTask` decision already in history.
+    #[test]
+    fn test_replay_seeded_activity_canceled_is_terminal() {
+        let mut helper = DecisionsHelper::new();
+        helper.add_initiated_activity("activity-1".to_string());
+        let id = DecisionId::new(StateMachineDecisionType::Activity, "activity-1");
+        assert_eq!(
+            helper.get_decision(&id).unwrap().state(),
+            DecisionState::Initiated
+        );
+
+        helper.handle_activity_canceled("activity-1");
+        let sm = helper.get_decision(&id).unwrap();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert!(sm.is_done());
+        assert!(sm.get_decision().is_none());
+
+        // A re-executing workflow's cancel() on the seeded machine is a no-op:
+        // it must not resurrect a RequestCancelActivityTask decision.
+        sm.cancel();
+        assert!(sm.get_decision().is_none());
+        assert!(helper.get_pending_decisions().is_empty());
+    }
+
+    /// Cancelling a completed activity is a legal no-op, not a re-cancel.
+    #[test]
+    fn test_cancel_after_completed_is_noop() {
+        let mut sm = new_activity();
         sm.handle_decision_sent();
         sm.handle_initiated_event();
         sm.handle_completion_event();

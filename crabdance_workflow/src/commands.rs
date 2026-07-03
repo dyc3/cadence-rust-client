@@ -8,6 +8,7 @@ pub enum WorkflowCommand {
     ScheduleActivity(ScheduleActivityCommand),
     ScheduleLocalActivity(ScheduleLocalActivityCommand),
     StartChildWorkflow(StartChildWorkflowCommand),
+    RequestCancelActivity(RequestCancelActivityCommand),
     StartTimer(StartTimerCommand),
     CancelTimer(CancelTimerCommand),
     CompleteWorkflow(CompleteWorkflowCommand),
@@ -53,6 +54,11 @@ pub struct StartTimerCommand {
 #[derive(Debug)]
 pub struct CancelTimerCommand {
     pub timer_id: String,
+}
+
+#[derive(Debug)]
+pub struct RequestCancelActivityCommand {
+    pub activity_id: String,
 }
 
 #[derive(Debug)]

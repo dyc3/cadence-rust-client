@@ -301,6 +301,41 @@ impl ReplayEngine {
                     self.record_event_result(scheduled_id, event.event_id, Err(error));
                 }
             }
+            EventType::ActivityTaskCancelRequested => {
+                if let Some(EventAttributes::ActivityTaskCancelRequestedEventAttributes(attrs)) =
+                    &event.attributes
+                {
+                    // The server accepted a RequestCancelActivityTask decision. Advance
+                    // the pre-seeded machine's cancel-initiated transition (a tolerant
+                    // no-op in this crate's pre-seed replay model; the terminal
+                    // ActivityTaskCanceled below is what drives it to Completed).
+                    self.decisions_helper
+                        .handle_activity_cancel_requested(&attrs.activity_id);
+                }
+            }
+            EventType::ActivityTaskCanceled => {
+                if let Some(EventAttributes::ActivityTaskCanceledEventAttributes(attrs)) =
+                    &event.attributes
+                {
+                    let scheduled_id = attrs.scheduled_event_id;
+                    if let Some(decision_id) =
+                        self.scheduled_event_id_to_decision_id.get(&scheduled_id)
+                    {
+                        // Drive the (pre-seeded, Initiated) machine to a terminal,
+                        // no-decision state so a re-executing cancel() cannot re-emit a
+                        // RequestCancelActivityTask already in history.
+                        self.decisions_helper
+                            .handle_activity_canceled(&decision_id.id);
+                    }
+                    // Record the cancellation as the activity's result so the awaiting
+                    // CancellableActivity future observes WorkflowError::Cancelled.
+                    self.record_event_result(
+                        scheduled_id,
+                        event.event_id,
+                        Err(ActivityError::Cancelled),
+                    );
+                }
+            }
             EventType::TimerStarted => {
                 if let Some(EventAttributes::TimerStartedEventAttributes(attrs)) = &event.attributes
                 {

@@ -140,6 +140,8 @@ pub enum EventAttributes {
     ActivityTaskCompletedEventAttributes(Box<ActivityTaskCompletedEventAttributes>),
     ActivityTaskFailedEventAttributes(Box<ActivityTaskFailedEventAttributes>),
     ActivityTaskTimedOutEventAttributes(Box<ActivityTaskTimedOutEventAttributes>),
+    ActivityTaskCancelRequestedEventAttributes(Box<ActivityTaskCancelRequestedEventAttributes>),
+    ActivityTaskCanceledEventAttributes(Box<ActivityTaskCanceledEventAttributes>),
     TimerStartedEventAttributes(Box<TimerStartedEventAttributes>),
     TimerFiredEventAttributes(Box<TimerFiredEventAttributes>),
     WorkflowExecutionCancelRequestedEventAttributes(
@@ -333,6 +335,21 @@ pub struct ActivityTaskTimedOutEventAttributes {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityTaskCancelRequestedEventAttributes {
+    pub activity_id: String,
+    pub decision_task_completed_event_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityTaskCanceledEventAttributes {
+    pub details: Option<Vec<u8>>,
+    pub latest_cancel_requested_event_id: i64,
+    pub scheduled_event_id: i64,
+    pub started_event_id: i64,
+    pub identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimerStartedEventAttributes {
     pub timer_id: String,
     pub start_to_fire_timeout_seconds: i64,
@@ -517,6 +534,7 @@ pub struct Decision {
 #[serde(rename_all = "camelCase")]
 pub enum DecisionAttributes {
     ScheduleActivityTaskDecisionAttributes(Box<ScheduleActivityTaskDecisionAttributes>),
+    RequestCancelActivityTaskDecisionAttributes(Box<RequestCancelActivityTaskDecisionAttributes>),
     StartTimerDecisionAttributes(Box<StartTimerDecisionAttributes>),
     CompleteWorkflowExecutionDecisionAttributes(Box<CompleteWorkflowExecutionDecisionAttributes>),
     FailWorkflowExecutionDecisionAttributes(Box<FailWorkflowExecutionDecisionAttributes>),
@@ -574,6 +592,11 @@ pub struct FailWorkflowExecutionDecisionAttributes {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CancelTimerDecisionAttributes {
     pub timer_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestCancelActivityTaskDecisionAttributes {
+    pub activity_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
