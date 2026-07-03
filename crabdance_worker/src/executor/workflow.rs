@@ -76,6 +76,12 @@ fn activity_error_to_failure_info(error: &crate::registry::ActivityError) -> Act
             details: None,
             retryable: false,
         },
+        ActivityError::Custom { reason, details } => ActivityFailureInfo {
+            failure_type: ActivityFailureType::Application,
+            message: reason.clone(),
+            details: (!details.is_empty()).then(|| details.clone()),
+            retryable: false,
+        },
         ActivityError::RetryableWithDelay(err, _delay) => ActivityFailureInfo {
             failure_type: ActivityFailureType::Retryable,
             message: err.to_string(),
@@ -1258,22 +1264,37 @@ impl WorkflowExecutor {
                                         &self.task_list,
                                     );
                                 }
+                                // Encode the terminal error into the Go-compatible
+                                // (reason, details) pair so peers reconstruct the
+                                // right typed error from this FailWorkflowExecution.
+                                let (reason, details) =
+                                    crate::error_encoding_bridge::workflow_failure_reason_details(
+                                        &e,
+                                    );
                                 engine
                                     .decisions_helper
-                                    .fail_workflow_execution(e.to_string(), "".to_string());
+                                    .fail_workflow_execution(reason, details);
                             }
                         }
                     } else {
                         error!("failed to downcast workflow result");
+                        let (reason, details) =
+                            crate::error_encoding_bridge::workflow_failure_reason_details(
+                                &WorkflowError::message("Type error"),
+                            );
                         engine
                             .decisions_helper
-                            .fail_workflow_execution("Type error".to_string(), "".to_string());
+                            .fail_workflow_execution(reason, details);
                     }
                 } else {
                     error!("root task result not found");
+                    let (reason, details) =
+                        crate::error_encoding_bridge::workflow_failure_reason_details(
+                            &WorkflowError::message("Missing result"),
+                        );
                     engine
                         .decisions_helper
-                        .fail_workflow_execution("Missing result".to_string(), "".to_string());
+                        .fail_workflow_execution(reason, details);
                 }
                 break; // Exit loop - workflow is done
             }
@@ -1536,13 +1557,16 @@ impl WorkflowExecutor {
                     NonDeterministicWorkflowPolicy::FailWorkflow => {
                         // Fail the WORKFLOW EXECUTION: emit a
                         // FailWorkflowExecution decision that terminates the
-                        // workflow.
+                        // workflow. The descriptive reason stays a custom
+                        // reason (no `cadenceInternal:` prefix), so the text
+                        // is preserved rather than collapsed into a generic
+                        // failure.
                         engine.decisions_helper.fail_workflow_execution(
                             format!(
                                 "Non-deterministic workflow execution: {}",
                                 non_deterministic_error
                             ),
-                            String::new(),
+                            Vec::new(),
                         );
                         failed_as_non_deterministic = true;
                     }

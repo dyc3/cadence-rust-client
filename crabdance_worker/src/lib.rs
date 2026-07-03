@@ -5,6 +5,7 @@
 //! them.
 
 pub mod autoscaler;
+pub mod error_encoding_bridge;
 pub mod executor;
 pub mod handlers;
 pub mod heartbeat;

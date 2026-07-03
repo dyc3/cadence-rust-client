@@ -74,34 +74,23 @@ enum ActivityDisposition {
     Pending,
 }
 
-/// Map an activity error to the server-facing `(reason, details)` pair.
+/// Map an activity error to the server-facing `(reason, details)` pair, using the
+/// Go-compatible failure encoding (`cadenceInternal:*` reasons, JSON-framed
+/// details) so a Go workflow on the same domain reconstructs the right typed
+/// error. See [`crate::error_encoding_bridge::activity_error_to_cadence`] for the
+/// per-variant mapping.
 fn activity_failure_reason(err: &ActivityError) -> (String, Option<Vec<u8>>) {
-    match err {
-        ActivityError::ExecutionFailed(e) => (
-            "ExecutionFailed".to_string(),
-            Some(e.to_string().into_bytes()),
-        ),
-        ActivityError::Panic(e) => (
-            "Panic".to_string(),
-            Some(format!("Activity panicked: {e}").into_bytes()),
-        ),
-        ActivityError::Retryable(e) => ("Retryable".to_string(), Some(e.to_string().into_bytes())),
-        ActivityError::NonRetryable(e) => {
-            ("NonRetryable".to_string(), Some(e.to_string().into_bytes()))
-        }
-        ActivityError::Application(e) => (
-            "ApplicationError".to_string(),
-            Some(e.to_string().into_bytes()),
-        ),
-        ActivityError::RetryableWithDelay(e, _delay) => (
-            "RetryableWithDelay".to_string(),
-            Some(e.to_string().into_bytes()),
-        ),
-        ActivityError::Cancelled => ("Cancelled".to_string(), None),
-        ActivityError::Timeout(t) => (format!("Timeout: {t:?}"), None),
-        // ResultPending is intercepted before this point; here for exhaustiveness.
-        ActivityError::ResultPending => ("ResultPending".to_string(), None),
-    }
+    let cadence_error = crate::error_encoding_bridge::activity_error_to_cadence(err);
+    let (reason, details) = crabdance_core::encode_error_details(&cadence_error)
+        .expect("activity failure details must be encodable");
+    // Preserve the historical "no details" shape for empty payloads so callers
+    // that distinguish `None` (e.g. cancellation) keep working.
+    let details = if details.is_empty() {
+        None
+    } else {
+        Some(details)
+    };
+    (reason, details)
 }
 
 impl ActivityTaskHandler {
@@ -650,62 +639,60 @@ mod tests {
     }
 
     #[test]
-    fn failure_reason_maps_each_variant() {
+    fn failure_reason_maps_each_variant_to_go_scheme() {
+        use crabdance_core::{ERR_REASON_CANCELED, ERR_REASON_GENERIC, ERR_REASON_PANIC};
         use crabdance_proto::shared::TimeoutType;
 
-        // Variants carrying an error: reason is the tag, details carry the message.
-        for (err, reason, msg) in [
-            (
-                ActivityError::ExecutionFailed(boxed_error("boom")),
-                "ExecutionFailed",
-                "boom",
-            ),
-            (
-                ActivityError::Retryable(boxed_error("again")),
-                "Retryable",
-                "again",
-            ),
-            (
-                ActivityError::NonRetryable(boxed_error("nope")),
-                "NonRetryable",
-                "nope",
-            ),
-            (
-                ActivityError::Application(boxed_error("app")),
-                "ApplicationError",
-                "app",
-            ),
+        // Non-custom, non-panic error variants collapse to a generic failure whose
+        // details carry the display string (Go's `default`/GenericError branch).
+        for (err, msg) in [
+            (ActivityError::ExecutionFailed(boxed_error("boom")), "boom"),
+            (ActivityError::Retryable(boxed_error("again")), "again"),
+            (ActivityError::NonRetryable(boxed_error("nope")), "nope"),
+            (ActivityError::Application(boxed_error("app")), "app"),
             (
                 ActivityError::RetryableWithDelay(boxed_error("later"), 5),
-                "RetryableWithDelay",
                 "later",
             ),
         ] {
             let (got_reason, details) = activity_failure_reason(&err);
-            assert_eq!(got_reason, reason);
+            assert_eq!(got_reason, ERR_REASON_GENERIC);
             assert!(details_string(details).contains(msg));
         }
 
-        // Panic prefixes the message.
+        // Panic: reason is cadenceInternal:Panic; details are two JSON values
+        // (message, stack trace).
         let (reason, details) =
             activity_failure_reason(&ActivityError::Panic(boxed_error("kaboom")));
-        assert_eq!(reason, "Panic");
-        let d = details_string(details);
-        assert!(d.contains("Activity panicked") && d.contains("kaboom"));
+        assert_eq!(reason, ERR_REASON_PANIC);
+        let (msg, _stack) =
+            crabdance_core::decode_panic_details(&details.expect("panic carries details"));
+        assert!(msg.contains("kaboom"));
 
-        // Variants without an error payload carry no details.
+        // Cancellation: cadenceInternal:Canceled, no details.
         let (reason, details) = activity_failure_reason(&ActivityError::Cancelled);
-        assert_eq!(reason, "Cancelled");
+        assert_eq!(reason, ERR_REASON_CANCELED);
         assert!(details.is_none());
 
+        // Timeout: cadenceInternal:Timeout <TYPE>, type preserved in the reason.
         let (reason, details) =
             activity_failure_reason(&ActivityError::Timeout(TimeoutType::Heartbeat));
-        assert!(reason.starts_with("Timeout"));
+        assert_eq!(reason, "cadenceInternal:Timeout HEARTBEAT");
         assert!(details.is_none());
 
-        let (reason, details) = activity_failure_reason(&ActivityError::ResultPending);
-        assert_eq!(reason, "ResultPending");
-        assert!(details.is_none());
+        // Custom error: reason and typed details survive to the wire.
+        let (reason, details) = activity_failure_reason(&ActivityError::custom(
+            "BizError",
+            &serde_json::json!({"code": 7}),
+        ));
+        assert_eq!(reason, "BizError");
+        let details = details.expect("custom carries details");
+        let value: serde_json::Value = serde_json::Deserializer::from_slice(&details)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, serde_json::json!({"code": 7}));
     }
 
     /// The activity terminal response the worker sent to the server, captured by

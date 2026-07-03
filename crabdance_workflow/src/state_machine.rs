@@ -1251,10 +1251,10 @@ impl DecisionsHelper {
         self.add_decision(decision);
     }
 
-    pub fn fail_workflow_execution(&mut self, reason: String, details: String) {
+    pub fn fail_workflow_execution(&mut self, reason: String, details: Vec<u8>) {
         let attrs = FailWorkflowExecutionDecisionAttributes {
             reason: Some(reason),
-            details: Some(details.into_bytes()),
+            details: Some(details),
         };
         let decision = Box::new(FailWorkflowDecisionStateMachine::new(attrs));
         self.add_decision(decision);

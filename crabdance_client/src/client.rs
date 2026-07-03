@@ -1928,12 +1928,15 @@ fn resolve_close_event(history: Option<History>) -> CloseEventOutcome {
                 if let Some(EventAttributes::WorkflowExecutionFailedEventAttributes(attr)) =
                     event.attributes
                 {
-                    return CloseEventOutcome::Terminal(Err(
-                        CadenceError::WorkflowExecutionFailed(
-                            attr.reason.unwrap_or_default(),
-                            attr.details.unwrap_or_default(),
-                        ),
-                    ));
+                    // Reconstruct the typed error from the Go-scheme (reason, details)
+                    // pair (mirrors Go's `constructError`), so callers can match on the
+                    // error kind (custom / panic / generic / timeout / canceled) rather
+                    // than parsing a flat reason string.
+                    let reason = attr.reason.unwrap_or_default();
+                    let details = attr.details.unwrap_or_default();
+                    return CloseEventOutcome::Terminal(Err(crabdance_core::construct_error(
+                        &reason, &details,
+                    )));
                 }
             }
             EventType::WorkflowExecutionTimedOut => {
@@ -2616,6 +2619,10 @@ mod tests {
     }
 
     fn failed_event(reason: &str) -> HistoryEvent {
+        failed_event_with_details(reason, None)
+    }
+
+    fn failed_event_with_details(reason: &str, details: Option<Vec<u8>>) -> HistoryEvent {
         HistoryEvent {
             event_id: 1,
             timestamp: 0,
@@ -2626,11 +2633,58 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::WorkflowExecutionFailedEventAttributes {
                         reason: Some(reason.to_string()),
-                        details: None,
+                        details,
                         decision_task_completed_event_id: 0,
                     },
                 ),
             )),
+        }
+    }
+
+    #[test]
+    fn test_resolve_close_event_reconstructs_typed_errors_by_kind() {
+        use crabdance_core::{ERR_REASON_GENERIC, ERR_REASON_PANIC};
+
+        // Pull the terminal error out of a close event, failing if it wasn't terminal.
+        fn terminal_error(outcome: CloseEventOutcome) -> CadenceError {
+            match outcome {
+                CloseEventOutcome::Terminal(Err(err)) => err,
+                _ => panic!("expected a terminal failure outcome"),
+            }
+        }
+
+        // Generic failure -> CadenceError::Generic carrying the raw message.
+        match terminal_error(resolve_close_event(history_of(failed_event_with_details(
+            ERR_REASON_GENERIC,
+            Some(b"boom".to_vec()),
+        )))) {
+            CadenceError::Generic(err) => assert_eq!(err.message(), "boom"),
+            other => panic!("expected generic, got {other:?}"),
+        }
+
+        // Panic failure -> CadenceError::Panic with message + stack decoded separately.
+        let panic_details = crabdance_core::encode_json_values(&["the msg", "the stack"]).unwrap();
+        match terminal_error(resolve_close_event(history_of(failed_event_with_details(
+            ERR_REASON_PANIC,
+            Some(panic_details),
+        )))) {
+            CadenceError::Panic(err) => {
+                assert_eq!(err.message(), "the msg");
+                assert_eq!(err.stack_trace(), "the stack");
+            }
+            other => panic!("expected panic, got {other:?}"),
+        }
+
+        // Timeout failure -> CadenceError::Timeout with the encoded timeout type.
+        match terminal_error(resolve_close_event(history_of(failed_event_with_details(
+            "cadenceInternal:Timeout SCHEDULE_TO_CLOSE",
+            None,
+        )))) {
+            CadenceError::Timeout(err) => assert_eq!(
+                err.timeout_type(),
+                crabdance_core::TimeoutType::ScheduleToClose
+            ),
+            other => panic!("expected timeout, got {other:?}"),
         }
     }
 
@@ -2760,11 +2814,13 @@ mod tests {
 
         let (result, _visited) = resolve_over_chain("run-1", chain).await;
 
+        // A non-`cadenceInternal:` reason reconstructs as a typed custom error
+        // (Go's `constructError` default branch), matchable by kind.
         match result {
-            Err(CadenceError::WorkflowExecutionFailed(reason, _)) => {
-                assert_eq!(reason, "final-run-boom");
+            Err(CadenceError::Custom(err)) => {
+                assert_eq!(err.reason(), "final-run-boom");
             }
-            other => panic!("expected failure from final run, got {other:?}"),
+            other => panic!("expected custom failure from final run, got {other:?}"),
         }
     }
 

@@ -294,24 +294,10 @@ impl ReplayEngine {
                     let reason = attrs.reason.clone().unwrap_or_default();
                     let details = attrs.details.clone().unwrap_or_default();
 
-                    // Parse reason to determine failure type and create appropriate ActivityError
-                    let error = if reason == "Cancelled" {
-                        ActivityError::Cancelled
-                    } else if reason.starts_with("Timeout") {
-                        ActivityError::Timeout(crabdance_proto::shared::TimeoutType::StartToClose)
-                    } else if reason == "Retryable" {
-                        ActivityError::retryable(String::from_utf8_lossy(&details).to_string())
-                    } else if reason == "NonRetryable" {
-                        ActivityError::non_retryable(String::from_utf8_lossy(&details).to_string())
-                    } else if reason == "ApplicationError" {
-                        ActivityError::application(String::from_utf8_lossy(&details).to_string())
-                    } else {
-                        ActivityError::execution_failed(format!(
-                            "{}: {}",
-                            reason,
-                            String::from_utf8_lossy(&details)
-                        ))
-                    };
+                    // Reconstruct the typed error from the Go-scheme (reason, details)
+                    // pair, preserving the timeout type and any custom reason.
+                    let error =
+                        crate::error_encoding_bridge::reconstruct_activity_error(&reason, &details);
                     self.record_event_result(scheduled_id, event.event_id, Err(error));
                 }
             }
