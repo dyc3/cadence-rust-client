@@ -231,9 +231,16 @@ impl ReplayEngine {
                         "mapping activity scheduled"
                     );
 
-                    // Pre-create state machine in Initiated state (for replay)
+                    // On a full (cache-miss) replay, pre-create the machine directly
+                    // in Initiated state. On a sticky replay the machine already exists
+                    // (in DecisionSent from the task that emitted ScheduleActivityTask),
+                    // so also drive the initiated transition to advance
+                    // DecisionSent -> Initiated; this is what lets a subsequent cancel
+                    // reach CanceledAfterInitiated and emit RequestCancelActivityTask.
                     self.decisions_helper
                         .add_initiated_activity(activity_id.clone());
+                    self.decisions_helper
+                        .handle_activity_scheduled(event.event_id, activity_id);
 
                     // Also record in scheduled_event_id mapping
                     let decision_id =
@@ -397,9 +404,16 @@ impl ReplayEngine {
                 {
                     let workflow_id = &attrs.workflow_id;
 
-                    // Pre-create state machine in Initiated state (for replay)
+                    // On a full (cache-miss) replay, pre-create the machine directly
+                    // in Initiated state. On a sticky replay the machine already exists
+                    // (in DecisionSent from the task that emitted
+                    // StartChildWorkflowExecution), so also drive the initiated
+                    // transition to advance DecisionSent -> Initiated; this is what lets
+                    // a subsequent cancel reach CanceledAfterInitiated.
                     self.decisions_helper
                         .add_initiated_child_workflow(workflow_id.clone());
+                    self.decisions_helper
+                        .handle_child_workflow_initiated(workflow_id);
 
                     let decision_id =
                         DecisionId::new(StateMachineDecisionType::ChildWorkflow, workflow_id);
