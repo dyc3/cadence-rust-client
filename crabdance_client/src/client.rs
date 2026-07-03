@@ -12,6 +12,9 @@ use crabdance_core::{
     CadenceError, CadenceResult, EncodedValue, QueryConsistencyLevel, RetryPolicy,
     WorkflowExecution, WorkflowIdReusePolicy,
 };
+// Re-export the canonical feature-flags type so existing `client::FeatureFlags`
+// paths (and the crate-root re-export via `pub use client::*`) keep resolving.
+pub use crabdance_core::FeatureFlags;
 use crabdance_proto::shared::*;
 use crabdance_proto::workflow_service::*;
 use crabdance_proto::{
@@ -293,6 +296,21 @@ pub struct StartWorkflowOptions {
     pub active_cluster_selection_policy: Option<ActiveClusterSelectionPolicy>,
 }
 
+/// Resolve the wire `delay_start_seconds` / `jitter_start_seconds` pair from
+/// start options. `first_run_at` overrides delay_start/jitter_start for the
+/// first run, so both are omitted when it is set to keep the request payload
+/// internally consistent.
+fn resolve_delay_jitter(options: &StartWorkflowOptions) -> (Option<i32>, Option<i32>) {
+    if options.first_run_at.is_some() {
+        (None, None)
+    } else {
+        (
+            options.delay_start.map(|d| d.as_secs() as i32),
+            options.jitter_start.map(|d| d.as_secs() as i32),
+        )
+    }
+}
+
 impl Default for StartWorkflowOptions {
     fn default() -> Self {
         Self {
@@ -412,7 +430,7 @@ impl HistoryPageFetcher for WorkflowClient {
         self.service
             .get_workflow_execution_history(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))
+            .map_err(CadenceError::from)
     }
 }
 
@@ -832,6 +850,7 @@ impl Client for WorkflowClient {
         let request_id = Uuid::new_v4().to_string();
         let workflow_id = options.id.clone();
         let extensions = build_start_extensions(&options);
+        let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
         let request = StartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.clone(),
@@ -861,18 +880,8 @@ impl Client for WorkflowClient {
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
             header: options.header.map(|h| Header { fields: h }),
-            // first_run_at overrides delay_start/jitter_start for the first run, so omit
-            // them when it is set to keep the request payload internally consistent.
-            delay_start_seconds: if options.first_run_at.is_some() {
-                None
-            } else {
-                options.delay_start.map(|d| d.as_secs() as i32)
-            },
-            jitter_start_seconds: if options.first_run_at.is_some() {
-                None
-            } else {
-                options.jitter_start.map(|d| d.as_secs() as i32)
-            },
+            delay_start_seconds,
+            jitter_start_seconds,
             first_execution_run_id: None,
             first_decision_task_backoff_seconds: None,
             partition_config: None,
@@ -882,7 +891,7 @@ impl Client for WorkflowClient {
             .service
             .start_workflow_execution_with_extensions(request, extensions)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(WorkflowExecutionAsync { workflow_id })
     }
@@ -897,6 +906,7 @@ impl Client for WorkflowClient {
         let workflow_id = options.id.clone();
         let extensions = build_start_extensions(&options);
 
+        let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
         let request = StartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.clone(),
@@ -926,18 +936,8 @@ impl Client for WorkflowClient {
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
             header: options.header.map(|h| Header { fields: h }),
-            // first_run_at overrides delay_start/jitter_start for the first run, so omit
-            // them when it is set to keep the request payload internally consistent.
-            delay_start_seconds: if options.first_run_at.is_some() {
-                None
-            } else {
-                options.delay_start.map(|d| d.as_secs() as i32)
-            },
-            jitter_start_seconds: if options.first_run_at.is_some() {
-                None
-            } else {
-                options.jitter_start.map(|d| d.as_secs() as i32)
-            },
+            delay_start_seconds,
+            jitter_start_seconds,
             first_execution_run_id: None,
             first_decision_task_backoff_seconds: None,
             partition_config: None,
@@ -947,7 +947,7 @@ impl Client for WorkflowClient {
             .service
             .start_workflow_execution_with_extensions(request, extensions)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(Box::new(WorkflowRunImpl {
             client: Arc::new(WorkflowClient {
@@ -995,7 +995,7 @@ impl Client for WorkflowClient {
         self.service
             .signal_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(())
     }
 
@@ -1008,6 +1008,8 @@ impl Client for WorkflowClient {
         workflow_type: &str,
         workflow_args: Option<&[u8]>,
     ) -> CadenceResult<WorkflowExecution> {
+        let extensions = build_start_extensions(&options);
+        let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
         let request = SignalWithStartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.to_string(),
@@ -1039,13 +1041,15 @@ impl Client for WorkflowClient {
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
             header: options.header.map(|h| Header { fields: h }),
+            delay_start_seconds,
+            jitter_start_seconds,
         };
 
         let response = self
             .service
-            .signal_with_start_workflow_execution(request)
+            .signal_with_start_workflow_execution_with_extensions(request, extensions)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(WorkflowExecution::new(workflow_id, response.run_id))
     }
@@ -1111,7 +1115,7 @@ impl Client for WorkflowClient {
         self.service
             .request_cancel_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(())
     }
 
@@ -1136,7 +1140,7 @@ impl Client for WorkflowClient {
         self.service
             .terminate_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(())
     }
 
@@ -1165,7 +1169,7 @@ impl Client for WorkflowClient {
             .service
             .get_workflow_execution_history(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(HistoryEventIterator::new(
             response.history.map(|h| h.events).unwrap_or_default(),
@@ -1205,7 +1209,7 @@ impl Client for WorkflowClient {
             .service
             .get_workflow_execution_history(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(HistoryEventIterator::new(
             response.history.map(|h| h.events).unwrap_or_default(),
@@ -1242,7 +1246,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_canceled(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
             ActivityCompletionRoute::Failed { reason } => {
                 let request = RespondActivityTaskFailedRequest {
@@ -1254,7 +1258,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_failed(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
             ActivityCompletionRoute::Completed => {
                 let request = RespondActivityTaskCompletedRequest {
@@ -1265,7 +1269,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_completed(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
         }
         Ok(())
@@ -1296,7 +1300,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_canceled_by_id(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
             ActivityCompletionRoute::Failed { reason } => {
                 let request = RespondActivityTaskFailedByIdRequest {
@@ -1311,7 +1315,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_failed_by_id(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
             ActivityCompletionRoute::Completed => {
                 let request = RespondActivityTaskCompletedByIdRequest {
@@ -1325,7 +1329,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_completed_by_id(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
         }
         Ok(())
@@ -1345,7 +1349,7 @@ impl Client for WorkflowClient {
             .service
             .record_activity_task_heartbeat(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(response.cancel_requested)
     }
 
@@ -1369,7 +1373,7 @@ impl Client for WorkflowClient {
             .service
             .record_activity_task_heartbeat_by_id(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(response.cancel_requested)
     }
 
@@ -1403,7 +1407,7 @@ impl Client for WorkflowClient {
             .service
             .list_closed_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1444,7 +1448,7 @@ impl Client for WorkflowClient {
             .service
             .list_open_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1473,7 +1477,7 @@ impl Client for WorkflowClient {
             .service
             .list_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1502,7 +1506,7 @@ impl Client for WorkflowClient {
             .service
             .list_archived_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1530,7 +1534,7 @@ impl Client for WorkflowClient {
             .service
             .scan_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1555,7 +1559,7 @@ impl Client for WorkflowClient {
             .service
             .count_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(CountWorkflowExecutionsResponse {
             count: response.count,
@@ -1568,7 +1572,7 @@ impl Client for WorkflowClient {
             .service
             .get_search_attributes(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         // Convert IndexedValueType enum to string representation
         let keys = response
@@ -1641,7 +1645,7 @@ impl Client for WorkflowClient {
             .service
             .query_workflow(pb_request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         // Surface the server-side query rejection (close-status mismatch)
         // instead of dropping it, matching Go's QueryWorkflowWithOptions.
@@ -1675,7 +1679,7 @@ impl Client for WorkflowClient {
             .service
             .reset_workflow_execution(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ResetWorkflowExecutionResponse {
             run_id: response.run_id,
@@ -1699,7 +1703,7 @@ impl Client for WorkflowClient {
             .service
             .describe_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(DescribeWorkflowExecutionResponse {
             execution_configuration: convert_execution_configuration(
@@ -1748,7 +1752,7 @@ impl Client for WorkflowClient {
             .service
             .describe_task_list(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         // Convert proto response to client response
         Ok(DescribeTaskListResponse {
@@ -1787,7 +1791,7 @@ impl Client for WorkflowClient {
         self.service
             .refresh_workflow_tasks(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(())
     }
@@ -1816,18 +1820,6 @@ pub trait Logger: Send + Sync {
     fn info(&self, msg: &str);
     fn warn(&self, msg: &str);
     fn error(&self, msg: &str);
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FeatureFlags {
-    pub enable_execution_cache: bool,
-    pub enable_async_workflow_consistency: bool,
-    /// When enabled, informs the server (via the `cadence-client-feature-flags`
-    /// header) that this client understands the typed
-    /// `WorkflowExecutionAlreadyCompletedError`. Mirrors the Go client's
-    /// `FeatureFlags.WorkflowExecutionAlreadyCompletedErrorEnabled`, the only
-    /// flag Go serializes onto the wire.
-    pub workflow_execution_already_completed_error_enabled: bool,
 }
 
 struct WorkflowRunImpl {
@@ -1871,7 +1863,7 @@ impl WorkflowRun for WorkflowRunImpl {
                     .service
                     .get_workflow_execution_history(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
 
                 Ok(response.history)
             }

@@ -18,3 +18,4 @@ chrono = { workspace = true, features = ["serde"] }
 tonic = { workspace = true }
 
 [dev-dependencies]
+serde_bytes = { workspace = true }

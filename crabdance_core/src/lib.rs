@@ -6,6 +6,7 @@
 pub mod encoded;
 pub mod error;
 pub mod error_encoding;
+pub(crate) mod go_json;
 pub mod interceptor;
 pub mod propagation;
 pub mod resources;

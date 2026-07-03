@@ -2,9 +2,31 @@
 //!
 //! This module provides traits and types for encoding and decoding data
 //! passed to and from the Cadence server.
+//!
+//! # Wire compatibility with the Go SDK
+//!
+//! The default [`JsonDataConverter`] is byte-compatible with the Go SDK's
+//! `defaultDataConverter` (`internal/encoding.go`, `internal/encoded.go`):
+//!
+//! - **Newline-delimited stream.** N values are encoded as concatenated compact
+//!   JSON, each followed by a single `\n` (Go's `json.Encoder.Encode`). A single
+//!   value therefore also carries a trailing newline, which is what makes marker
+//!   payloads compare byte-for-byte with a Go peer. Decoding is lenient — a
+//!   trailing newline is optional, so payloads written by older single-value
+//!   clients still decode.
+//! - **Raw `[]byte` passthrough.** A lone byte-string argument is carried raw,
+//!   without JSON wrapping, in both directions (see the crate-internal
+//!   `go_json` module). In Rust the byte-string carrier is any type that
+//!   serializes via `serialize_bytes` (e.g. `serde_bytes`); a plain `Vec<u8>`
+//!   serializes as a JSON number array, exactly as it would in Go without the
+//!   `[]byte` type.
+//! - **HTML escaping.** Go escapes `<`, `>`, `&`, U+2028 and U+2029; this
+//!   converter matches it (`go_json::GoCompatFormatter`).
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::fmt;
+
+use crate::go_json;
 
 /// The seam for serializing workflow and activity payloads.
 ///
@@ -77,12 +99,16 @@ impl Default for JsonDataConverter {
 
 impl DataConverter for JsonDataConverter {
     fn to_payload(&self, value: &dyn erased_serde::Serialize) -> Result<Vec<u8>, EncodingError> {
+        // Go's `ToData` carries a lone `[]byte` argument raw, without JSON
+        // wrapping or a trailing newline.
+        if let Some(raw) = go_json::extract_raw_bytes(value) {
+            return Ok(raw);
+        }
         let mut buf = Vec::new();
-        let mut json = serde_json::Serializer::new(&mut buf);
-        let mut erased = <dyn erased_serde::Serializer>::erase(&mut json);
-        value
-            .erased_serialize(&mut erased)
+        go_json::write_value_erased(&mut buf, value)
             .map_err(|e| EncodingError::Serialization(e.to_string()))?;
+        // `json.Encoder.Encode` terminates every value with a single newline.
+        buf.push(b'\n');
         Ok(buf)
     }
 
@@ -91,8 +117,13 @@ impl DataConverter for JsonDataConverter {
         data: &'de [u8],
         f: &mut dyn FnMut(&mut dyn erased_serde::Deserializer<'de>) -> erased_serde::Result<()>,
     ) -> Result<(), EncodingError> {
+        // The `RawAwareDeserializer` forwards to JSON, but hands a byte-string
+        // target the payload raw — the decode side of Go's `[]byte` passthrough.
+        // Reading a single value ignores any trailing newline, so payloads with
+        // or without the Go framing both decode.
         let mut json = serde_json::Deserializer::from_slice(data);
-        let mut erased = <dyn erased_serde::Deserializer>::erase(&mut json);
+        let mut raw_aware = go_json::RawAwareDeserializer::new(&mut json, data);
+        let mut erased = <dyn erased_serde::Deserializer>::erase(&mut raw_aware);
         f(&mut erased).map_err(|e| EncodingError::Deserialization(e.to_string()))
     }
 }
@@ -179,16 +210,41 @@ pub enum Encoding {
     Raw,
 }
 
-/// Encoded values for multiple arguments
+/// Encoded values for one or more arguments — the Rust analogue of Go's
+/// `encoded.Values` / `EncodedValues`.
+///
+/// The wire format is the Go SDK's newline-delimited JSON stream: each value is
+/// compact JSON followed by a single `\n`. [`EncodedValues::encode`] produces
+/// that framing, and [`EncodedValues::get`] pulls out an individual value by
+/// position — so a payload written by a Go worker decodes value-by-value here
+/// and vice versa.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodedValues {
     data: Vec<u8>,
 }
 
 impl EncodedValues {
-    /// Create new encoded values
+    /// Wrap already-encoded payload bytes.
     pub fn new(data: Vec<u8>) -> Self {
         Self { data }
+    }
+
+    /// Encode a homogeneous slice of values into the Go newline-delimited JSON
+    /// stream (each value compact JSON + `\n`), byte-identical to Go's
+    /// `jsonEncoding.Marshal`.
+    ///
+    /// For the single-argument raw-`[]byte` passthrough, encode through
+    /// [`JsonDataConverter`] (or [`crate::encode`]) with a byte-string value
+    /// instead — a multi-value stream never applies the raw special case, which
+    /// matches Go (`len(r) == 1` guards it there too).
+    pub fn encode<T: Serialize>(values: &[T]) -> Result<Self, EncodingError> {
+        let mut data = Vec::new();
+        for value in values {
+            go_json::write_value(&mut data, value)
+                .map_err(|e| EncodingError::Serialization(e.to_string()))?;
+            data.push(b'\n');
+        }
+        Ok(Self { data })
     }
 
     /// Get raw bytes
@@ -196,10 +252,59 @@ impl EncodedValues {
         &self.data
     }
 
-    /// Decode to multiple typed values
+    /// Whether any values are encoded (Go's `HasValues`).
+    pub fn has_values(&self) -> bool {
+        !self.data.is_empty()
+    }
+
+    /// Number of values in the stream.
+    ///
+    /// Counts by streaming over the concatenated JSON values; returns a
+    /// deserialization error if the stream is malformed.
+    pub fn count(&self) -> Result<usize, EncodingError> {
+        let mut stream =
+            serde_json::Deserializer::from_slice(&self.data).into_iter::<serde::de::IgnoredAny>();
+        let mut n = 0;
+        for item in &mut stream {
+            item.map_err(|e| EncodingError::Deserialization(e.to_string()))?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Decode the value at `index` (0-based) from the multi-value stream into
+    /// `T`. Mirrors the positional semantics of Go's `Values.Get(...ptrs)`.
+    ///
+    /// Values ahead of `index` are skipped without being decoded, so each
+    /// position may hold a different type — matching Go, where `Get` takes one
+    /// typed pointer per position.
+    pub fn get<T: DeserializeOwned>(&self, index: usize) -> Result<T, EncodingError> {
+        // Locate the target value's byte range by streaming past the preceding
+        // values as `IgnoredAny`, then decode just that slice as `T`.
+        let mut stream =
+            serde_json::Deserializer::from_slice(&self.data).into_iter::<serde::de::IgnoredAny>();
+        let mut start = 0;
+        let mut current = 0;
+        while let Some(item) = stream.next() {
+            item.map_err(|e| EncodingError::Deserialization(e.to_string()))?;
+            let end = stream.byte_offset();
+            if current == index {
+                return serde_json::from_slice(&self.data[start..end])
+                    .map_err(|e| EncodingError::Deserialization(e.to_string()));
+            }
+            start = end;
+            current += 1;
+        }
+        Err(EncodingError::Deserialization(format!(
+            "no encoded value at index {index}"
+        )))
+    }
+
+    /// Decode the first value in the stream. Retained for callers that treat the
+    /// payload as a single value; equivalent to `get(0)` but tolerant of a
+    /// stream that carries additional trailing values.
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T, EncodingError> {
-        serde_json::from_slice(&self.data)
-            .map_err(|e| EncodingError::Deserialization(e.to_string()))
+        self.get(0)
     }
 }
 
@@ -312,5 +417,148 @@ mod tests {
 
         let decoded: TestStruct = encoded.decode().unwrap();
         assert_eq!(original, decoded);
+    }
+
+    // ---------------------------------------------------------------------
+    // Go wire-compatibility tests.
+    //
+    // The golden fixtures below are hand-derived from Go's `json.Encoder`:
+    // compact JSON, one trailing `\n` per value, with `<`, `>`, `&` and the
+    // line/paragraph separators HTML-escaped. They are what
+    // `defaultDataConverter.ToData` / `jsonEncoding.Marshal` emit.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn test_single_value_encode_has_trailing_newline_matching_go() {
+        // Go: json.Encoder.Encode(42) -> "42\n".
+        let bytes = encode(&42i32).unwrap();
+        assert_eq!(bytes, b"42\n");
+
+        // Go: json.Encoder.Encode("hi") -> "\"hi\"\n".
+        let bytes = encode(&"hi").unwrap();
+        assert_eq!(bytes, b"\"hi\"\n");
+    }
+
+    #[test]
+    fn test_struct_encode_matches_go_golden_bytes() {
+        let value = TestStruct {
+            name: "test".to_string(),
+            value: 42,
+        };
+        // Field order follows declaration order, matching Go struct order.
+        let bytes = encode(&value).unwrap();
+        assert_eq!(bytes, b"{\"name\":\"test\",\"value\":42}\n");
+    }
+
+    #[test]
+    fn test_encode_html_characters_match_go_escaping() {
+        // Go's encoder (SetEscapeHTML default) escapes < > & as < >
+        // &, and always escapes U+2028 / U+2029.
+        let bytes = encode(&"<a> & </a>").unwrap();
+        assert_eq!(bytes, b"\"\\u003ca\\u003e \\u0026 \\u003c/a\\u003e\"\n");
+
+        let bytes = encode(&"line\u{2028}sep\u{2029}end").unwrap();
+        assert_eq!(bytes, "\"line\\u2028sep\\u2029end\"\n".as_bytes());
+    }
+
+    #[test]
+    fn test_encode_control_chars_match_go_escaping() {
+        // Go escapes backspace/form-feed as \u0008 / \u000c (not \b / \f).
+        let bytes = encode(&"a\u{0008}b\u{000c}c").unwrap();
+        assert_eq!(bytes, b"\"a\\u0008b\\u000cc\"\n");
+        // Shorthand escapes Go and serde_json agree on.
+        let bytes = encode(&"tab\tnl\nret\r").unwrap();
+        assert_eq!(bytes, b"\"tab\\tnl\\nret\\r\"\n");
+    }
+
+    #[test]
+    fn test_encoded_values_multi_value_matches_go_stream() {
+        // Go: encode("hello", 42) -> "\"hello\"\n42\n".
+        let values =
+            EncodedValues::encode(&[serde_json::json!("hello"), serde_json::json!(42)]).unwrap();
+        assert_eq!(values.as_bytes(), b"\"hello\"\n42\n");
+        assert_eq!(values.count().unwrap(), 2);
+        assert!(values.has_values());
+    }
+
+    #[test]
+    fn test_encoded_values_decode_go_produced_stream_positionally() {
+        // A stream a Go worker would produce for ("greeting", 7, {"name","value"}).
+        let go_bytes = b"\"greeting\"\n7\n{\"name\":\"n\",\"value\":9}\n".to_vec();
+        let values = EncodedValues::new(go_bytes);
+
+        assert_eq!(values.count().unwrap(), 3);
+        let s: String = values.get(0).unwrap();
+        assert_eq!(s, "greeting");
+        let n: i64 = values.get(1).unwrap();
+        assert_eq!(n, 7);
+        let obj: TestStruct = values.get(2).unwrap();
+        assert_eq!(
+            obj,
+            TestStruct {
+                name: "n".to_string(),
+                value: 9,
+            }
+        );
+        // Out-of-range access is an error, not a panic.
+        assert!(values.get::<i64>(3).is_err());
+    }
+
+    #[test]
+    fn test_encoded_values_round_trip_through_go_framing() {
+        let values = EncodedValues::encode(&[1i64, 2, 3]).unwrap();
+        assert_eq!(values.as_bytes(), b"1\n2\n3\n");
+        assert_eq!(values.get::<i64>(0).unwrap(), 1);
+        assert_eq!(values.get::<i64>(2).unwrap(), 3);
+        assert_eq!(values.decode::<i64>().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_decode_is_lenient_about_missing_trailing_newline() {
+        // A single value written by an older client without the Go trailing
+        // newline must still decode.
+        let decoded: TestStruct = decode(b"{\"name\":\"x\",\"value\":1}").unwrap();
+        assert_eq!(
+            decoded,
+            TestStruct {
+                name: "x".to_string(),
+                value: 1,
+            }
+        );
+        // ...and so must one that carries it.
+        let decoded: TestStruct = decode(b"{\"name\":\"x\",\"value\":1}\n").unwrap();
+        assert_eq!(decoded.value, 1);
+    }
+
+    #[test]
+    fn test_lone_byte_slice_passes_through_raw_in_both_directions() {
+        // Go carries a lone []byte argument raw, with no JSON wrapping and no
+        // trailing newline. `serde_bytes::ByteBuf` is the idiomatic byte-string
+        // carrier that triggers `serialize_bytes` / `deserialize_byte_buf`.
+        let raw = serde_bytes::ByteBuf::from(vec![0x00, 0x01, 0xFF, b'{', b'\n']);
+        let encoded = encode(&raw).unwrap();
+        assert_eq!(encoded, vec![0x00, 0x01, 0xFF, b'{', b'\n']);
+
+        let decoded: serde_bytes::ByteBuf = decode(&encoded).unwrap();
+        assert_eq!(decoded.into_vec(), vec![0x00, 0x01, 0xFF, b'{', b'\n']);
+    }
+
+    #[test]
+    fn test_borrowed_byte_slice_decodes_raw() {
+        // `&serde_bytes::Bytes` borrows the payload directly via
+        // `visit_borrowed_bytes`.
+        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let converter = JsonDataConverter::new();
+        let decoded: serde_bytes::ByteBuf = converter.decode(&payload).unwrap();
+        assert_eq!(decoded.into_vec(), payload);
+    }
+
+    #[test]
+    fn test_plain_vec_u8_is_json_array_not_raw() {
+        // A plain Vec<u8> is not a Go []byte: it serializes as a JSON number
+        // array (with the Go trailing newline), mirroring Go behaviour when a
+        // value is not typed as []byte.
+        let encoded = encode(&vec![1u8, 2, 3]).unwrap();
+        assert_eq!(encoded, b"[1,2,3]\n");
     }
 }

@@ -3,6 +3,8 @@
 //! This module provides the gRPC-based client for communicating with the
 //! Cadence server using protocol buffers.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use crabdance_proto::generated::domain_api_client::DomainApiClient;
 use crabdance_proto::generated::visibility_api_client::VisibilityApiClient;
@@ -16,6 +18,29 @@ use tonic::{Request, Status};
 use crate::auth::{AuthInterceptor, BoxedAuthProvider};
 use crate::client::FeatureFlags;
 use crate::error::TransportError;
+use crate::retry::retry_unary;
+use crate::server_error::transport_error_from_status;
+
+/// Retry time budget for unary RPCs. Matches the short unary `grpc-timeout`
+/// ([`DEFAULT_RPC_TIMEOUT_HEADER`], 10s) sent on the wire, so the exponential
+/// backoff stops retrying at the same deadline the server would abort the call.
+const UNARY_RETRY_BUDGET: Duration = Duration::from_secs(10);
+
+/// Invoke a unary RPC through the transient-error retry layer.
+///
+/// Clones the target sub-client and the (protobuf) request for each attempt so
+/// the retry loop can re-issue the call, and decodes typed server errors from
+/// the gRPC status. Evaluates to `Result<InnerResponse, TransportError>`.
+macro_rules! retry_call {
+    ($self:ident . $field:ident . $method:ident ( $req:expr )) => {
+        retry_unary(UNARY_RETRY_BUDGET, || {
+            let mut client = $self.$field.clone();
+            let request = $req.clone();
+            async move { client.$method(request).await }
+        })
+        .await
+    };
+}
 
 /// Header carrying the client library (SDK) version. The Cadence server keys on
 /// this exact name for version gating. Matches the Go client's
@@ -92,10 +117,10 @@ fn serialize_feature_flags(feature_flags: FeatureFlags) -> String {
 /// features. The header names and values match those sent by the Go client
 /// (`internal/internal_utils.go`).
 ///
-/// The interceptor sets a short default `grpc-timeout` ([`DEFAULT_RPC_TIMEOUT_HEADER`])
+/// The interceptor sets a short default `grpc-timeout` (`DEFAULT_RPC_TIMEOUT_HEADER`)
 /// for unary calls, but leaves an already-present `grpc-timeout` untouched. This
-/// lets long-poll call sites pre-set the longer [`LONG_POLL_TIMEOUT_HEADER`] via
-/// [`long_poll_request`] and be exempted from the unary default.
+/// lets long-poll call sites pre-set the longer `LONG_POLL_TIMEOUT_HEADER` via
+/// `long_poll_request` and be exempted from the unary default.
 #[derive(Clone)]
 pub struct CadenceHeadersInterceptor {
     feature_flags_header: MetadataValue<Ascii>,
@@ -277,6 +302,24 @@ pub struct StartWorkflowExtensions {
         Option<crabdance_proto::generated::ActiveClusterSelectionPolicy>,
 }
 
+/// Apply the Go-parity [`StartWorkflowExtensions`] fields onto a generated
+/// `StartWorkflowExecutionRequest` after the standard api→pb conversion. Shared
+/// by the plain-start and signal-with-start transport paths so both reach the
+/// same wire fields identically.
+fn apply_start_extensions(
+    request: &mut crabdance_proto::generated::StartWorkflowExecutionRequest,
+    ext: StartWorkflowExtensions,
+) {
+    request.first_run_at = ext
+        .first_run_at_unix_nanos
+        .map(|nanos| prost_types::Timestamp {
+            seconds: nanos.div_euclid(1_000_000_000),
+            nanos: nanos.rem_euclid(1_000_000_000) as i32,
+        });
+    request.cron_overlap_policy = ext.cron_overlap_policy;
+    request.active_cluster_selection_policy = ext.active_cluster_selection_policy;
+}
+
 /// Inherent visibility/start helpers that talk to the generated gRPC clients
 /// directly. These complement the object-safe `WorkflowService` trait impl for
 /// methods/fields that the trait and api-wrapper types do not yet expose.
@@ -291,21 +334,43 @@ impl GrpcWorkflowServiceClient {
     ) -> Result<StartWorkflowExecutionResponse, TransportError> {
         let mut pb_request: crabdance_proto::generated::StartWorkflowExecutionRequest =
             request.into();
-        pb_request.first_run_at = ext
-            .first_run_at_unix_nanos
-            .map(|nanos| prost_types::Timestamp {
-                seconds: nanos.div_euclid(1_000_000_000),
-                nanos: nanos.rem_euclid(1_000_000_000) as i32,
-            });
-        pb_request.cron_overlap_policy = ext.cron_overlap_policy;
-        pb_request.active_cluster_selection_policy = ext.active_cluster_selection_policy;
+        apply_start_extensions(&mut pb_request, ext);
 
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .start_workflow_execution(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_unary(UNARY_RETRY_BUDGET, || {
+            let mut client = self.workflow_client.clone();
+            let request = pb_request.clone();
+            async move { client.start_workflow_execution(request).await }
+        })
+        .await?;
+        Ok(response.into())
+    }
+
+    /// Signal-with-start a workflow, applying the Go-parity extension fields not
+    /// present on the api-level request wrapper (`first_run_at`,
+    /// `cron_overlap_policy`, `active_cluster_selection_policy`) onto the embedded
+    /// start request. Mirrors [`start_workflow_execution_with_extensions`] so
+    /// signal-with-start carries the same start options as a plain start, matching
+    /// Go's `SignalWithStartWorkflow`.
+    ///
+    /// [`start_workflow_execution_with_extensions`]: Self::start_workflow_execution_with_extensions
+    pub async fn signal_with_start_workflow_execution_with_extensions(
+        &self,
+        request: SignalWithStartWorkflowExecutionRequest,
+        ext: StartWorkflowExtensions,
+    ) -> Result<StartWorkflowExecutionResponse, TransportError> {
+        let mut pb_request: crabdance_proto::generated::SignalWithStartWorkflowExecutionRequest =
+            request.into();
+        if let Some(start_request) = pb_request.start_request.as_mut() {
+            apply_start_extensions(start_request, ext);
+        }
+
+        let response = retry_unary(UNARY_RETRY_BUDGET, || {
+            let mut client = self.workflow_client.clone();
+            let request = pb_request.clone();
+            async move { client.signal_with_start_workflow_execution(request).await }
+        })
+        .await?;
+        Ok(response.into())
     }
 
     /// Transport wrapper for the unified `ListWorkflowExecutions` visibility API
@@ -318,12 +383,12 @@ impl GrpcWorkflowServiceClient {
         &self,
         request: crabdance_proto::generated::ListWorkflowExecutionsRequest,
     ) -> Result<ScanWorkflowExecutionsResponse, TransportError> {
-        let mut client = self.visibility_client.clone();
-        let response = client
-            .list_workflow_executions(request)
-            .await
-            .map_err(TransportError::from)?
-            .into_inner();
+        let response = retry_unary(UNARY_RETRY_BUDGET, || {
+            let mut client = self.visibility_client.clone();
+            let request = request.clone();
+            async move { client.list_workflow_executions(request).await }
+        })
+        .await?;
         Ok(crabdance_proto::generated::ScanWorkflowExecutionsResponse {
             executions: response.executions,
             next_page_token: response.next_page_token,
@@ -337,12 +402,12 @@ impl GrpcWorkflowServiceClient {
         &self,
         request: crabdance_proto::generated::ListArchivedWorkflowExecutionsRequest,
     ) -> Result<ScanWorkflowExecutionsResponse, TransportError> {
-        let mut client = self.visibility_client.clone();
-        let response = client
-            .list_archived_workflow_executions(request)
-            .await
-            .map_err(TransportError::from)?
-            .into_inner();
+        let response = retry_unary(UNARY_RETRY_BUDGET, || {
+            let mut client = self.visibility_client.clone();
+            let request = request.clone();
+            async move { client.list_archived_workflow_executions(request).await }
+        })
+        .await?;
         Ok(crabdance_proto::generated::ScanWorkflowExecutionsResponse {
             executions: response.executions,
             next_page_token: response.next_page_token,
@@ -362,15 +427,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         // Convert our API request type to protobuf type
         let pb_request: crabdance_proto::generated::StartWorkflowExecutionRequest = request.into();
 
-        // Make the gRPC call
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .start_workflow_execution(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        // Make the gRPC call with transient-error retry.
+        let response = retry_call!(self.workflow_client.start_workflow_execution(pb_request))?;
 
         // Convert protobuf response back to our API type
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn signal_workflow_execution(
@@ -380,15 +441,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         // Convert our API request type to protobuf type
         let pb_request: crabdance_proto::generated::SignalWorkflowExecutionRequest = request.into();
 
-        // Make the gRPC call
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .signal_workflow_execution(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        // Make the gRPC call with transient-error retry.
+        let response = retry_call!(self.workflow_client.signal_workflow_execution(pb_request))?;
 
         // Convert protobuf response back to our API type
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn signal_with_start_workflow_execution(
@@ -398,13 +455,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::SignalWithStartWorkflowExecutionRequest =
             request.into();
 
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .signal_with_start_workflow_execution(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self
+            .workflow_client
+            .signal_with_start_workflow_execution(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn request_cancel_workflow_execution(
@@ -414,13 +469,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::RequestCancelWorkflowExecutionRequest =
             request.into();
 
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .request_cancel_workflow_execution(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self
+            .workflow_client
+            .request_cancel_workflow_execution(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn terminate_workflow_execution(
@@ -430,13 +483,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::TerminateWorkflowExecutionRequest =
             request.into();
 
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .terminate_workflow_execution(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self
+            .workflow_client
+            .terminate_workflow_execution(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn query_workflow(
@@ -445,13 +496,9 @@ impl WorkflowService for GrpcWorkflowServiceClient {
     ) -> Result<QueryWorkflowResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::QueryWorkflowRequest = request.into();
 
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .query_workflow(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self.workflow_client.query_workflow(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn poll_for_decision_task(
@@ -461,11 +508,12 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::PollForDecisionTaskRequest = request.into();
 
         let mut client = self.worker_client.clone();
-        // Long-poll: exempt from the short unary deadline.
+        // Long-poll: exempt from the short unary deadline and the unary retry
+        // layer (the worker drives its own poll retry loop).
         let response = client
             .poll_for_decision_task(long_poll_request(pb_request))
             .await
-            .map_err(TransportError::from)?;
+            .map_err(transport_error_from_status)?;
 
         Ok(response.into_inner().into())
     }
@@ -477,13 +525,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::RespondDecisionTaskCompletedRequest =
             request.into();
 
-        let mut client = self.worker_client.clone();
-        let response = client
-            .respond_decision_task_completed(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self
+            .worker_client
+            .respond_decision_task_completed(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn respond_decision_task_failed(
@@ -493,13 +539,9 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::RespondDecisionTaskFailedRequest =
             request.into();
 
-        let mut client = self.worker_client.clone();
-        let response = client
-            .respond_decision_task_failed(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self.worker_client.respond_decision_task_failed(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn poll_for_activity_task(
@@ -509,11 +551,12 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::PollForActivityTaskRequest = request.into();
 
         let mut client = self.worker_client.clone();
-        // Long-poll: exempt from the short unary deadline.
+        // Long-poll: exempt from the short unary deadline and the unary retry
+        // layer (the worker drives its own poll retry loop).
         let response = client
             .poll_for_activity_task(long_poll_request(pb_request))
             .await
-            .map_err(TransportError::from)?;
+            .map_err(transport_error_from_status)?;
 
         Ok(response.into_inner().into())
     }
@@ -525,13 +568,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::RecordActivityTaskHeartbeatRequest =
             request.into();
 
-        let mut client = self.worker_client.clone();
-        let response = client
-            .record_activity_task_heartbeat(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self
+            .worker_client
+            .record_activity_task_heartbeat(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn respond_activity_task_completed(
@@ -541,13 +582,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::RespondActivityTaskCompletedRequest =
             request.into();
 
-        let mut client = self.worker_client.clone();
-        let response = client
-            .respond_activity_task_completed(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self
+            .worker_client
+            .respond_activity_task_completed(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn respond_activity_task_failed(
@@ -557,13 +596,9 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::RespondActivityTaskFailedRequest =
             request.into();
 
-        let mut client = self.worker_client.clone();
-        let response = client
-            .respond_activity_task_failed(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self.worker_client.respond_activity_task_failed(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn respond_activity_task_canceled(
@@ -573,13 +608,11 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::RespondActivityTaskCanceledRequest =
             request.into();
 
-        let mut client = self.worker_client.clone();
-        let response = client
-            .respond_activity_task_canceled(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self
+            .worker_client
+            .respond_activity_task_canceled(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn get_workflow_execution_history(
@@ -592,17 +625,22 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::GetWorkflowExecutionHistoryRequest =
             request.into();
 
-        let mut client = self.workflow_client.clone();
         let response = if wait_for_new_event {
+            // Long-poll history wait: single attempt on the longer deadline,
+            // outside the unary retry layer.
+            let mut client = self.workflow_client.clone();
             client
                 .get_workflow_execution_history(long_poll_request(pb_request))
                 .await
+                .map(tonic::Response::into_inner)
+                .map_err(transport_error_from_status)?
         } else {
-            client.get_workflow_execution_history(pb_request).await
-        }
-        .map_err(TransportError::from)?;
+            retry_call!(self
+                .workflow_client
+                .get_workflow_execution_history(pb_request))?
+        };
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn describe_workflow_execution(
@@ -612,13 +650,9 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::DescribeWorkflowExecutionRequest =
             request.into();
 
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .describe_workflow_execution(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = retry_call!(self.workflow_client.describe_workflow_execution(pb_request))?;
 
-        Ok(response.into_inner().into())
+        Ok(response.into())
     }
 
     async fn list_open_workflow_executions(
@@ -627,12 +661,10 @@ impl WorkflowService for GrpcWorkflowServiceClient {
     ) -> Result<ListOpenWorkflowExecutionsResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::ListOpenWorkflowExecutionsRequest =
             request.into();
-        let mut client = self.visibility_client.clone();
-        let response = client
-            .list_open_workflow_executions(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self
+            .visibility_client
+            .list_open_workflow_executions(pb_request))?;
+        Ok(response.into())
     }
 
     async fn list_closed_workflow_executions(
@@ -641,21 +673,15 @@ impl WorkflowService for GrpcWorkflowServiceClient {
     ) -> Result<ListClosedWorkflowExecutionsResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::ListClosedWorkflowExecutionsRequest =
             request.into();
-        let mut client = self.visibility_client.clone();
-        let response = client
-            .list_closed_workflow_executions(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self
+            .visibility_client
+            .list_closed_workflow_executions(pb_request))?;
+        Ok(response.into())
     }
 
     async fn register_domain(&self, request: RegisterDomainRequest) -> Result<(), Self::Error> {
         let pb_request: crabdance_proto::generated::RegisterDomainRequest = request.into();
-        let mut client = self.domain_client.clone();
-        client
-            .register_domain(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        retry_call!(self.domain_client.register_domain(pb_request))?;
         Ok(())
     }
 
@@ -664,12 +690,8 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: DescribeDomainRequest,
     ) -> Result<DescribeDomainResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::DescribeDomainRequest = request.into();
-        let mut client = self.domain_client.clone();
-        let response = client
-            .describe_domain(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self.domain_client.describe_domain(pb_request))?;
+        Ok(response.into())
     }
 
     async fn update_domain(
@@ -677,12 +699,8 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: UpdateDomainRequest,
     ) -> Result<UpdateDomainResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::UpdateDomainRequest = request.into();
-        let mut client = self.domain_client.clone();
-        let response = client
-            .update_domain(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self.domain_client.update_domain(pb_request))?;
+        Ok(response.into())
     }
 
     async fn failover_domain(
@@ -690,11 +708,7 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: FailoverDomainRequest,
     ) -> Result<FailoverDomainResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::FailoverDomainRequest = request.into();
-        let mut client = self.domain_client.clone();
-        client
-            .failover_domain(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        retry_call!(self.domain_client.failover_domain(pb_request))?;
         Ok(FailoverDomainResponse {})
     }
 
@@ -704,12 +718,10 @@ impl WorkflowService for GrpcWorkflowServiceClient {
     ) -> Result<RespondActivityTaskCompletedByIdResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::RespondActivityTaskCompletedByIdRequest =
             request.into();
-        let mut client = self.worker_client.clone();
-        let response = client
-            .respond_activity_task_completed_by_id(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self
+            .worker_client
+            .respond_activity_task_completed_by_id(pb_request))?;
+        Ok(response.into())
     }
 
     async fn respond_activity_task_failed_by_id(
@@ -718,12 +730,10 @@ impl WorkflowService for GrpcWorkflowServiceClient {
     ) -> Result<RespondActivityTaskFailedByIdResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::RespondActivityTaskFailedByIdRequest =
             request.into();
-        let mut client = self.worker_client.clone();
-        let response = client
-            .respond_activity_task_failed_by_id(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self
+            .worker_client
+            .respond_activity_task_failed_by_id(pb_request))?;
+        Ok(response.into())
     }
 
     async fn respond_activity_task_canceled_by_id(
@@ -732,12 +742,10 @@ impl WorkflowService for GrpcWorkflowServiceClient {
     ) -> Result<RespondActivityTaskCanceledByIdResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::RespondActivityTaskCanceledByIdRequest =
             request.into();
-        let mut client = self.worker_client.clone();
-        let response = client
-            .respond_activity_task_canceled_by_id(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self
+            .worker_client
+            .respond_activity_task_canceled_by_id(pb_request))?;
+        Ok(response.into())
     }
 
     async fn record_activity_task_heartbeat_by_id(
@@ -746,12 +754,10 @@ impl WorkflowService for GrpcWorkflowServiceClient {
     ) -> Result<RecordActivityTaskHeartbeatByIdResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::RecordActivityTaskHeartbeatByIdRequest =
             request.into();
-        let mut client = self.worker_client.clone();
-        let response = client
-            .record_activity_task_heartbeat_by_id(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self
+            .worker_client
+            .record_activity_task_heartbeat_by_id(pb_request))?;
+        Ok(response.into())
     }
 
     async fn scan_workflow_executions(
@@ -759,12 +765,8 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: ScanWorkflowExecutionsRequest,
     ) -> Result<ScanWorkflowExecutionsResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::ScanWorkflowExecutionsRequest = request.into();
-        let mut client = self.visibility_client.clone();
-        let response = client
-            .scan_workflow_executions(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self.visibility_client.scan_workflow_executions(pb_request))?;
+        Ok(response.into())
     }
 
     async fn count_workflow_executions(
@@ -772,12 +774,8 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: CountWorkflowExecutionsRequest,
     ) -> Result<CountWorkflowExecutionsResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::CountWorkflowExecutionsRequest = request.into();
-        let mut client = self.visibility_client.clone();
-        let response = client
-            .count_workflow_executions(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self.visibility_client.count_workflow_executions(pb_request))?;
+        Ok(response.into())
     }
 
     async fn get_search_attributes(
@@ -785,12 +783,8 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: GetSearchAttributesRequest,
     ) -> Result<GetSearchAttributesResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::GetSearchAttributesRequest = request.into();
-        let mut client = self.visibility_client.clone();
-        let response = client
-            .get_search_attributes(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self.visibility_client.get_search_attributes(pb_request))?;
+        Ok(response.into())
     }
 
     async fn reset_workflow_execution(
@@ -798,12 +792,8 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: ResetWorkflowExecutionRequest,
     ) -> Result<ResetWorkflowExecutionResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::ResetWorkflowExecutionRequest = request.into();
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .reset_workflow_execution(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self.workflow_client.reset_workflow_execution(pb_request))?;
+        Ok(response.into())
     }
 
     async fn describe_task_list(
@@ -811,12 +801,8 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: DescribeTaskListRequest,
     ) -> Result<DescribeTaskListResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::DescribeTaskListRequest = request.into();
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .describe_task_list(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self.workflow_client.describe_task_list(pb_request))?;
+        Ok(response.into())
     }
 
     async fn refresh_workflow_tasks(
@@ -824,12 +810,8 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         request: RefreshWorkflowTasksRequest,
     ) -> Result<RefreshWorkflowTasksResponse, Self::Error> {
         let pb_request: crabdance_proto::generated::RefreshWorkflowTasksRequest = request.into();
-        let mut client = self.workflow_client.clone();
-        let response = client
-            .refresh_workflow_tasks(pb_request)
-            .await
-            .map_err(TransportError::from)?;
-        Ok(response.into_inner().into())
+        let response = retry_call!(self.workflow_client.refresh_workflow_tasks(pb_request))?;
+        Ok(response.into())
     }
 }
 
@@ -847,6 +829,75 @@ mod tests {
     fn intercept(req: Request<()>) -> Request<()> {
         let mut interceptor = CadenceHeadersInterceptor::new(FeatureFlags::default());
         interceptor.call(req).expect("interceptor")
+    }
+
+    #[test]
+    fn test_signal_with_start_extensions_reach_proto_request() {
+        // All five start options must flow through to the embedded start_request:
+        // delay_start / jitter_start via the api conversion, and first_run_at /
+        // cron_overlap_policy / active_cluster_selection_policy via the extensions.
+        let api_request = SignalWithStartWorkflowExecutionRequest {
+            domain: "test-domain".to_string(),
+            workflow_id: "wf-1".to_string(),
+            workflow_type: None,
+            task_list: None,
+            input: None,
+            execution_start_to_close_timeout_seconds: None,
+            task_start_to_close_timeout_seconds: None,
+            identity: "id".to_string(),
+            request_id: "req".to_string(),
+            workflow_id_reuse_policy: None,
+            signal_name: "sig".to_string(),
+            signal_input: None,
+            retry_policy: None,
+            cron_schedule: None,
+            memo: None,
+            search_attributes: None,
+            header: None,
+            delay_start_seconds: Some(5),
+            jitter_start_seconds: Some(3),
+        };
+
+        let ext = StartWorkflowExtensions {
+            first_run_at_unix_nanos: Some(1_500_000_000_750_000_000),
+            cron_overlap_policy: 2,
+            active_cluster_selection_policy: Some(
+                crabdance_proto::generated::ActiveClusterSelectionPolicy::default(),
+            ),
+        };
+
+        let mut pb_request: crabdance_proto::generated::SignalWithStartWorkflowExecutionRequest =
+            api_request.into();
+        let start_request = pb_request
+            .start_request
+            .as_mut()
+            .expect("embedded start_request");
+        apply_start_extensions(start_request, ext);
+
+        let start_request = pb_request.start_request.expect("embedded start_request");
+        assert_eq!(
+            start_request.delay_start,
+            Some(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            })
+        );
+        assert_eq!(
+            start_request.jitter_start,
+            Some(prost_types::Duration {
+                seconds: 3,
+                nanos: 0,
+            })
+        );
+        assert_eq!(
+            start_request.first_run_at,
+            Some(prost_types::Timestamp {
+                seconds: 1_500_000_000,
+                nanos: 750_000_000,
+            })
+        );
+        assert_eq!(start_request.cron_overlap_policy, 2);
+        assert!(start_request.active_cluster_selection_policy.is_some());
     }
 
     #[test]

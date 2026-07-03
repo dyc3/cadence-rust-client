@@ -78,6 +78,8 @@ pub struct SignalWithStartWorkflowExecutionRequest {
     pub memo: Option<Memo>,
     pub search_attributes: Option<SearchAttributes>,
     pub header: Option<Header>,
+    pub delay_start_seconds: Option<i32>,
+    pub jitter_start_seconds: Option<i32>,
 }
 
 /// Cancel workflow execution request

@@ -2,7 +2,7 @@
 //! before deploy.
 //!
 //! Both reuse the worker's real replay engine ([`WorkflowExecutor`] +
-//! [`match_replay_with_history`](crate::replay_verifier::match_replay_with_history)):
+//! [`match_replay_with_history`]):
 //!
 //! * [`WorkflowReplayer`] replays one or many recorded histories against the
 //!   currently-registered workflow code and reports whether each is deterministic.

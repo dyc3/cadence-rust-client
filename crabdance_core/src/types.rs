@@ -85,7 +85,7 @@ pub enum QueryConsistencyLevel {
 pub struct ActivityOptions {
     /// The task list where the activity should be scheduled. Workers poll from task lists to pick up work. Empty string uses the default task list (same as the workflow's task list).
     pub task_list: String,
-    /// The total end-to-end timeout for the entire activity lifecycle, from when it's scheduled until it completes. If zero, defaults to the sum of [`self.schedule_to_start_timeout`] and [`self.start_to_close_timeout`].
+    /// The total end-to-end timeout for the entire activity lifecycle, from when it's scheduled until it completes. If zero, defaults to the sum of `schedule_to_start_timeout` and `start_to_close_timeout`.
     pub schedule_to_close_timeout: Duration,
     /// Maximum time the activity can wait in the queue before a worker picks it up. If exceeded, the activity is marked as timed out.
     pub schedule_to_start_timeout: Duration,
@@ -316,11 +316,21 @@ pub struct ActiveClusterSelectionPolicy {
     pub cluster_attribute: Option<ClusterAttribute>,
 }
 
-/// Feature flags for client behavior
+/// Feature flags for client behavior.
+///
+/// This is the single canonical definition shared across the workspace. The
+/// client crate re-exports this type, and the `cadence-client-feature-flags`
+/// header serialization is derived from it (see the client's `grpc` module).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FeatureFlags {
     pub enable_execution_cache: bool,
     pub enable_async_workflow_consistency: bool,
+    /// When enabled, informs the server (via the `cadence-client-feature-flags`
+    /// header) that this client understands the typed
+    /// `WorkflowExecutionAlreadyCompletedError`. Mirrors the Go client's
+    /// `FeatureFlags.WorkflowExecutionAlreadyCompletedErrorEnabled`, the only
+    /// flag Go serializes onto the wire.
+    pub workflow_execution_already_completed_error_enabled: bool,
 }
 
 /// Shadow mode for workflow shadower

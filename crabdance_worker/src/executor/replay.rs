@@ -335,11 +335,15 @@ impl ReplayEngine {
                             .handle_activity_canceled(&decision_id.id);
                     }
                     // Record the cancellation as the activity's result so the awaiting
-                    // CancellableActivity future observes WorkflowError::Cancelled.
+                    // CancellableActivity future observes WorkflowError::Cancelled,
+                    // preserving the server-recorded cancel details (Go's
+                    // handleActivityTaskCanceled -> NewCanceledError(details)).
                     self.record_event_result(
                         scheduled_id,
                         event.event_id,
-                        Err(ActivityError::Cancelled),
+                        Err(ActivityError::Cancelled {
+                            details: attrs.details.clone(),
+                        }),
                     );
                 }
             }
@@ -389,11 +393,12 @@ impl ReplayEngine {
                     {
                         self.decisions_helper.handle_timer_canceled(&decision_id.id);
                     }
-                    // Timer cancellation is successful if we see this event
+                    // Timer cancellation is successful if we see this event. Timers
+                    // carry no cancel details.
                     self.record_event_result(
                         started_id,
                         event.event_id,
-                        Err(ActivityError::Cancelled),
+                        Err(ActivityError::cancelled()),
                     );
                 }
             }
@@ -501,10 +506,14 @@ impl ReplayEngine {
                         self.decisions_helper
                             .handle_child_workflow_closed(&decision_id.id);
                     }
+                    // Preserve the child workflow's cancel details symmetrically with
+                    // the activity-cancel path.
                     self.record_event_result(
                         initiated_id,
                         event.event_id,
-                        Err(ActivityError::Cancelled),
+                        Err(ActivityError::Cancelled {
+                            details: attrs.details.clone(),
+                        }),
                     );
                 }
             }
@@ -1562,15 +1571,26 @@ mod tests {
             .unwrap();
 
         // The awaiting activity future must observe the recorded cancellation
-        // (surfacing as WorkflowError::Cancelled), not a hang or a spurious result.
+        // (surfacing as WorkflowError::Cancelled), not a hang or a spurious result,
+        // and it must preserve the server-recorded cancel details.
         let result = engine.get_activity_result("activity-cancel");
         assert!(result.is_some());
-        assert!(matches!(result.unwrap(), Err(ActivityError::Cancelled)));
+        assert!(matches!(
+            result.unwrap(),
+            Err(ActivityError::Cancelled {
+                details: Some(d),
+            }) if d == &[9, 8, 7]
+        ));
 
         // Consuming the result (as the sink does when serving the await) yields the
-        // same cancellation.
+        // same cancellation with the same details.
         let consumed = engine.consume_activity_result("activity-cancel");
-        assert!(matches!(consumed, Some(Err(ActivityError::Cancelled))));
+        assert!(matches!(
+            consumed,
+            Some(Err(ActivityError::Cancelled {
+                details: Some(d),
+            })) if d == vec![9, 8, 7]
+        ));
     }
 
     #[test]

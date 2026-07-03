@@ -50,15 +50,17 @@ pub fn activity_error_to_cadence(err: &ActivityError) -> CadenceError {
         ActivityError::Custom { reason, details } => {
             CadenceError::Custom(CustomError::new(reason.clone(), details.clone()))
         }
-        ActivityError::Panic(e) => {
-            CadenceError::Panic(PanicError::new(e.to_string(), String::new()))
+        ActivityError::Panic { error, stack_trace } => {
+            CadenceError::Panic(PanicError::new(error.to_string(), stack_trace.clone()))
         }
         ActivityError::Timeout(t) => CadenceError::Timeout(TimeoutError::new(
             proto_to_core_timeout(*t),
             Vec::new(),
             Vec::new(),
         )),
-        ActivityError::Cancelled => CadenceError::Canceled(CanceledError::new(Vec::new())),
+        ActivityError::Cancelled { details } => {
+            CadenceError::Canceled(CanceledError::new(details.clone().unwrap_or_default()))
+        }
         ActivityError::ExecutionFailed(e)
         | ActivityError::Retryable(e)
         | ActivityError::NonRetryable(e)
@@ -82,10 +84,15 @@ pub fn reconstruct_activity_error(reason: &str, details: &[u8]) -> ActivityError
         CadenceError::Timeout(err) => {
             ActivityError::Timeout(core_to_proto_timeout(err.timeout_type()))
         }
-        CadenceError::Canceled(_) => ActivityError::Cancelled,
-        CadenceError::Panic(err) => ActivityError::Panic(crabdance_workflow::future::boxed_error(
-            err.message().to_string(),
-        )),
+        CadenceError::Canceled(err) => {
+            let bytes = err.details();
+            ActivityError::Cancelled {
+                details: (!bytes.is_empty()).then(|| bytes.to_vec()),
+            }
+        }
+        CadenceError::Panic(err) => {
+            ActivityError::panicked(err.message().to_string(), err.stack_trace().to_string())
+        }
         CadenceError::Generic(err) => ActivityError::execution_failed(err.message().to_string()),
         CadenceError::Custom(err) => ActivityError::Custom {
             reason: err.reason().to_string(),
@@ -109,7 +116,9 @@ pub fn workflow_failure_reason_details(err: &WorkflowError) -> (String, Vec<u8>)
         WorkflowError::Panic(msg) => {
             CadenceError::Panic(PanicError::new(msg.clone(), String::new()))
         }
-        WorkflowError::Cancelled => CadenceError::Canceled(CanceledError::new(Vec::new())),
+        WorkflowError::Cancelled { details } => {
+            CadenceError::Canceled(CanceledError::new(details.clone().unwrap_or_default()))
+        }
         other => CadenceError::Generic(GenericError::new(other.to_string())),
     };
     crabdance_core::encode_error_details(&cadence_error)
@@ -174,8 +183,10 @@ mod tests {
 
     #[test]
     fn test_activity_panic_encodes_message_and_empty_stack() {
-        let err = ActivityError::Panic(crabdance_workflow::future::boxed_error("kaboom"));
-        let ActivityError::Panic(inner) = &err else {
+        // A panic captured without a stack trace still encodes the message and an
+        // empty second detail value (Go's `newPanicError(value, "")`).
+        let err = ActivityError::panicked("kaboom", "");
+        let ActivityError::Panic { error: inner, .. } = &err else {
             unreachable!()
         };
         let expected_msg = inner.to_string();
@@ -188,6 +199,81 @@ mod tests {
         let (msg, st) = crabdance_core::decode_panic_details(&details);
         assert!(msg.contains("kaboom"));
         assert_eq!(st, "");
+    }
+
+    #[test]
+    fn test_activity_panic_stack_trace_round_trips() {
+        // A panic carrying a captured stack trace must propagate that stack into
+        // the encoded `PanicError` (not the empty string) and survive the
+        // encode -> construct -> reconstruct round-trip. This is the #89 fix:
+        // previously the stack was always dropped at this boundary.
+        let stack = "activity for tasklist [panic]:\n    at frame_one\n    at frame_two";
+        let err = ActivityError::panicked("kaboom", stack);
+
+        // Encode side: the stack reaches the wire details, not an empty string.
+        let cadence = activity_error_to_cadence(&err);
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        assert_eq!(reason, crabdance_core::ERR_REASON_PANIC);
+        let (decoded_msg, decoded_stack) = crabdance_core::decode_panic_details(&details);
+        assert!(decoded_msg.contains("kaboom"));
+        assert_eq!(decoded_stack, stack);
+
+        // Reconstruct side: a history event carrying the panic reconstructs an
+        // `ActivityError::Panic` whose stack_trace matches the original.
+        match reconstruct_activity_error(&reason, &details) {
+            ActivityError::Panic { error, stack_trace } => {
+                assert!(error.to_string().contains("kaboom"));
+                assert_eq!(stack_trace, stack);
+            }
+            other => panic!("expected panic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_activity_cancelled_details_round_trip() {
+        // A cancellation carrying details must survive the encode/reconstruct
+        // round-trip (Go's NewCanceledError(details)).
+        let err = ActivityError::Cancelled {
+            details: Some(vec![9, 8, 7]),
+        };
+        let cadence = activity_error_to_cadence(&err);
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        assert_eq!(reason, crabdance_core::ERR_REASON_CANCELED);
+        match reconstruct_activity_error(&reason, &details) {
+            ActivityError::Cancelled { details: Some(got) } => assert_eq!(got, vec![9, 8, 7]),
+            other => panic!("expected cancelled with details, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_activity_cancelled_without_details_round_trips_to_none() {
+        // A bare cancellation encodes to empty details and reconstructs back to
+        // `None` (empty and absent are indistinguishable on the wire).
+        let err = ActivityError::cancelled();
+        let cadence = activity_error_to_cadence(&err);
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        assert_eq!(reason, crabdance_core::ERR_REASON_CANCELED);
+        assert!(details.is_empty());
+        match reconstruct_activity_error(&reason, &details) {
+            ActivityError::Cancelled { details: None } => {}
+            other => panic!("expected cancelled with no details, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_workflow_cancelled_details_encode_go_scheme() {
+        // The workflow-failure encoder carries cancel details through the
+        // Go-scheme (reason, details) pair symmetrically with the activity path.
+        let err: WorkflowError = WorkflowError::Cancelled {
+            details: Some(vec![1, 2, 3]),
+        };
+        let (reason, details) = workflow_failure_reason_details(&err);
+        assert_eq!(reason, crabdance_core::ERR_REASON_CANCELED);
+        assert_eq!(details, vec![1, 2, 3]);
+        // And a detail-less cancellation encodes to empty details.
+        let (reason, details) = workflow_failure_reason_details(&WorkflowError::cancelled());
+        assert_eq!(reason, crabdance_core::ERR_REASON_CANCELED);
+        assert!(details.is_empty());
     }
 
     #[test]

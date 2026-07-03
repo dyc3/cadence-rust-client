@@ -47,6 +47,16 @@ pub enum TransportError {
     /// TLS/SSL configuration error
     #[error("TLS error: {0}")]
     TlsError(String),
+
+    /// A typed server error decoded from the gRPC status details.
+    ///
+    /// Produced by the transport layer when it decodes the
+    /// `grpc-status-details-bin` payload into one of the well-known Cadence
+    /// server error types (e.g. entity-not-exists, already-started,
+    /// service-busy). Preserving the typed error here lets callers match on the
+    /// specific failure instead of parsing an opaque string.
+    #[error(transparent)]
+    Server(#[from] ServerError),
 }
 
 impl From<tonic::Status> for TransportError {
@@ -77,18 +87,45 @@ impl TransportError {
         }
     }
 
-    /// Check if this error is retryable (transient failure)
+    /// Check if this error is a transient (retryable) service failure.
+    ///
+    /// Mirrors the Go client's `isServiceTransientError`
+    /// (`internal/internal_retry.go`): service-busy and internal-service
+    /// errors, along with transport-level failures, are retryable; the
+    /// well-known client-caused server errors (entity-not-exists,
+    /// already-started/already-completed, bad-request, ...) are not.
     pub fn is_retryable(&self) -> bool {
         match self {
+            // Typed server errors: only service-busy and internal-service are
+            // transient. Every other decoded server error is caller-caused and
+            // must fail immediately.
+            TransportError::Server(server) => matches!(
+                server,
+                ServerError::ServiceBusy { .. } | ServerError::InternalService { .. }
+            ),
+            // Undecoded gRPC statuses: classify by code. The client-error codes
+            // are non-retryable; transient/transport codes are retryable.
             TransportError::GrpcStatus { code, .. } => matches!(
                 code,
                 Code::Unavailable
                     | Code::ResourceExhausted
                     | Code::Aborted
                     | Code::DeadlineExceeded
+                    | Code::Internal
+                    | Code::Unknown
             ),
             TransportError::Timeout(_) => true,
             TransportError::ConnectionFailed { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this error is a service-busy signal. Service-busy retries add a
+    /// minimum delay before the next attempt (Go's `ErrRetryableAfter`).
+    pub fn is_service_busy(&self) -> bool {
+        match self {
+            TransportError::Server(ServerError::ServiceBusy { .. }) => true,
+            TransportError::GrpcStatus { code, .. } => *code == Code::ResourceExhausted,
             _ => false,
         }
     }
@@ -391,6 +428,9 @@ pub enum ServerError {
     #[error("QueryFailedError: {message}")]
     QueryFailed { message: String },
 
+    #[error("LimitExceededError: {message}")]
+    LimitExceeded { message: String },
+
     #[error("ClientVersionNotSupportedError: {message}")]
     ClientVersionNotSupported { message: String },
 
@@ -404,7 +444,7 @@ pub enum ServerError {
 #[derive(Debug, Error)]
 pub enum CadenceError {
     #[error(transparent)]
-    Transport(#[from] TransportError),
+    Transport(TransportError),
 
     #[error(transparent)]
     Custom(#[from] CustomError),
@@ -454,6 +494,19 @@ pub enum CadenceError {
 impl From<NonDeterministicError> for CadenceError {
     fn from(err: NonDeterministicError) -> Self {
         CadenceError::NonDeterministic(Box::new(err))
+    }
+}
+
+impl From<TransportError> for CadenceError {
+    /// Promote a typed server error decoded at the transport layer into a
+    /// [`CadenceError::Server`] so callers can match on it directly (e.g.
+    /// [`is_entity_not_exists_error`], [`is_workflow_execution_already_started_error`]).
+    /// Every other transport failure stays wrapped in [`CadenceError::Transport`].
+    fn from(err: TransportError) -> Self {
+        match err {
+            TransportError::Server(server) => CadenceError::Server(server),
+            other => CadenceError::Transport(other),
+        }
     }
 }
 
@@ -582,4 +635,77 @@ pub fn is_workflow_execution_already_started_error(err: &CadenceError) -> bool {
 
 pub fn is_non_deterministic_error(err: &CadenceError) -> bool {
     matches!(err, CadenceError::NonDeterministic(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transport_server_error_promotes_to_cadence_server() {
+        // A typed server error decoded at the transport layer must surface as a
+        // matchable `CadenceError::Server`, not an opaque transport error.
+        let transport = TransportError::Server(ServerError::EntityNotExists {
+            message: "missing".to_string(),
+        });
+        let cadence: CadenceError = transport.into();
+        assert!(is_entity_not_exists_error(&cadence));
+
+        let started = CadenceError::from(TransportError::Server(
+            ServerError::WorkflowExecutionAlreadyStarted {
+                message: "dup".to_string(),
+            },
+        ));
+        assert!(is_workflow_execution_already_started_error(&started));
+    }
+
+    #[test]
+    fn test_non_server_transport_error_stays_transport() {
+        let cadence: CadenceError = TransportError::Timeout(Duration::from_secs(1)).into();
+        assert!(matches!(cadence, CadenceError::Transport(_)));
+    }
+
+    #[test]
+    fn test_transient_classification_matches_go() {
+        // Service-busy and internal-service are transient; other typed server
+        // errors are caller-caused and must not be retried.
+        assert!(TransportError::Server(ServerError::ServiceBusy {
+            message: String::new()
+        })
+        .is_retryable());
+        assert!(TransportError::Server(ServerError::InternalService {
+            message: String::new()
+        })
+        .is_retryable());
+        assert!(!TransportError::Server(ServerError::EntityNotExists {
+            message: String::new()
+        })
+        .is_retryable());
+        assert!(
+            !TransportError::Server(ServerError::WorkflowExecutionAlreadyStarted {
+                message: String::new()
+            })
+            .is_retryable()
+        );
+        assert!(!TransportError::Server(ServerError::BadRequest {
+            message: String::new()
+        })
+        .is_retryable());
+        // Go's isServiceTransientError lists LimitExceededError as
+        // intentionally-not-retried, unlike service-busy.
+        assert!(!TransportError::Server(ServerError::LimitExceeded {
+            message: String::new()
+        })
+        .is_retryable());
+
+        // Only service-busy carries the extra retry-after delay.
+        assert!(TransportError::Server(ServerError::ServiceBusy {
+            message: String::new()
+        })
+        .is_service_busy());
+        assert!(!TransportError::Server(ServerError::InternalService {
+            message: String::new()
+        })
+        .is_service_busy());
+    }
 }
