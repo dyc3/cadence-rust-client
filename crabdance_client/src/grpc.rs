@@ -45,6 +45,23 @@ const FEATURE_VERSION: &str = "1.7.0";
 /// Client implementation identifier. Analogous to the Go client's `"uber-go"`.
 const CLIENT_IMPL_NAME: &str = "cadence-rust";
 
+/// Standard gRPC metadata key carrying the per-call deadline (YARPC reads this
+/// as the request TTL).
+const GRPC_TIMEOUT_HEADER: &str = "grpc-timeout";
+
+/// Default per-call `grpc-timeout` for unary RPCs. Mirrors the Go client's
+/// `defaultRPCTimeout` (10s) in `cadence-go-client/internal/internal_utils.go`.
+/// The value is in gRPC timeout format (`<value><unit>`; `S` = seconds).
+const DEFAULT_RPC_TIMEOUT_HEADER: &str = "10S";
+
+/// Long-poll `grpc-timeout` for `PollForDecisionTask`, `PollForActivityTask`,
+/// and history-wait `GetWorkflowExecutionHistory`. Mirrors Go's
+/// `pollTaskServiceTimeOut` (150s = server long-poll of 2m plus delta) in
+/// `cadence-go-client/internal/internal_task_pollers.go`. These calls MUST NOT
+/// inherit the short unary default, otherwise the client would abort them well
+/// before the server's long-poll TTL.
+const LONG_POLL_TIMEOUT_HEADER: &str = "150S";
+
 /// Go-compatible wire representation of the client feature flags.
 ///
 /// Serialized to JSON and sent in the `cadence-client-feature-flags` header.
@@ -74,6 +91,11 @@ fn serialize_feature_flags(feature_flags: FeatureFlags) -> String {
 /// These headers let the Cadence server identify the client and negotiate
 /// features. The header names and values match those sent by the Go client
 /// (`internal/internal_utils.go`).
+///
+/// The interceptor sets a short default `grpc-timeout` ([`DEFAULT_RPC_TIMEOUT_HEADER`])
+/// for unary calls, but leaves an already-present `grpc-timeout` untouched. This
+/// lets long-poll call sites pre-set the longer [`LONG_POLL_TIMEOUT_HEADER`] via
+/// [`long_poll_request`] and be exempted from the unary default.
 #[derive(Clone)]
 pub struct CadenceHeadersInterceptor {
     feature_flags_header: MetadataValue<Ascii>,
@@ -119,13 +141,32 @@ impl tonic::service::Interceptor for CadenceHeadersInterceptor {
         metadata.insert("rpc-caller", MetadataValue::from_static(CLIENT_IMPL_NAME));
         metadata.insert("rpc-encoding", MetadataValue::from_static("proto"));
 
-        // YARPC expects TTL in the standard gRPC timeout header
-        // Format: value followed by time unit (H, M, S, m, u, n)
-        // Using 60S for 60 seconds
-        metadata.insert("grpc-timeout", MetadataValue::from_static("60S"));
+        // Per-call deadline. YARPC expects the TTL in the standard gRPC timeout
+        // header (format: value followed by a time unit — H, M, S, m, u, n).
+        // Apply the short unary default only when the call site has not already
+        // set a deadline (long-poll calls pre-set the longer long-poll TTL).
+        if metadata.get(GRPC_TIMEOUT_HEADER).is_none() {
+            metadata.insert(
+                GRPC_TIMEOUT_HEADER,
+                MetadataValue::from_static(DEFAULT_RPC_TIMEOUT_HEADER),
+            );
+        }
 
         Ok(req)
     }
+}
+
+/// Wrap a request message with the long-poll `grpc-timeout` so the shared
+/// [`CadenceHeadersInterceptor`] leaves it intact instead of applying the short
+/// unary default. Use for `PollForDecisionTask`, `PollForActivityTask`, and
+/// history-wait `GetWorkflowExecutionHistory`.
+fn long_poll_request<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request.metadata_mut().insert(
+        GRPC_TIMEOUT_HEADER,
+        MetadataValue::from_static(LONG_POLL_TIMEOUT_HEADER),
+    );
+    request
 }
 
 // Chained interceptors: Auth -> Headers -> Channel
@@ -420,8 +461,9 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::PollForDecisionTaskRequest = request.into();
 
         let mut client = self.worker_client.clone();
+        // Long-poll: exempt from the short unary deadline.
         let response = client
-            .poll_for_decision_task(pb_request)
+            .poll_for_decision_task(long_poll_request(pb_request))
             .await
             .map_err(TransportError::from)?;
 
@@ -467,8 +509,9 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         let pb_request: crabdance_proto::generated::PollForActivityTaskRequest = request.into();
 
         let mut client = self.worker_client.clone();
+        // Long-poll: exempt from the short unary deadline.
         let response = client
-            .poll_for_activity_task(pb_request)
+            .poll_for_activity_task(long_poll_request(pb_request))
             .await
             .map_err(TransportError::from)?;
 
@@ -527,14 +570,21 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         &self,
         request: GetWorkflowExecutionHistoryRequest,
     ) -> Result<GetWorkflowExecutionHistoryResponse, Self::Error> {
+        // History-wait calls (`wait_for_new_event`) are long-polls and must use
+        // the longer deadline; plain paged reads keep the short unary default.
+        let wait_for_new_event = request.wait_for_new_event;
         let pb_request: crabdance_proto::generated::GetWorkflowExecutionHistoryRequest =
             request.into();
 
         let mut client = self.workflow_client.clone();
-        let response = client
-            .get_workflow_execution_history(pb_request)
-            .await
-            .map_err(TransportError::from)?;
+        let response = if wait_for_new_event {
+            client
+                .get_workflow_execution_history(long_poll_request(pb_request))
+                .await
+        } else {
+            client.get_workflow_execution_history(pb_request).await
+        }
+        .map_err(TransportError::from)?;
 
         Ok(response.into_inner().into())
     }
@@ -774,6 +824,15 @@ mod tests {
 
     use super::*;
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "tonic's Interceptor::call forces a Result<_, Status>; Status is large"
+    )]
+    fn intercept(req: Request<()>) -> Request<()> {
+        let mut interceptor = CadenceHeadersInterceptor::new(FeatureFlags::default());
+        interceptor.call(req).expect("interceptor")
+    }
+
     #[test]
     fn test_serialize_feature_flags_matches_go_format() {
         let flags = FeatureFlags {
@@ -795,6 +854,63 @@ mod tests {
             serialize_feature_flags(client_only),
             r#"{"WorkflowExecutionAlreadyCompletedErrorEnabled":false}"#
         );
+    }
+
+    #[test]
+    fn test_headers_interceptor_sets_default_unary_timeout() {
+        let req = intercept(Request::new(()));
+        let metadata = req.metadata();
+
+        // Unary calls get the short default deadline.
+        assert_eq!(
+            metadata.get(GRPC_TIMEOUT_HEADER).unwrap(),
+            DEFAULT_RPC_TIMEOUT_HEADER
+        );
+        assert_eq!(metadata.get(GRPC_TIMEOUT_HEADER).unwrap(), "10S");
+
+        // Identification/YARPC headers are always present.
+        assert_eq!(
+            metadata.get("cadence-client-name").unwrap(),
+            CLIENT_IMPL_NAME
+        );
+        assert_eq!(metadata.get("cadence-caller-type").unwrap(), "sdk");
+        assert_eq!(metadata.get("rpc-service").unwrap(), "cadence-frontend");
+        assert_eq!(metadata.get("rpc-encoding").unwrap(), "proto");
+    }
+
+    #[test]
+    fn test_headers_interceptor_preserves_preset_long_poll_timeout() {
+        // A call site that has already set a (long-poll) deadline must not be
+        // overwritten with the short unary default.
+        let mut req = Request::new(());
+        req.metadata_mut().insert(
+            GRPC_TIMEOUT_HEADER,
+            MetadataValue::from_static(LONG_POLL_TIMEOUT_HEADER),
+        );
+
+        let req = intercept(req);
+        assert_eq!(
+            req.metadata().get(GRPC_TIMEOUT_HEADER).unwrap(),
+            LONG_POLL_TIMEOUT_HEADER
+        );
+        assert_eq!(req.metadata().get(GRPC_TIMEOUT_HEADER).unwrap(), "150S");
+    }
+
+    #[test]
+    fn test_long_poll_request_sets_long_poll_timeout() {
+        let req = long_poll_request(());
+        assert_eq!(
+            req.metadata().get(GRPC_TIMEOUT_HEADER).unwrap(),
+            LONG_POLL_TIMEOUT_HEADER
+        );
+    }
+
+    #[test]
+    fn test_long_poll_request_survives_interceptor() {
+        // End-to-end for the long-poll category: the pre-set long-poll deadline
+        // reaches the wire unchanged after the shared headers interceptor runs.
+        let req = intercept(long_poll_request(()));
+        assert_eq!(req.metadata().get(GRPC_TIMEOUT_HEADER).unwrap(), "150S");
     }
 
     #[test]

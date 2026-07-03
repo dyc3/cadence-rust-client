@@ -391,35 +391,70 @@ pub trait WorkflowRun: Send + Sync {
     async fn get_with_timeout(&self, timeout: Duration) -> CadenceResult<Option<Vec<u8>>>;
 }
 
+/// Fetches a single page of workflow-execution history. This is the seam the
+/// [`HistoryEventIterator`] uses to page, decoupling it from the concrete gRPC
+/// client so the paging/long-poll contract can be unit-tested with a scripted
+/// fetcher.
+#[async_trait]
+pub(crate) trait HistoryPageFetcher: Send + Sync {
+    async fn fetch_history_page(
+        &self,
+        request: GetWorkflowExecutionHistoryRequest,
+    ) -> CadenceResult<GetWorkflowExecutionHistoryResponse>;
+}
+
+#[async_trait]
+impl HistoryPageFetcher for WorkflowClient {
+    async fn fetch_history_page(
+        &self,
+        request: GetWorkflowExecutionHistoryRequest,
+    ) -> CadenceResult<GetWorkflowExecutionHistoryResponse> {
+        self.service
+            .get_workflow_execution_history(request)
+            .await
+            .map_err(|e| CadenceError::Other(e.to_string()))
+    }
+}
+
 /// History event iterator
 pub struct HistoryEventIterator {
     events: Vec<HistoryEvent>,
     position: usize,
     next_page_token: Option<Vec<u8>>,
-    // Reference to client to fetch more pages
-    client: Arc<WorkflowClient>,
+    // Seam used to fetch subsequent pages.
+    fetcher: Arc<dyn HistoryPageFetcher>,
+    domain: String,
     workflow_id: String,
     run_id: Option<String>,
     filter_type: HistoryEventFilterType,
+    /// Whether subsequent pages should long-poll for new events. Mirrors Go's
+    /// `isLongPoll` on the history iterator: when the iterator was created as a
+    /// long-poll iterator, every page (not just the first) waits for new events.
+    is_long_poll: bool,
 }
 
 impl HistoryEventIterator {
-    pub fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         events: Vec<HistoryEvent>,
         next_page_token: Option<Vec<u8>>,
-        client: Arc<WorkflowClient>,
+        fetcher: Arc<dyn HistoryPageFetcher>,
+        domain: String,
         workflow_id: String,
         run_id: Option<String>,
         filter_type: HistoryEventFilterType,
+        is_long_poll: bool,
     ) -> Self {
         Self {
             events,
             position: 0,
             next_page_token,
-            client,
+            fetcher,
+            domain,
             workflow_id,
             run_id,
             filter_type,
+            is_long_poll,
         }
     }
 
@@ -428,51 +463,46 @@ impl HistoryEventIterator {
     }
 
     pub async fn next(&mut self) -> CadenceResult<Option<HistoryEvent>> {
-        if self.position < self.events.len() {
-            let event = self.events[self.position].clone();
-            self.position += 1;
-            return Ok(Some(event));
-        }
+        // Keep fetching pages until we have an event to yield or the server
+        // signals the end of history. A long-poll page can legitimately come
+        // back empty while handing us a fresh `next_page_token`; in that case we
+        // must poll again rather than return `None` (which would strand the
+        // caller with `has_next() == true` but no item).
+        loop {
+            if self.position < self.events.len() {
+                let event = self.events[self.position].clone();
+                self.position += 1;
+                return Ok(Some(event));
+            }
 
-        if let Some(token) = &self.next_page_token {
-            // Fetch next page
+            let Some(token) = self.next_page_token.clone() else {
+                return Ok(None);
+            };
+
+            // Fetch next page. Long-poll iterators keep waiting for new events
+            // on every page, matching the first-page behavior.
             let request = GetWorkflowExecutionHistoryRequest {
-                domain: self.client.domain.clone(),
+                domain: self.domain.clone(),
                 execution: Some(make_proto_execution(
                     self.workflow_id.clone(),
                     self.run_id.clone().unwrap_or_default(),
                 )),
                 page_size: 1000,
-                next_page_token: Some(token.clone()),
-                wait_for_new_event: false,
+                next_page_token: Some(token),
+                wait_for_new_event: self.is_long_poll,
                 history_event_filter_type: Some(self.filter_type),
                 skip_archival: true,
                 query_consistency_level: None,
             };
 
-            let response = self
-                .client
-                .service
-                .get_workflow_execution_history(request)
-                .await
-                .map_err(|e| CadenceError::Other(e.to_string()))?;
+            let response = self.fetcher.fetch_history_page(request).await?;
 
-            if let Some(history) = response.history {
-                self.events = history.events;
-                self.position = 0;
-                self.next_page_token = response.next_page_token;
-
-                if !self.events.is_empty() {
-                    let event = self.events[self.position].clone();
-                    self.position += 1;
-                    return Ok(Some(event));
-                }
-            } else {
-                self.next_page_token = None;
-            }
+            self.events = response.history.map(|h| h.events).unwrap_or_default();
+            self.position = 0;
+            self.next_page_token = response.next_page_token;
+            // Loop: an empty page with a fresh token keeps polling; an empty
+            // page with no token falls through to `Ok(None)`.
         }
-
-        Ok(None)
     }
 }
 
@@ -1118,9 +1148,11 @@ impl Client for WorkflowClient {
                 domain: self.domain.clone(),
                 options: self.options.clone(),
             }),
+            self.domain.clone(),
             workflow_id.to_string(),
             run_id.map(|s| s.to_string()),
             filter_type,
+            is_long_poll,
         ))
     }
 
@@ -1156,9 +1188,11 @@ impl Client for WorkflowClient {
                 domain: self.domain.clone(),
                 options: self.options.clone(),
             }),
+            self.domain.clone(),
             request.workflow_id,
             request.run_id,
             request.history_event_filter_type,
+            request.wait_for_new_event,
         ))
     }
 
@@ -2046,7 +2080,133 @@ fn make_proto_execution(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use super::*;
+
+    // ---- HistoryEventIterator paging / long-poll (#54) ------------------
+
+    /// Scripted [`HistoryPageFetcher`] that hands out pre-canned pages and
+    /// records the requests it received, so the iterator's paging and long-poll
+    /// contract can be tested without a live server.
+    struct ScriptedFetcher {
+        pages: Mutex<VecDeque<GetWorkflowExecutionHistoryResponse>>,
+        requests: Mutex<Vec<GetWorkflowExecutionHistoryRequest>>,
+    }
+
+    impl ScriptedFetcher {
+        fn new(pages: Vec<GetWorkflowExecutionHistoryResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                pages: Mutex::new(pages.into()),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl HistoryPageFetcher for ScriptedFetcher {
+        async fn fetch_history_page(
+            &self,
+            request: GetWorkflowExecutionHistoryRequest,
+        ) -> CadenceResult<GetWorkflowExecutionHistoryResponse> {
+            self.requests.lock().unwrap().push(request);
+            let page = self
+                .pages
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("iterator fetched more pages than were scripted");
+            Ok(page)
+        }
+    }
+
+    fn history_event(event_id: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 0,
+            event_type: EventType::WorkflowExecutionStarted,
+            version: 0,
+            task_id: 0,
+            attributes: None,
+        }
+    }
+
+    fn history_page(
+        events: Vec<HistoryEvent>,
+        next_page_token: Option<&[u8]>,
+    ) -> GetWorkflowExecutionHistoryResponse {
+        GetWorkflowExecutionHistoryResponse {
+            history: Some(History { events }),
+            next_page_token: next_page_token.map(<[u8]>::to_vec),
+            archived: false,
+        }
+    }
+
+    fn iterator_with(
+        fetcher: Arc<ScriptedFetcher>,
+        next_page_token: Option<&[u8]>,
+        is_long_poll: bool,
+    ) -> HistoryEventIterator {
+        HistoryEventIterator::new(
+            Vec::new(),
+            next_page_token.map(<[u8]>::to_vec),
+            fetcher,
+            "test-domain".to_string(),
+            "wf-1".to_string(),
+            None,
+            HistoryEventFilterType::AllEvent,
+            is_long_poll,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_history_iterator_empty_page_with_fresh_token_keeps_polling() {
+        // First page comes back empty but with a fresh token; the iterator must
+        // poll again instead of returning `None` while `has_next()` is true.
+        let fetcher = ScriptedFetcher::new(vec![
+            history_page(Vec::new(), Some(b"token-2")),
+            history_page(vec![history_event(42)], None),
+        ]);
+        let mut iter = iterator_with(fetcher.clone(), Some(b"token-1"), false);
+
+        assert!(iter.has_next());
+        let event = iter.next().await.unwrap();
+        assert_eq!(event.map(|e| e.event_id), Some(42));
+
+        // Both pages were fetched (the empty one did not short-circuit).
+        assert_eq!(fetcher.requests.lock().unwrap().len(), 2);
+
+        // History is exhausted now.
+        assert!(!iter.has_next());
+        assert!(iter.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_history_iterator_long_poll_sets_wait_for_new_event_on_pages() {
+        let fetcher = ScriptedFetcher::new(vec![history_page(vec![history_event(1)], None)]);
+        let mut iter = iterator_with(fetcher.clone(), Some(b"token-1"), true);
+
+        iter.next().await.unwrap();
+
+        let requests = fetcher.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].wait_for_new_event,
+            "long-poll iterator must keep waiting for new events on subsequent pages"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_history_iterator_non_long_poll_does_not_wait_for_new_event() {
+        let fetcher = ScriptedFetcher::new(vec![history_page(vec![history_event(1)], None)]);
+        let mut iter = iterator_with(fetcher.clone(), Some(b"token-1"), false);
+
+        iter.next().await.unwrap();
+
+        let requests = fetcher.requests.lock().unwrap();
+        assert!(!requests[0].wait_for_new_event);
+    }
 
     // ---- StartWorkflowOptions / extension fields (#22) -------------------
 
