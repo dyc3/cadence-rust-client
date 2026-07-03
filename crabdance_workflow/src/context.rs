@@ -9,8 +9,8 @@ use crate::commands::{
 };
 use crate::local_activity::LocalActivityMarkerData;
 use crabdance_core::{
-    ActivityOptions, ChildWorkflowOptions, DataConverter, JsonDataConverter, PropagationContext,
-    RetryPolicy, WorkflowInfo,
+    ActivityOptions, ChildWorkflowOptions, DataConverter, DataConverterExt, JsonDataConverter,
+    PropagationContext, RetryPolicy, WorkflowInfo,
 };
 use futures::future::poll_fn;
 use serde::Serialize;
@@ -591,6 +591,7 @@ impl WorkflowContext {
         let clock = self.clock.clone();
         let side_effect_results = self.side_effect_results.clone();
         let sink = self.command_sink.clone();
+        let converter = self.converter_arc();
         async move {
             // Check if we're in replay mode
             let is_replay = clock.is_replay();
@@ -599,8 +600,8 @@ impl WorkflowContext {
                 // During replay: retrieve cached result
                 let cache = side_effect_results.lock().unwrap();
                 if let Some(encoded_result) = cache.get(&side_effect_id) {
-                    // Deserialize result
-                    let result: R = match serde_json::from_slice(encoded_result) {
+                    // Deserialize result via the configured converter.
+                    let result: R = match converter.decode(encoded_result) {
                         Ok(r) => r,
                         Err(e) => {
                             panic!(
@@ -621,8 +622,9 @@ impl WorkflowContext {
             // During execution: run the side effect
             let result = f();
 
-            // Serialize result
-            let encoded_result = match serde_json::to_vec(&result) {
+            // Serialize result via the configured converter (Go-compatible
+            // framing from #51). Go's SideEffect likewise panics on encode error.
+            let encoded_result = match converter.encode(&result) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     panic!(
@@ -670,6 +672,17 @@ impl WorkflowContext {
     /// is drawn: the marker is keyed by the caller-supplied `id`, so poll-order-
     /// dependent combinators cannot shift id assignment and this can safely stay
     /// an `async fn`.
+    /// Encode a mutable-side-effect value through the configured [`DataConverter`]
+    /// (Go-compatible framing from #51). Matching Go's `encodeValue`, a
+    /// serialization failure is a workflow authoring error and panics with a
+    /// descriptive message rather than an opaque `unwrap`.
+    fn encode_side_effect_value<R: Serialize>(&self, id: &str, value: &R) -> Vec<u8> {
+        match self.converter().encode(value) {
+            Ok(bytes) => bytes,
+            Err(e) => panic!("Failed to serialize mutable side effect value for id='{id}': {e}"),
+        }
+    }
+
     pub async fn mutable_side_effect<F, R, Eq>(&self, id: &str, f: F, equals: Option<Eq>) -> R
     where
         F: FnOnce() -> R,
@@ -687,7 +700,9 @@ impl WorkflowContext {
         };
 
         if let Some(encoded_result) = cached_result {
-            let cached_value: R = serde_json::from_slice(&encoded_result)
+            let cached_value: R = self
+                .converter()
+                .decode(&encoded_result)
                 .expect("Failed to deserialize mutable side effect result");
 
             if is_replay {
@@ -702,7 +717,7 @@ impl WorkflowContext {
                 eq_fn(&cached_value, &new_value)
             } else {
                 // Default comparison using serialization
-                let new_encoded = serde_json::to_vec(&new_value).unwrap();
+                let new_encoded = self.encode_side_effect_value(id, &new_value);
                 encoded_result == new_encoded
             };
 
@@ -712,7 +727,7 @@ impl WorkflowContext {
             }
 
             // Value changed, record new marker and update cache
-            let new_encoded = serde_json::to_vec(&new_value).unwrap();
+            let new_encoded = self.encode_side_effect_value(id, &new_value);
 
             let details = encode_mutable_side_effect_details(id, &new_encoded);
             let command = RecordMarkerCommand {
@@ -745,7 +760,7 @@ impl WorkflowContext {
 
         // First execution: record initial value
         let result = f();
-        let encoded_result = serde_json::to_vec(&result).unwrap();
+        let encoded_result = self.encode_side_effect_value(id, &result);
         let details = encode_mutable_side_effect_details(id, &encoded_result);
 
         let command = RecordMarkerCommand {
@@ -900,11 +915,23 @@ impl WorkflowContext {
         // Sort for a deterministic payload — HashMap iteration order is unspecified,
         // and this attribute is recorded through the deterministic command pipeline.
         entries.sort();
-        if let Ok(encoded) = serde_json::to_vec(&entries) {
-            self.upsert_search_attributes(vec![(
-                CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE.to_string(),
-                encoded,
-            )]);
+        // Search attributes are a separate wire contract from workflow payloads:
+        // the server indexes them as plain JSON, so they intentionally bypass the
+        // configurable DataConverter (matching Go, where search-attribute values
+        // are json.Marshal'ed regardless of the workflow's converter).
+        match serde_json::to_vec(&entries) {
+            Ok(encoded) => {
+                self.upsert_search_attributes(vec![(
+                    CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE.to_string(),
+                    encoded,
+                )]);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "failed to encode CadenceChangeVersion search attribute; upsert skipped"
+                );
+            }
         }
     }
 

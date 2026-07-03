@@ -1284,4 +1284,76 @@ mod tests {
             ]
         );
     }
+
+    /// A [`DataConverter`] that delegates to [`JsonDataConverter`] but records
+    /// every payload it produces, so a test can assert the side-effect paths
+    /// route the value through the configured converter and check its bytes.
+    #[derive(Default)]
+    struct RecordingConverter {
+        encoded: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl crabdance_core::DataConverter for RecordingConverter {
+        fn to_payload(
+            &self,
+            value: &dyn erased_serde::Serialize,
+        ) -> Result<Vec<u8>, crabdance_core::EncodingError> {
+            let bytes = crabdance_core::JsonDataConverter.to_payload(value)?;
+            self.encoded.lock().unwrap().push(bytes.clone());
+            Ok(bytes)
+        }
+
+        fn deserialize_payload<'de>(
+            &self,
+            data: &'de [u8],
+            f: &mut dyn FnMut(&mut dyn erased_serde::Deserializer<'de>) -> erased_serde::Result<()>,
+        ) -> Result<(), crabdance_core::EncodingError> {
+            crabdance_core::JsonDataConverter.deserialize_payload(data, f)
+        }
+    }
+
+    /// Go-compatible framing from #51: compact JSON followed by a single newline.
+    fn go_framed<T: serde::Serialize>(value: &T) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(value).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn side_effect_routes_value_through_configured_converter() {
+        let converter = Arc::new(RecordingConverter::default());
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context().with_converter(converter.clone());
+
+        let outcome = driver.run(async move {
+            let value: u64 = ctx.side_effect(|| 7u64).await;
+            assert_eq!(value, 7);
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        let encoded = converter.encoded.lock().unwrap();
+        // The value flowed through the configured converter, with default-converter
+        // byte parity (Go-compatible framing).
+        assert!(encoded.iter().any(|e| *e == go_framed(&7u64)));
+    }
+
+    #[test]
+    fn mutable_side_effect_routes_value_through_configured_converter() {
+        let converter = Arc::new(RecordingConverter::default());
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context().with_converter(converter.clone());
+
+        let outcome = driver.run(async move {
+            let value: u64 = ctx
+                .mutable_side_effect("counter", || 42u64, None::<fn(&u64, &u64) -> bool>)
+                .await;
+            assert_eq!(value, 42);
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        let encoded = converter.encoded.lock().unwrap();
+        assert!(encoded.iter().any(|e| *e == go_framed(&42u64)));
+    }
 }

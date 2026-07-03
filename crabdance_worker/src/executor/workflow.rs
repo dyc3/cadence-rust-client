@@ -1535,8 +1535,17 @@ impl WorkflowExecutor {
                                 ),
                             };
 
-                            // Encode and record marker
-                            let marker_details = encode_local_activity_marker(&marker_data);
+                            // Encode and record marker through the configured
+                            // data converter (Go-compatible framing from #51).
+                            let marker_details = encode_local_activity_marker(
+                                self.data_converter.as_ref(),
+                                &marker_data,
+                            )
+                            .map_err(|e| {
+                                CadenceError::Other(format!(
+                                    "failed to encode local activity marker: {e}"
+                                ))
+                            })?;
                             let attrs = crabdance_proto::shared::RecordMarkerDecisionAttributes {
                                 marker_name:
                                     crabdance_workflow::local_activity::LOCAL_ACTIVITY_MARKER_NAME

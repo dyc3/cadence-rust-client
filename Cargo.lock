@@ -487,6 +487,7 @@ dependencies = [
  "crabdance_core",
  "crabdance_macros",
  "crabdance_proto",
+ "erased-serde",
  "futures",
  "serde",
  "serde_json",
