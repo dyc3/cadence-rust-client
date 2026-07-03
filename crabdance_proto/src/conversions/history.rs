@@ -146,6 +146,9 @@ fn pb_attributes_to_api_attributes(
         Attributes::ChildWorkflowExecutionTerminatedEventAttributes(a) => Some(
             ApiAttr::ChildWorkflowExecutionTerminatedEventAttributes(Box::new(a.into())),
         ),
+        Attributes::UpsertWorkflowSearchAttributesEventAttributes(a) => Some(
+            ApiAttr::UpsertWorkflowSearchAttributesEventAttributes(Box::new(a.into())),
+        ),
         _ => None,
     }
 }
@@ -727,6 +730,17 @@ impl From<pb::TimerCanceledEventAttributes> for api_types::TimerCanceledEventAtt
             started_event_id: pb.started_event_id,
             decision_task_completed_event_id: pb.decision_task_completed_event_id,
             identity: pb.identity,
+        }
+    }
+}
+
+impl From<pb::UpsertWorkflowSearchAttributesEventAttributes>
+    for api_types::UpsertWorkflowSearchAttributesEventAttributes
+{
+    fn from(pb: pb::UpsertWorkflowSearchAttributesEventAttributes) -> Self {
+        api_types::UpsertWorkflowSearchAttributesEventAttributes {
+            decision_task_completed_event_id: pb.decision_task_completed_event_id,
+            search_attributes: pb.search_attributes.map(pb_search_attributes_to_api),
         }
     }
 }

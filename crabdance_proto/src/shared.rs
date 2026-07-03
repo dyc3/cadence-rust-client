@@ -186,6 +186,9 @@ pub enum EventAttributes {
         Box<ExternalWorkflowExecutionCancelRequestedEventAttributes>,
     ),
     TimerCanceledEventAttributes(Box<TimerCanceledEventAttributes>),
+    UpsertWorkflowSearchAttributesEventAttributes(
+        Box<UpsertWorkflowSearchAttributesEventAttributes>,
+    ),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,6 +672,12 @@ pub struct SignalExternalWorkflowExecutionDecisionAttributes {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpsertWorkflowSearchAttributesDecisionAttributes {
+    pub search_attributes: Option<SearchAttributes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpsertWorkflowSearchAttributesEventAttributes {
+    pub decision_task_completed_event_id: i64,
     pub search_attributes: Option<SearchAttributes>,
 }
 
