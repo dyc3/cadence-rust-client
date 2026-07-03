@@ -1,8 +1,8 @@
 //! Unit-testing baseline that drives the **real** [`WorkflowContext`] — the Go-parity
 //! core for testing workflows without a Cadence server.
 //!
-//! Unlike the legacy `TestWorkflowContext` mimic (which reimplemented a parallel
-//! context and so could not test the workflows you actually deploy), this environment
+//! Unlike the now-removed legacy `TestWorkflowContext` mimic (which reimplemented a
+//! parallel context and so could not test the workflows you actually deploy), this environment
 //! runs the genuine [`WorkflowContext`]/dispatcher via the in-memory
 //! [`WorkflowDriver`](crabdance_workflow::WorkflowDriver). It resolves activities by
 //! running real closures or mocked values, auto-fires timers on a mock clock, and
@@ -825,5 +825,37 @@ mod tests {
             .execute(|ctx| async move { Ok(ctx.get_last_completion_result().unwrap_or_default()) });
 
         assert_eq!(run.unwrap_output(), b"prev-run".to_vec());
+    }
+
+    // Ported from the removed `TestWorkflowContext` mimic tests (issue #40): a workflow
+    // that only transforms its input and returns output, with no activities/signals.
+    #[test]
+    fn runs_pure_workflow_returning_output() {
+        let env = WorkflowTestEnv::new();
+
+        let run = env.execute(|_ctx| async move {
+            let input = "World";
+            Ok(format!("Hello, {input}!").into_bytes())
+        });
+
+        assert_eq!(run.unwrap_output(), b"Hello, World!".to_vec());
+    }
+
+    // Ported from the mimic's `test_workflow_not_registered`: a harness
+    // misconfiguration (an activity with no registered mock) surfaces as a workflow
+    // failure rather than a panic or silent success.
+    #[test]
+    fn unmocked_activity_surfaces_as_error() {
+        let env = WorkflowTestEnv::new();
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("nonexistent", None, Default::default())
+                .await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => assert!(e.to_string().contains("no mock registered")),
+            other => panic!("expected a failure for the unmocked activity, got {other:?}"),
+        }
     }
 }
