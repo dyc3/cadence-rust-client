@@ -451,10 +451,13 @@ impl ReplayEngine {
                     }
                     let reason = attrs.reason.clone().unwrap_or_default();
                     let details = attrs.details.clone().unwrap_or_default();
-                    let error = ActivityError::execution_failed(format!(
-                        "Child Workflow Failed: {}: {:?}",
-                        reason, details
-                    ));
+
+                    // Child-workflow-failed events carry the same Go-scheme
+                    // (reason, details) encoding as activity failures, so route
+                    // them through the shared reconstruction helper to preserve
+                    // the typed kind (custom/panic/generic/timeout/canceled).
+                    let error =
+                        crate::error_encoding_bridge::reconstruct_activity_error(&reason, &details);
                     self.record_event_result(initiated_id, event.event_id, Err(error));
                 }
             }
@@ -1364,6 +1367,115 @@ mod tests {
         let result = engine.get_activity_result("activity-fail");
         assert!(result.is_some());
         assert!(result.unwrap().is_err());
+    }
+
+    /// Replay a `StartChildWorkflowExecutionInitiated` followed by a
+    /// `ChildWorkflowExecutionFailed` carrying the given Go-scheme
+    /// `(reason, details)` pair, and return the reconstructed result.
+    fn replay_child_workflow_failure(
+        workflow_id: &str,
+        reason: String,
+        details: Vec<u8>,
+    ) -> EventResult {
+        let mut engine = ReplayEngine::new();
+
+        let initiated = HistoryEvent {
+            event_id: 10,
+            timestamp: 1000010000,
+            event_type: EventType::StartChildWorkflowExecutionInitiated,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::StartChildWorkflowExecutionInitiatedEventAttributes(Box::new(
+                    StartChildWorkflowExecutionInitiatedEventAttributes {
+                        domain: "test-domain".to_string(),
+                        workflow_id: workflow_id.to_string(),
+                        workflow_type: Some(WorkflowType {
+                            name: "ChildWorkflow".to_string(),
+                        }),
+                        task_list: Some(TaskList {
+                            name: "test-tasks".to_string(),
+                            kind: TaskListKind::Normal,
+                        }),
+                        input: None,
+                        execution_start_to_close_timeout_seconds: 60,
+                        task_start_to_close_timeout_seconds: 30,
+                        decision_task_completed_event_id: 9,
+                        workflow_id_reuse_policy: None,
+                        retry_policy: None,
+                        cron_schedule: None,
+                        header: None,
+                        parent_close_policy: None,
+                        control: None,
+                    },
+                )),
+            ),
+        };
+
+        let failed = HistoryEvent {
+            event_id: 12,
+            timestamp: 1000012000,
+            event_type: EventType::ChildWorkflowExecutionFailed,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::ChildWorkflowExecutionFailedEventAttributes(Box::new(
+                    ChildWorkflowExecutionFailedEventAttributes {
+                        workflow_execution: None,
+                        workflow_type: None,
+                        reason: Some(reason),
+                        details: Some(details),
+                        initiated_event_id: 10,
+                        started_event_id: 11,
+                    },
+                )),
+            ),
+        };
+
+        engine.replay_history(&[initiated, failed]).unwrap();
+
+        engine
+            .get_child_workflow_result(workflow_id)
+            .expect("child workflow result recorded")
+            .clone()
+    }
+
+    #[test]
+    fn test_child_workflow_failed_reconstructs_custom_error() {
+        // A custom reason (no `cadenceInternal:` prefix) must survive replay as a
+        // typed `Custom` error rather than being flattened into a generic string.
+        let original = ActivityError::custom("BizFailure", &serde_json::json!({"k": "v"}));
+        let cadence = crate::error_encoding_bridge::activity_error_to_cadence(&original);
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        let encoded_details = details.clone();
+
+        let result = replay_child_workflow_failure("child-custom", reason, details);
+        match result {
+            Err(ActivityError::Custom { reason, details }) => {
+                assert_eq!(reason, "BizFailure");
+                // The opaque details are preserved byte-for-byte, and still decode
+                // back to the value the child workflow supplied.
+                assert_eq!(details, encoded_details);
+                let decoded: serde_json::Value = serde_json::from_slice(&details).unwrap();
+                assert_eq!(decoded, serde_json::json!({"k": "v"}));
+            }
+            other => panic!("expected Custom error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_child_workflow_failed_reconstructs_timeout_error() {
+        // A timeout-scheme reason must round-trip back to the same typed timeout
+        // variant instead of losing the timeout type.
+        let original = ActivityError::Timeout(TimeoutType::Heartbeat);
+        let cadence = crate::error_encoding_bridge::activity_error_to_cadence(&original);
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+
+        let result = replay_child_workflow_failure("child-timeout", reason, details);
+        match result {
+            Err(ActivityError::Timeout(got)) => assert_eq!(got, TimeoutType::Heartbeat),
+            other => panic!("expected Timeout error, got {other:?}"),
+        }
     }
 
     #[test]
