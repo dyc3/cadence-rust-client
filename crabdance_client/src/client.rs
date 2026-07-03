@@ -296,6 +296,21 @@ pub struct StartWorkflowOptions {
     pub active_cluster_selection_policy: Option<ActiveClusterSelectionPolicy>,
 }
 
+/// Resolve the wire `delay_start_seconds` / `jitter_start_seconds` pair from
+/// start options. `first_run_at` overrides delay_start/jitter_start for the
+/// first run, so both are omitted when it is set to keep the request payload
+/// internally consistent.
+fn resolve_delay_jitter(options: &StartWorkflowOptions) -> (Option<i32>, Option<i32>) {
+    if options.first_run_at.is_some() {
+        (None, None)
+    } else {
+        (
+            options.delay_start.map(|d| d.as_secs() as i32),
+            options.jitter_start.map(|d| d.as_secs() as i32),
+        )
+    }
+}
+
 impl Default for StartWorkflowOptions {
     fn default() -> Self {
         Self {
@@ -835,6 +850,7 @@ impl Client for WorkflowClient {
         let request_id = Uuid::new_v4().to_string();
         let workflow_id = options.id.clone();
         let extensions = build_start_extensions(&options);
+        let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
         let request = StartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.clone(),
@@ -864,18 +880,8 @@ impl Client for WorkflowClient {
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
             header: options.header.map(|h| Header { fields: h }),
-            // first_run_at overrides delay_start/jitter_start for the first run, so omit
-            // them when it is set to keep the request payload internally consistent.
-            delay_start_seconds: if options.first_run_at.is_some() {
-                None
-            } else {
-                options.delay_start.map(|d| d.as_secs() as i32)
-            },
-            jitter_start_seconds: if options.first_run_at.is_some() {
-                None
-            } else {
-                options.jitter_start.map(|d| d.as_secs() as i32)
-            },
+            delay_start_seconds,
+            jitter_start_seconds,
             first_execution_run_id: None,
             first_decision_task_backoff_seconds: None,
             partition_config: None,
@@ -900,6 +906,7 @@ impl Client for WorkflowClient {
         let workflow_id = options.id.clone();
         let extensions = build_start_extensions(&options);
 
+        let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
         let request = StartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.clone(),
@@ -929,18 +936,8 @@ impl Client for WorkflowClient {
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
             header: options.header.map(|h| Header { fields: h }),
-            // first_run_at overrides delay_start/jitter_start for the first run, so omit
-            // them when it is set to keep the request payload internally consistent.
-            delay_start_seconds: if options.first_run_at.is_some() {
-                None
-            } else {
-                options.delay_start.map(|d| d.as_secs() as i32)
-            },
-            jitter_start_seconds: if options.first_run_at.is_some() {
-                None
-            } else {
-                options.jitter_start.map(|d| d.as_secs() as i32)
-            },
+            delay_start_seconds,
+            jitter_start_seconds,
             first_execution_run_id: None,
             first_decision_task_backoff_seconds: None,
             partition_config: None,
@@ -1011,6 +1008,8 @@ impl Client for WorkflowClient {
         workflow_type: &str,
         workflow_args: Option<&[u8]>,
     ) -> CadenceResult<WorkflowExecution> {
+        let extensions = build_start_extensions(&options);
+        let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
         let request = SignalWithStartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.to_string(),
@@ -1042,11 +1041,13 @@ impl Client for WorkflowClient {
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
             header: options.header.map(|h| Header { fields: h }),
+            delay_start_seconds,
+            jitter_start_seconds,
         };
 
         let response = self
             .service
-            .signal_with_start_workflow_execution(request)
+            .signal_with_start_workflow_execution_with_extensions(request, extensions)
             .await
             .map_err(CadenceError::from)?;
 

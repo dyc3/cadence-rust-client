@@ -101,11 +101,15 @@ impl From<api::SignalWithStartWorkflowExecutionRequest>
             memo: req.memo.map(api_memo_to_pb),
             search_attributes: req.search_attributes.map(api_search_attributes_to_pb),
             header: req.header.map(api_header_to_pb),
-            delay_start: None,                     // Not in our API type
-            jitter_start: None,                    // Not in our API type
-            first_run_at: None,                    // Not in our API type
-            cron_overlap_policy: 0,                // Default
-            active_cluster_selection_policy: None, // Not in our API type
+            delay_start: seconds_to_duration(req.delay_start_seconds),
+            jitter_start: seconds_to_duration(req.jitter_start_seconds),
+            // first_run_at / cron_overlap_policy / active_cluster_selection_policy are
+            // applied onto the embedded start_request via `StartWorkflowExtensions` at the
+            // gRPC layer (see `signal_with_start_workflow_execution_with_extensions`), matching
+            // the plain-start path. Leave them unset here.
+            first_run_at: None,
+            cron_overlap_policy: 0,
+            active_cluster_selection_policy: None,
         };
 
         pb::SignalWithStartWorkflowExecutionRequest {

@@ -302,6 +302,24 @@ pub struct StartWorkflowExtensions {
         Option<crabdance_proto::generated::ActiveClusterSelectionPolicy>,
 }
 
+/// Apply the Go-parity [`StartWorkflowExtensions`] fields onto a generated
+/// `StartWorkflowExecutionRequest` after the standard api→pb conversion. Shared
+/// by the plain-start and signal-with-start transport paths so both reach the
+/// same wire fields identically.
+fn apply_start_extensions(
+    request: &mut crabdance_proto::generated::StartWorkflowExecutionRequest,
+    ext: StartWorkflowExtensions,
+) {
+    request.first_run_at = ext
+        .first_run_at_unix_nanos
+        .map(|nanos| prost_types::Timestamp {
+            seconds: nanos.div_euclid(1_000_000_000),
+            nanos: nanos.rem_euclid(1_000_000_000) as i32,
+        });
+    request.cron_overlap_policy = ext.cron_overlap_policy;
+    request.active_cluster_selection_policy = ext.active_cluster_selection_policy;
+}
+
 /// Inherent visibility/start helpers that talk to the generated gRPC clients
 /// directly. These complement the object-safe `WorkflowService` trait impl for
 /// methods/fields that the trait and api-wrapper types do not yet expose.
@@ -316,19 +334,40 @@ impl GrpcWorkflowServiceClient {
     ) -> Result<StartWorkflowExecutionResponse, TransportError> {
         let mut pb_request: crabdance_proto::generated::StartWorkflowExecutionRequest =
             request.into();
-        pb_request.first_run_at = ext
-            .first_run_at_unix_nanos
-            .map(|nanos| prost_types::Timestamp {
-                seconds: nanos.div_euclid(1_000_000_000),
-                nanos: nanos.rem_euclid(1_000_000_000) as i32,
-            });
-        pb_request.cron_overlap_policy = ext.cron_overlap_policy;
-        pb_request.active_cluster_selection_policy = ext.active_cluster_selection_policy;
+        apply_start_extensions(&mut pb_request, ext);
 
         let response = retry_unary(UNARY_RETRY_BUDGET, || {
             let mut client = self.workflow_client.clone();
             let request = pb_request.clone();
             async move { client.start_workflow_execution(request).await }
+        })
+        .await?;
+        Ok(response.into())
+    }
+
+    /// Signal-with-start a workflow, applying the Go-parity extension fields not
+    /// present on the api-level request wrapper (`first_run_at`,
+    /// `cron_overlap_policy`, `active_cluster_selection_policy`) onto the embedded
+    /// start request. Mirrors [`start_workflow_execution_with_extensions`] so
+    /// signal-with-start carries the same start options as a plain start, matching
+    /// Go's `SignalWithStartWorkflow`.
+    ///
+    /// [`start_workflow_execution_with_extensions`]: Self::start_workflow_execution_with_extensions
+    pub async fn signal_with_start_workflow_execution_with_extensions(
+        &self,
+        request: SignalWithStartWorkflowExecutionRequest,
+        ext: StartWorkflowExtensions,
+    ) -> Result<StartWorkflowExecutionResponse, TransportError> {
+        let mut pb_request: crabdance_proto::generated::SignalWithStartWorkflowExecutionRequest =
+            request.into();
+        if let Some(start_request) = pb_request.start_request.as_mut() {
+            apply_start_extensions(start_request, ext);
+        }
+
+        let response = retry_unary(UNARY_RETRY_BUDGET, || {
+            let mut client = self.workflow_client.clone();
+            let request = pb_request.clone();
+            async move { client.signal_with_start_workflow_execution(request).await }
         })
         .await?;
         Ok(response.into())
@@ -790,6 +829,75 @@ mod tests {
     fn intercept(req: Request<()>) -> Request<()> {
         let mut interceptor = CadenceHeadersInterceptor::new(FeatureFlags::default());
         interceptor.call(req).expect("interceptor")
+    }
+
+    #[test]
+    fn test_signal_with_start_extensions_reach_proto_request() {
+        // All five start options must flow through to the embedded start_request:
+        // delay_start / jitter_start via the api conversion, and first_run_at /
+        // cron_overlap_policy / active_cluster_selection_policy via the extensions.
+        let api_request = SignalWithStartWorkflowExecutionRequest {
+            domain: "test-domain".to_string(),
+            workflow_id: "wf-1".to_string(),
+            workflow_type: None,
+            task_list: None,
+            input: None,
+            execution_start_to_close_timeout_seconds: None,
+            task_start_to_close_timeout_seconds: None,
+            identity: "id".to_string(),
+            request_id: "req".to_string(),
+            workflow_id_reuse_policy: None,
+            signal_name: "sig".to_string(),
+            signal_input: None,
+            retry_policy: None,
+            cron_schedule: None,
+            memo: None,
+            search_attributes: None,
+            header: None,
+            delay_start_seconds: Some(5),
+            jitter_start_seconds: Some(3),
+        };
+
+        let ext = StartWorkflowExtensions {
+            first_run_at_unix_nanos: Some(1_500_000_000_750_000_000),
+            cron_overlap_policy: 2,
+            active_cluster_selection_policy: Some(
+                crabdance_proto::generated::ActiveClusterSelectionPolicy::default(),
+            ),
+        };
+
+        let mut pb_request: crabdance_proto::generated::SignalWithStartWorkflowExecutionRequest =
+            api_request.into();
+        let start_request = pb_request
+            .start_request
+            .as_mut()
+            .expect("embedded start_request");
+        apply_start_extensions(start_request, ext);
+
+        let start_request = pb_request.start_request.expect("embedded start_request");
+        assert_eq!(
+            start_request.delay_start,
+            Some(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            })
+        );
+        assert_eq!(
+            start_request.jitter_start,
+            Some(prost_types::Duration {
+                seconds: 3,
+                nanos: 0,
+            })
+        );
+        assert_eq!(
+            start_request.first_run_at,
+            Some(prost_types::Timestamp {
+                seconds: 1_500_000_000,
+                nanos: 750_000_000,
+            })
+        );
+        assert_eq!(start_request.cron_overlap_policy, 2);
+        assert!(start_request.active_cluster_selection_policy.is_some());
     }
 
     #[test]
