@@ -2767,8 +2767,125 @@ mod tests {
         let t1 = 2_000_000_000_000i64;
         let t2 = 3_000_000_000_000i64;
 
-        // The recorded execution scheduled an activity; the code no longer
-        // schedules anything on that path.
+        // The recorded execution scheduled an activity and observed its
+        // completion; the code no longer schedules anything on that path.
+        let events = vec![
+            history_started("NoActivityWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            activity_completed(6, 5, t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("miss-wf", "r1", "NoActivityWf", events, 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
+        let reason = fail_reason(&decisions)
+            .expect("an activity dropped from the code path must fail the workflow");
+        assert!(
+            reason.contains("Non-deterministic") && reason.contains("missing replay decision"),
+            "failure reason should identify the missing decision, got: {reason}"
+        );
+    }
+
+    /// Races a signal against a workflow timer, like the payment-confirmation
+    /// integration workflow. `biased` makes the poll order deterministic: when
+    /// the signal is already cached on replay, the parked sleep future is
+    /// never polled, so its lazily-submitted StartTimer never re-registers.
+    #[derive(Clone)]
+    struct SignalOrTimeoutWorkflow;
+
+    impl Workflow for SignalOrTimeoutWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let mut signal = ctx.get_signal_channel("go");
+                let timeout = ctx.sleep(Duration::from_secs(30));
+                tokio::select! {
+                    biased;
+                    data = signal.recv() => Ok(data.unwrap_or_default()),
+                    _ = timeout => Ok(b"timeout".to_vec()),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_timer_parked_in_select_is_not_flagged_as_missing() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("SignalOrTimeout", Box::new(SignalOrTimeoutWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The recorded execution polled the sleep branch (signal not yet
+        // ready) and started the timer; the signal then won the race. On
+        // replay the cached signal resolves the select immediately, so the
+        // sleep is never polled and its in-flight (never-fired) timer machine
+        // stays unclaimed — which must not be reported as missing.
+        let events = vec![
+            history_started("SignalOrTimeout", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            HistoryEvent {
+                event_id: 6,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "go".to_string(),
+                            input: Some(b"confirmed".to_vec()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("select-wf", "r1", "SignalOrTimeout", events, 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "a parked, unresolved timer must not fail the workflow: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(b"confirmed".to_vec()),
+            "the signal branch completes the workflow: {decisions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unresolved_removed_decision_is_exempt_until_it_resolves() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("NoActivityWf", Box::new(CompletesImmediatelyWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The recorded activity is still in flight (no completion event). The
+        // engine cannot tell a removed decision from a lazily-submitted future
+        // this replay never polled, so the unclaimed machine is exempt; the
+        // divergence is reported once the completion lands in history
+        // (test_missing_replay_decision_is_detected_on_production_path).
         let events = vec![
             history_started("NoActivityWf", t1),
             decision_scheduled(2, t1),
@@ -2780,16 +2897,14 @@ mod tests {
         ];
 
         let executor = make_executor(registry, WorkerOptions::default());
-        let task = decision_task("miss-wf", "r1", "NoActivityWf", events, 3, 7);
+        let task = decision_task("exempt-wf", "r1", "NoActivityWf", events, 3, 7);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
-        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
-        let reason = fail_reason(&decisions)
-            .expect("an activity dropped from the code path must fail the workflow");
         assert!(
-            reason.contains("Non-deterministic") && reason.contains("missing replay decision"),
-            "failure reason should identify the missing decision, got: {reason}"
+            fail_reason(&decisions).is_none(),
+            "an unresolved machine must not be flagged: {decisions:?}"
         );
+        assert_eq!(complete_result(&decisions), Some(Vec::new()));
     }
 
     /// Schedules `other_activity` — same deterministic sequence id as the

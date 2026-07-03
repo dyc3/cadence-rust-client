@@ -129,11 +129,27 @@ impl ReplayEngine {
     /// the current task's re-execution never claimed, in history order. Each is
     /// a decision the replayed history contains but the current workflow code
     /// no longer emits.
+    ///
+    /// Only machines whose completion event is also part of replayed history
+    /// are reported. Command submission is lazy (the id is drawn at call time,
+    /// the command submitted on first poll — see #71), so a future parked in a
+    /// racing combinator like `tokio::select!` may legitimately never be
+    /// polled during a replay where its rival is already resolved, leaving an
+    /// unresolved machine unclaimed without any code divergence (#65 tracks
+    /// the deterministic-selector fix). A machine that *resolved* in history
+    /// has no such excuse: the recorded execution went on to observe its
+    /// result, so a re-execution that never drives the decision point has
+    /// diverged. A genuinely removed in-flight decision is therefore flagged
+    /// once its completion lands in history; until then, replacing it with a
+    /// different decision is still caught as extra/mismatch.
     pub fn unclaimed_replay_events(&self) -> Vec<HistoryEvent> {
         let mut events: Vec<HistoryEvent> = self
             .replay_decision_events
             .iter()
-            .filter(|(id, _)| !self.claimed_replay_decisions.contains(*id))
+            .filter(|(id, event)| {
+                !self.claimed_replay_decisions.contains(*id)
+                    && self.event_results.contains_key(&event.event_id)
+            })
             .map(|(_, event)| event.clone())
             .collect();
         events.sort_by_key(|event| event.event_id);
@@ -1453,13 +1469,33 @@ mod tests {
         }
     }
 
+    fn activity_completed_event(event_id: i64, scheduled_event_id: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 1000000000 + event_id * 1000,
+            event_type: EventType::ActivityTaskCompleted,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskCompletedEventAttributes(
+                Box::new(ActivityTaskCompletedEventAttributes {
+                    result: Some(vec![1]),
+                    scheduled_event_id,
+                    started_event_id: scheduled_event_id + 1,
+                    identity: "worker-1".to_string(),
+                }),
+            )),
+        }
+    }
+
     #[test]
-    fn test_unclaimed_replay_decision_is_reported_in_history_order() {
+    fn test_unclaimed_resolved_decisions_are_reported_in_history_order() {
         let mut engine = ReplayEngine::new();
         engine
             .replay_history(&[
                 activity_scheduled_event(10, "0"),
                 activity_scheduled_event(12, "1"),
+                activity_completed_event(14, 10),
+                activity_completed_event(15, 12),
             ])
             .unwrap();
 
@@ -1470,10 +1506,26 @@ mod tests {
     }
 
     #[test]
-    fn test_claimed_replay_decision_is_not_reported() {
+    fn test_unclaimed_unresolved_decision_is_not_reported() {
+        // An in-flight machine (no completion event) may belong to a
+        // lazily-submitted future parked in a racing combinator that this
+        // replay never polled — it must not be reported as missing.
         let mut engine = ReplayEngine::new();
         engine
             .replay_history(&[activity_scheduled_event(10, "0")])
+            .unwrap();
+
+        assert!(engine.unclaimed_replay_events().is_empty());
+    }
+
+    #[test]
+    fn test_claimed_replay_decision_is_not_reported() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                activity_scheduled_event(10, "0"),
+                activity_completed_event(12, 10),
+            ])
             .unwrap();
 
         engine.claim_replay_decision(
@@ -1519,7 +1571,10 @@ mod tests {
     fn test_prepare_decision_task_resets_claims_and_mismatches() {
         let mut engine = ReplayEngine::new();
         engine
-            .replay_history(&[activity_scheduled_event(10, "0")])
+            .replay_history(&[
+                activity_scheduled_event(10, "0"),
+                activity_completed_event(12, 10),
+            ])
             .unwrap();
         engine.claim_replay_decision(
             &DecisionId::new(StateMachineDecisionType::Activity, "0"),
