@@ -894,4 +894,188 @@ mod tests {
             CommandRecord::ScheduleActivity { .. }
         ));
     }
+
+    /// Parks an activity future in a biased `tokio::select!` against a signal,
+    /// then schedules a follow-up activity. The "parked" activity never resolves,
+    /// so the signal always wins the race; whether the parked branch is ever
+    /// *polled* depends on when the signal arrives.
+    async fn select_race_workflow(ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
+        let mut signal = ctx.get_signal_channel("go");
+        let parked = ctx.execute_activity("parked", None, Default::default());
+        tokio::select! {
+            // Biased so poll order is deterministic: with the signal already
+            // queued, the parked branch is never polled.
+            biased;
+            _ = signal.recv() => {}
+            _ = parked => {}
+        }
+        ctx.execute_activity("after", None, Default::default())
+            .await?;
+        Ok(Vec::new())
+    }
+
+    /// A resolver that blocks the "parked" activity forever and echoes the rest.
+    fn parked_resolver() -> Arc<dyn CommandResolver> {
+        Arc::new(|command: &WorkflowCommand| match command {
+            WorkflowCommand::ScheduleActivity(c) if c.activity_type == "parked" => {
+                Resolution::Blocked
+            }
+            WorkflowCommand::ScheduleActivity(c) => {
+                Resolution::Done(Ok(c.activity_type.clone().into_bytes()))
+            }
+            _ => Resolution::Blocked,
+        })
+    }
+
+    #[test]
+    fn activity_parked_in_select_keeps_ids_stable_across_poll_order() {
+        // Regression test (issue #71): ids are drawn at call time, so an activity
+        // future parked in a racing combinator consumes its sequence number
+        // whether or not the select ever polls it. The follow-up activity must
+        // get the same id in a run where the signal arrives late (original
+        // execution: the parked branch is polled and its decision submitted) and
+        // in a run where the signal is already queued at the first poll (replay:
+        // the parked branch is never polled).
+
+        // Original execution: the signal arrives only after the select blocks.
+        let driver = WorkflowDriver::new(test_workflow_info(), parked_resolver());
+        let ctx = driver.context();
+        let deadline = driver.now_nanos() + Duration::from_secs(10).as_nanos() as i64;
+        let callbacks: Vec<DelayedCallback> = vec![(
+            deadline,
+            Box::new(|ctx: &WorkflowContext| ctx.add_signal("go", Vec::new())),
+        )];
+        let outcome = driver.run_with_callbacks(select_race_workflow(ctx), callbacks);
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            driver.recorded_commands(),
+            vec![
+                CommandRecord::ScheduleActivity {
+                    activity_id: "0".to_string(),
+                    activity_type: "parked".to_string(),
+                },
+                CommandRecord::ScheduleActivity {
+                    activity_id: "1".to_string(),
+                    activity_type: "after".to_string(),
+                },
+            ]
+        );
+
+        // Replay-shaped run: the signal is already queued when the select first
+        // polls, so the biased select never polls the parked branch — no decision
+        // is registered for it — but its sequence number was still consumed at
+        // call time, keeping the follow-up activity at the recorded id "1".
+        let driver = WorkflowDriver::new(test_workflow_info(), parked_resolver());
+        let ctx = driver.context();
+        ctx.add_signal("go", Vec::new());
+        let outcome = driver.run(select_race_workflow(ctx));
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            driver.recorded_commands(),
+            vec![CommandRecord::ScheduleActivity {
+                activity_id: "1".to_string(),
+                activity_type: "after".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn unpolled_activity_future_registers_no_decision_but_consumes_its_id() {
+        // A future that is created but never polled must not submit a decision —
+        // but it does consume its sequence number at creation, so later
+        // operations keep their ids.
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let never_polled = ctx.execute_activity("never", None, Default::default());
+            drop(never_polled);
+            ctx.execute_activity("after", None, Default::default())
+                .await?;
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            driver.recorded_commands(),
+            vec![CommandRecord::ScheduleActivity {
+                activity_id: "1".to_string(),
+                activity_type: "after".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn explicit_child_workflow_id_consumes_no_sequence_number() {
+        // The child-workflow id draw is conditional: an explicit id must not
+        // consume a sequence number, so the next operation still gets id "0".
+        let resolver: Arc<dyn CommandResolver> =
+            Arc::new(|command: &WorkflowCommand| match command {
+                WorkflowCommand::StartChildWorkflow(_) => Resolution::Done(Ok(Vec::new())),
+                WorkflowCommand::ScheduleActivity(c) => {
+                    Resolution::Done(Ok(c.activity_type.clone().into_bytes()))
+                }
+                _ => Resolution::Blocked,
+            });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "explicit-child".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("child", None, options).await?;
+            ctx.execute_activity("after", None, Default::default())
+                .await?;
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            driver.recorded_commands(),
+            vec![
+                CommandRecord::StartChildWorkflow {
+                    workflow_id: "explicit-child".to_string(),
+                    workflow_type: "child".to_string(),
+                },
+                CommandRecord::ScheduleActivity {
+                    activity_id: "0".to_string(),
+                    activity_type: "after".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn side_effect_draws_its_sequence_number_at_call_time() {
+        // The side-effect id is consumed when the future is created; the closure
+        // runs and the marker is recorded only when it is polled.
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            // Created first (consumes sequence number 0), awaited after the activity.
+            let effect = ctx.side_effect(|| 7u64);
+            ctx.execute_activity("first", None, Default::default())
+                .await?;
+            let value: u64 = effect.await;
+            assert_eq!(value, 7);
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            driver.recorded_commands(),
+            vec![
+                CommandRecord::ScheduleActivity {
+                    activity_id: "1".to_string(),
+                    activity_type: "first".to_string(),
+                },
+                CommandRecord::RecordMarker {
+                    marker_name: "SideEffect".to_string(),
+                },
+            ]
+        );
+    }
 }

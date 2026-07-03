@@ -329,12 +329,6 @@ impl WorkflowContext {
         *cache = results;
     }
 
-    /// Get local activity result from cache (used during replay)
-    fn get_local_activity_result(&self, activity_id: &str) -> Option<LocalActivityMarkerData> {
-        let cache = self.local_activity_results.lock().unwrap();
-        cache.get(activity_id).cloned()
-    }
-
     fn next_id(&self) -> String {
         let seq = self.sequence.fetch_add(1, Ordering::SeqCst);
         format!("{}", seq)
@@ -353,69 +347,90 @@ impl WorkflowContext {
     /// Execute an activity
     ///
     /// You probably want to use the [`crabdance_macros::call_activity`] macro instead of calling this directly, as it saves a lot of boilerplate around serialization and type safety.
-    pub async fn execute_activity(
+    ///
+    /// The activity id is drawn from the deterministic sequence when this is
+    /// *called*, not when the returned future is first polled, so id assignment
+    /// stays stable under racing combinators like `tokio::select!` (see
+    /// [`WorkflowContext::sleep`]). The schedule decision is still only
+    /// submitted when the future is polled.
+    pub fn execute_activity(
         &self,
         activity_type: &str,
         args: Option<Vec<u8>>,
         options: ActivityOptions,
-    ) -> Result<Vec<u8>, DefaultWorkflowError> {
-        let activity_id = self.next_id();
-
+    ) -> impl Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static {
         let command = WorkflowCommand::ScheduleActivity(ScheduleActivityCommand {
-            activity_id,
+            activity_id: self.next_id(),
             activity_type: activity_type.to_string(),
             args,
             options,
         });
-
-        self.command_sink.submit(command).await
+        let sink = self.command_sink.clone();
+        async move { sink.submit(command).await }
     }
 
     /// Execute a local activity (executed synchronously in workflow thread)
-    pub async fn execute_local_activity(
+    ///
+    /// The activity id is drawn from the deterministic sequence at call time
+    /// (see [`WorkflowContext::sleep`]); the replay-cache lookup or schedule
+    /// decision happens only when the returned future is polled.
+    pub fn execute_local_activity(
         &self,
         activity_type: &str,
         args: Option<Vec<u8>>,
         options: LocalActivityOptions,
-    ) -> Result<Vec<u8>, DefaultWorkflowError> {
+    ) -> impl Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static {
         let activity_id = self.next_id();
-
-        // Check if replay mode - return cached result if available
-        if self.clock.is_replay() {
-            if let Some(marker_data) = self.get_local_activity_result(&activity_id) {
-                // The marker's completion time is when the workflow originally
-                // observed this result (Go advances replay time from local
-                // activity markers too).
-                self.clock
-                    .advance_time(marker_data.replay_time.saturating_mul(1_000_000_000));
-                return crate::local_activity::marker_data_to_result(marker_data);
+        let activity_type = activity_type.to_string();
+        let clock = self.clock.clone();
+        let local_activity_results = self.local_activity_results.clone();
+        let sink = self.command_sink.clone();
+        async move {
+            // Check if replay mode - return cached result if available
+            if clock.is_replay() {
+                let marker_data = {
+                    let cache = local_activity_results.lock().unwrap();
+                    cache.get(&activity_id).cloned()
+                };
+                if let Some(marker_data) = marker_data {
+                    // The marker's completion time is when the workflow originally
+                    // observed this result (Go advances replay time from local
+                    // activity markers too).
+                    clock.advance_time(marker_data.replay_time.saturating_mul(1_000_000_000));
+                    return crate::local_activity::marker_data_to_result(marker_data);
+                }
+                // If not in cache during replay, this is a non-determinism error
+                return Err(WorkflowError::message(format!(
+                    "Local activity {} not found during replay - non-deterministic workflow code",
+                    activity_id
+                )));
             }
-            // If not in cache during replay, this is a non-determinism error
-            return Err(WorkflowError::message(format!(
-                "Local activity {} not found during replay - non-deterministic workflow code",
-                activity_id
-            )));
+
+            // Execution mode - schedule local activity
+            let command = WorkflowCommand::ScheduleLocalActivity(ScheduleLocalActivityCommand {
+                activity_id,
+                activity_type,
+                args,
+                options,
+            });
+
+            // Submit and wait for result
+            sink.submit(command).await
         }
-
-        // Execution mode - schedule local activity
-        let command = WorkflowCommand::ScheduleLocalActivity(ScheduleLocalActivityCommand {
-            activity_id: activity_id.clone(),
-            activity_type: activity_type.to_string(),
-            args,
-            options,
-        });
-
-        // Submit and wait for result
-        self.command_sink.submit(command).await
     }
 
     /// Execute a child workflow
-    pub async fn execute_child_workflow(
+    ///
+    /// When no explicit `workflow_id` is set in `options`, the id is drawn from
+    /// the deterministic sequence at call time (see [`WorkflowContext::sleep`]);
+    /// an explicit id consumes no sequence number. The start decision is only
+    /// submitted when the returned future is polled.
+    pub fn execute_child_workflow(
         &self,
         workflow_type: &str,
         args: Option<Vec<u8>>,
         options: ChildWorkflowOptions,
-    ) -> Result<Vec<u8>, DefaultWorkflowError> {
+    ) -> impl Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static {
         let workflow_id = if options.workflow_id.is_empty() {
             self.next_id()
         } else {
@@ -428,8 +443,8 @@ impl WorkflowContext {
             args,
             options,
         });
-
-        self.command_sink.submit(command).await
+        let sink = self.command_sink.clone();
+        async move { sink.submit(command).await }
     }
 
     /// Get a signal channel for receiving signals
@@ -450,17 +465,20 @@ impl WorkflowContext {
     }
 
     /// Signal an external workflow
-    pub async fn signal_external_workflow(
+    ///
+    /// The signal id is drawn from the deterministic sequence at call time (see
+    /// [`WorkflowContext::sleep`]); the decision is only submitted when the
+    /// returned future is polled.
+    pub fn signal_external_workflow(
         &self,
         workflow_id: &str,
         run_id: Option<&str>,
         signal_name: &str,
         args: Option<Vec<u8>>,
-    ) -> Result<(), DefaultWorkflowError> {
-        let signal_id = self.next_id();
+    ) -> impl Future<Output = Result<(), DefaultWorkflowError>> + Send + 'static {
         let command = WorkflowCommand::SignalExternalWorkflow(
             crate::commands::SignalExternalWorkflowCommand {
-                signal_id,
+                signal_id: self.next_id(),
                 domain: None, // TODO: support domain
                 workflow_id: workflow_id.to_string(),
                 run_id: run_id.map(|s| s.to_string()),
@@ -469,30 +487,37 @@ impl WorkflowContext {
                 child_workflow_only: false,
             },
         );
-
-        let _ = self.command_sink.submit(command).await?;
-        Ok(())
+        let sink = self.command_sink.clone();
+        async move {
+            let _ = sink.submit(command).await?;
+            Ok(())
+        }
     }
 
     /// Request cancellation of an external workflow
-    pub async fn request_cancel_external_workflow(
+    ///
+    /// The cancellation id is drawn from the deterministic sequence at call time
+    /// (see [`WorkflowContext::sleep`]); the decision is only submitted when the
+    /// returned future is polled.
+    pub fn request_cancel_external_workflow(
         &self,
         workflow_id: &str,
         run_id: Option<&str>,
-    ) -> Result<(), DefaultWorkflowError> {
-        let cancellation_id = self.next_id();
+    ) -> impl Future<Output = Result<(), DefaultWorkflowError>> + Send + 'static {
         let command = WorkflowCommand::RequestCancelExternalWorkflow(
             crate::commands::RequestCancelExternalWorkflowCommand {
-                cancellation_id,
+                cancellation_id: self.next_id(),
                 domain: None, // TODO: support domain
                 workflow_id: workflow_id.to_string(),
                 run_id: run_id.map(|s| s.to_string()),
                 child_workflow_only: false,
             },
         );
-
-        let _ = self.command_sink.submit(command).await?;
-        Ok(())
+        let sink = self.command_sink.clone();
+        async move {
+            let _ = sink.submit(command).await?;
+            Ok(())
+        }
     }
 
     /// Execute a side effect (non-deterministic operation)
@@ -505,78 +530,83 @@ impl WorkflowContext {
     /// ```rust,ignore
     /// let uuid = ctx.side_effect(|| uuid::Uuid::new_v4().to_string()).await;
     /// ```
-    pub async fn side_effect<F, R>(&self, f: F) -> R
+    ///
+    /// The side-effect id is drawn from the deterministic sequence at call time
+    /// (see [`WorkflowContext::sleep`]); `f` only runs — and the marker is only
+    /// recorded — when the returned future is polled.
+    pub fn side_effect<F, R>(&self, f: F) -> impl Future<Output = R> + Send + 'static
     where
-        F: FnOnce() -> R,
-        R: Serialize + serde::de::DeserializeOwned,
+        F: FnOnce() -> R + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         use crate::side_effect_serialization::encode_side_effect_details;
 
         let side_effect_id = self.next_sequence_id();
+        let clock = self.clock.clone();
+        let side_effect_results = self.side_effect_results.clone();
+        let sink = self.command_sink.clone();
+        async move {
+            // Check if we're in replay mode
+            let is_replay = clock.is_replay();
 
-        // Check if we're in replay mode
-        let is_replay = self.clock.is_replay();
-
-        if is_replay {
-            // During replay: retrieve cached result
-            let cache = self.side_effect_results.lock().unwrap();
-            if let Some(encoded_result) = cache.get(&side_effect_id) {
-                // Deserialize result
-                let result: R = match serde_json::from_slice(encoded_result) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        panic!(
-                            "Failed to deserialize side effect result for id={}: {}",
-                            side_effect_id, e
-                        );
-                    }
-                };
-                return result;
-            } else {
-                panic!(
-                    "Side effect id={} not found during replay. This indicates non-deterministic workflow code.",
-                    side_effect_id
-                );
+            if is_replay {
+                // During replay: retrieve cached result
+                let cache = side_effect_results.lock().unwrap();
+                if let Some(encoded_result) = cache.get(&side_effect_id) {
+                    // Deserialize result
+                    let result: R = match serde_json::from_slice(encoded_result) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            panic!(
+                                "Failed to deserialize side effect result for id={}: {}",
+                                side_effect_id, e
+                            );
+                        }
+                    };
+                    return result;
+                } else {
+                    panic!(
+                        "Side effect id={} not found during replay. This indicates non-deterministic workflow code.",
+                        side_effect_id
+                    );
+                }
             }
-        }
 
-        // During execution: run the side effect
-        let result = f();
+            // During execution: run the side effect
+            let result = f();
 
-        // Serialize result
-        let encoded_result = match serde_json::to_vec(&result) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                panic!(
-                    "Failed to serialize side effect result for id={}: {}",
-                    side_effect_id, e
-                );
+            // Serialize result
+            let encoded_result = match serde_json::to_vec(&result) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    panic!(
+                        "Failed to serialize side effect result for id={}: {}",
+                        side_effect_id, e
+                    );
+                }
+            };
+
+            // Encode (side_effect_id, result) for marker
+            let details = encode_side_effect_details(side_effect_id, &encoded_result);
+
+            // Record marker in history
+            let command = RecordMarkerCommand {
+                marker_name: SIDE_EFFECT_MARKER_NAME.to_string(),
+                details,
+                header: None,
+            };
+
+            // Store in cache for potential future use
+            {
+                let mut cache = side_effect_results.lock().unwrap();
+                cache.insert(side_effect_id, encoded_result);
             }
-        };
 
-        // Encode (side_effect_id, result) for marker
-        let details = encode_side_effect_details(side_effect_id, &encoded_result);
+            // Send command to record marker
+            let _ = sink.submit(WorkflowCommand::RecordMarker(command)).await;
 
-        // Record marker in history
-        let command = RecordMarkerCommand {
-            marker_name: SIDE_EFFECT_MARKER_NAME.to_string(),
-            details,
-            header: None,
-        };
-
-        // Store in cache for potential future use
-        {
-            let mut cache = self.side_effect_results.lock().unwrap();
-            cache.insert(side_effect_id, encoded_result);
+            result
         }
-
-        // Send command to record marker
-        let _ = self
-            .command_sink
-            .submit(WorkflowCommand::RecordMarker(command))
-            .await;
-
-        result
     }
 
     /// Execute a mutable side effect (cached side effect with value comparison)
@@ -589,6 +619,11 @@ impl WorkflowContext {
     /// ```rust,ignore
     /// let counter = ctx.mutable_side_effect("counter", || 0u32, None).await;
     /// ```
+    ///
+    /// Unlike [`WorkflowContext::side_effect`], no deterministic sequence number
+    /// is drawn: the marker is keyed by the caller-supplied `id`, so poll-order-
+    /// dependent combinators cannot shift id assignment and this can safely stay
+    /// an `async fn`.
     pub async fn mutable_side_effect<F, R, Eq>(&self, id: &str, f: F, equals: Option<Eq>) -> R
     where
         F: FnOnce() -> R,
@@ -1080,40 +1115,63 @@ impl WorkflowContext {
 
     /// Execute an activity within `session`, pinning it to the session's worker by
     /// scheduling on the resource-specific task list.
-    pub async fn execute_activity_in_session(
+    ///
+    /// Delegates to [`WorkflowContext::execute_activity`], so the activity id is
+    /// drawn from the deterministic sequence at call time (when the session is
+    /// open); a failed session consumes no sequence number.
+    pub fn execute_activity_in_session(
         &self,
         session: &crate::session::SessionInfo,
         activity_type: &str,
         args: Option<Vec<u8>>,
         mut options: ActivityOptions,
-    ) -> Result<Vec<u8>, DefaultWorkflowError> {
-        if session.state != crate::session::SessionState::Open {
-            return Err(WorkflowError::message("session has failed"));
+    ) -> impl Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static {
+        let prepared = if session.state == crate::session::SessionState::Open {
+            options.task_list = session.tasklist.clone();
+            Ok(self.execute_activity(activity_type, args, options))
+        } else {
+            Err(WorkflowError::message("session has failed"))
+        };
+        async move {
+            match prepared {
+                Ok(activity) => activity.await,
+                Err(err) => Err(err),
+            }
         }
-        options.task_list = session.tasklist.clone();
-        self.execute_activity(activity_type, args, options).await
     }
 
     /// Complete a session, releasing the worker's token via the internal completion
     /// activity. A no-op if the session is not open.
-    pub async fn complete_session(&self, session: &crate::session::SessionInfo) {
-        if session.state != crate::session::SessionState::Open {
-            return;
-        }
-        let completion_options = ActivityOptions {
-            task_list: session.tasklist.clone(),
-            schedule_to_start_timeout: Duration::from_secs(3),
-            start_to_close_timeout: Duration::from_secs(3),
-            ..Default::default()
-        };
-        let _ = self
-            .execute_activity(
+    ///
+    /// Delegates to [`WorkflowContext::execute_activity`], so the completion
+    /// activity's id is drawn from the deterministic sequence at call time (when
+    /// the session is open).
+    pub fn complete_session(
+        &self,
+        session: &crate::session::SessionInfo,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let completion = if session.state == crate::session::SessionState::Open {
+            let completion_options = ActivityOptions {
+                task_list: session.tasklist.clone(),
+                schedule_to_start_timeout: Duration::from_secs(3),
+                start_to_close_timeout: Duration::from_secs(3),
+                ..Default::default()
+            };
+            Some(self.execute_activity(
                 crate::session::SESSION_COMPLETION_ACTIVITY,
                 Some(session.session_id.clone().into_bytes()),
                 completion_options,
-            )
-            .await;
-        self.set_current_session(None);
+            ))
+        } else {
+            None
+        };
+        let ctx = self.clone();
+        async move {
+            if let Some(completion) = completion {
+                let _ = completion.await;
+                ctx.set_current_session(None);
+            }
+        }
     }
 
     /// Sleep for a duration (workflow-aware).
