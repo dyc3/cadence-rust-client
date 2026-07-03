@@ -1367,6 +1367,87 @@ mod tests {
     }
 
     #[test]
+    fn test_activity_canceled_stores_cancelled_error() {
+        let mut engine = ReplayEngine::new();
+
+        // Schedule the activity so the state machine and scheduled-event mapping exist.
+        let scheduled = HistoryEvent {
+            event_id: 10,
+            timestamp: 1000010000,
+            event_type: EventType::ActivityTaskScheduled,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
+                Box::new(ActivityTaskScheduledEventAttributes {
+                    activity_id: "activity-cancel".to_string(),
+                    activity_type: Some(ActivityType {
+                        name: "TestActivity".to_string(),
+                    }),
+                    task_list: Some(TaskList {
+                        name: "test-tasks".to_string(),
+                        kind: TaskListKind::Normal,
+                    }),
+                    input: None,
+                    schedule_to_close_timeout_seconds: Some(60),
+                    schedule_to_start_timeout_seconds: Some(30),
+                    start_to_close_timeout_seconds: Some(30),
+                    heartbeat_timeout_seconds: Some(10),
+                    retry_policy: None,
+                    decision_task_completed_event_id: 9,
+                }),
+            )),
+        };
+
+        // The server accepted the cancel request (drives the cancel-requested transition).
+        let cancel_requested = HistoryEvent {
+            event_id: 12,
+            timestamp: 1000012000,
+            event_type: EventType::ActivityTaskCancelRequested,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskCancelRequestedEventAttributes(
+                Box::new(ActivityTaskCancelRequestedEventAttributes {
+                    activity_id: "activity-cancel".to_string(),
+                    decision_task_completed_event_id: 11,
+                }),
+            )),
+        };
+
+        // The terminal ActivityTaskCanceled event carries the cancellation details.
+        let canceled = HistoryEvent {
+            event_id: 13,
+            timestamp: 1000013000,
+            event_type: EventType::ActivityTaskCanceled,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskCanceledEventAttributes(
+                Box::new(ActivityTaskCanceledEventAttributes {
+                    details: Some(vec![9, 8, 7]),
+                    latest_cancel_requested_event_id: 12,
+                    scheduled_event_id: 10,
+                    started_event_id: 11,
+                    identity: "worker-1".to_string(),
+                }),
+            )),
+        };
+
+        engine
+            .replay_history(&[scheduled, cancel_requested, canceled])
+            .unwrap();
+
+        // The awaiting activity future must observe the recorded cancellation
+        // (surfacing as WorkflowError::Cancelled), not a hang or a spurious result.
+        let result = engine.get_activity_result("activity-cancel");
+        assert!(result.is_some());
+        assert!(matches!(result.unwrap(), Err(ActivityError::Cancelled)));
+
+        // Consuming the result (as the sink does when serving the await) yields the
+        // same cancellation.
+        let consumed = engine.consume_activity_result("activity-cancel");
+        assert!(matches!(consumed, Some(Err(ActivityError::Cancelled))));
+    }
+
+    #[test]
     fn test_timer_fired_stores_result() {
         let mut engine = ReplayEngine::new();
 
