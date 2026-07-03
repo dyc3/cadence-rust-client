@@ -3,7 +3,7 @@ use crate::executor::replay::ReplayEngine;
 use crate::local_activity_queue::LocalActivityQueue;
 use crate::registry::Registry;
 use crate::replay_verifier::match_replay_with_history;
-use crate::WorkerOptions;
+use crate::{NonDeterministicWorkflowPolicy, WorkerOptions};
 use crabdance_core::{
     CadenceError, DataConverter, InterceptorChain, InterceptorContext, JsonDataConverter,
     Operation, Outcome, ReplayContext, WorkflowInfo,
@@ -895,6 +895,20 @@ pub struct WorkflowExecution {
     pub workflow_info: WorkflowInfo,
 }
 
+/// A decision that closes or restarts the workflow execution: after emitting
+/// one, the cached engine must not be resumed by a later decision task. Mirrors
+/// Go's terminal decision types (complete / fail / cancel / continue-as-new).
+fn is_terminal_workflow_decision(decision: &Decision) -> bool {
+    use crabdance_proto::shared::DecisionType;
+    matches!(
+        decision.decision_type,
+        DecisionType::CompleteWorkflowExecution
+            | DecisionType::FailWorkflowExecution
+            | DecisionType::CancelWorkflowExecution
+            | DecisionType::ContinueAsNewWorkflowExecution
+    )
+}
+
 impl WorkflowExecutor {
     pub fn new(
         registry: Arc<dyn Registry>,
@@ -1459,8 +1473,11 @@ impl WorkflowExecutor {
             last_event_id,
         };
 
-        self.cache.insert(key, cached);
-
+        // Defer the sticky-cache disposition until the decisions for this task
+        // are known: a terminal decision (complete/fail/cancel/continue-as-new)
+        // or a nondeterminism failure must EVICT the entry so a retried task
+        // replays the full history against a fresh engine, while an ongoing
+        // workflow re-caches its engine for the next sticky decision task.
         let mut engine = engine_arc.lock().unwrap();
 
         // Non-determinism checks for the replayed segment, all grounded in the
@@ -1512,17 +1529,37 @@ impl WorkflowExecutor {
                     "non-determinism detected"
                 );
 
-                // TODO: Apply NonDeterministicWorkflowPolicy based on worker
-                // configuration (BlockWorkflow: fail the decision task instead).
-                // For now, we fail the workflow execution.
-                engine.decisions_helper.fail_workflow_execution(
-                    format!(
-                        "Non-deterministic workflow execution: {}",
-                        non_deterministic_error
-                    ),
-                    "".to_string(),
-                );
-                failed_as_non_deterministic = true;
+                // Apply the worker's configured NonDeterministicWorkflowPolicy
+                // (Go's `nonDeterministicWorkflowPolicy` switch in
+                // `internal_task_handlers.go`).
+                match self.options.non_deterministic_workflow_policy {
+                    NonDeterministicWorkflowPolicy::FailWorkflow => {
+                        // Fail the WORKFLOW EXECUTION: emit a
+                        // FailWorkflowExecution decision that terminates the
+                        // workflow.
+                        engine.decisions_helper.fail_workflow_execution(
+                            format!(
+                                "Non-deterministic workflow execution: {}",
+                                non_deterministic_error
+                            ),
+                            String::new(),
+                        );
+                        failed_as_non_deterministic = true;
+                    }
+                    NonDeterministicWorkflowPolicy::BlockWorkflow => {
+                        // Fail the DECISION TASK, not the workflow: drop the
+                        // engine lock, evict the corrupted sticky entry so the
+                        // server's retry replays the full history against a
+                        // fresh engine, and surface the error. The
+                        // decision-task handler converts it into
+                        // RespondDecisionTaskFailed (cause
+                        // WorkflowWorkerUnhandledFailure) — the workflow
+                        // survives and retries.
+                        drop(engine);
+                        self.cache.remove(&key);
+                        return Err(CadenceError::NonDeterministic(non_deterministic_error));
+                    }
+                }
             }
         }
 
@@ -1539,6 +1576,18 @@ impl WorkflowExecutor {
 
         // Mark decisions as sent to prevent them from being returned again
         engine.decisions_helper.mark_decisions_sent();
+        drop(engine);
+
+        // Sticky-cache disposition: a terminal decision closes or restarts the
+        // execution, so resuming its engine on the next task would be wrong;
+        // evict and let a follow-up task replay from scratch. Non-terminal
+        // tasks re-cache the engine so the next sticky decision task resumes
+        // instead of full-replaying.
+        if decisions.iter().any(is_terminal_workflow_decision) {
+            self.cache.remove(&key);
+        } else {
+            self.cache.insert(key, cached);
+        }
 
         info!(
             decision_count = decisions.len(),
@@ -2556,6 +2605,33 @@ mod tests {
         )
     }
 
+    /// Builds an executor sharing an explicit cache, so a test can assert what
+    /// the sticky cache retains or evicts across decision tasks.
+    fn make_executor_with_cache(
+        registry: Arc<WorkflowRegistry>,
+        options: WorkerOptions,
+        cache: Arc<WorkflowCache>,
+    ) -> WorkflowExecutor {
+        WorkflowExecutor::new(
+            registry,
+            cache,
+            options,
+            "test-list".to_string(),
+            LocalActivityQueue::new(),
+            None,
+        )
+    }
+
+    /// Worker options whose nondeterminism policy fails the workflow execution,
+    /// so a detected divergence surfaces as a `FailWorkflowExecution` decision
+    /// rather than a failed decision task (the `BlockWorkflow` default).
+    fn fail_workflow_options() -> WorkerOptions {
+        WorkerOptions {
+            non_deterministic_workflow_policy: NonDeterministicWorkflowPolicy::FailWorkflow,
+            ..Default::default()
+        }
+    }
+
     fn complete_result(decisions: &[Decision]) -> Option<Vec<u8>> {
         decisions.iter().find_map(|d| match &d.attributes {
             Some(
@@ -2865,7 +2941,10 @@ mod tests {
             decision_started(7, t2),
         ];
 
-        let executor = make_executor(registry, WorkerOptions::default());
+        // Use the FailWorkflow policy so the detected divergence surfaces as a
+        // FailWorkflowExecution decision (BlockWorkflow, the default, is covered
+        // separately and fails the decision task instead).
+        let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("div-wf", "r1", "DivergentWf", events, 3, 7);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
@@ -2953,7 +3032,7 @@ mod tests {
             decision_started(8, t2),
         ];
 
-        let executor = make_executor(registry, WorkerOptions::default());
+        let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("miss-wf", "r1", "NoActivityWf", events, 3, 8);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
@@ -3289,7 +3368,7 @@ mod tests {
             decision_started(7, t2),
         ];
 
-        let executor = make_executor(registry, WorkerOptions::default());
+        let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("rename-wf", "r1", "RenamedWf", events, 3, 7);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
@@ -3324,7 +3403,7 @@ mod tests {
             decision_started(8, t2),
         ];
 
-        let executor = make_executor(registry, WorkerOptions::default());
+        let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("rename-wf2", "r1", "RenamedWf", events, 3, 8);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
@@ -3659,5 +3738,198 @@ mod tests {
         assert!(attrs.memo.is_none());
         assert!(attrs.search_attributes.is_none());
         assert!(attrs.header.is_none());
+    }
+
+    /// Inserts a live (non-terminal) engine into the sticky cache under the
+    /// given key so a test can assert a later task evicts it. The engine is a
+    /// fresh `ReplayEngine`, equivalent to a first-poll state.
+    fn seed_sticky_entry(
+        cache: &WorkflowCache,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> WorkflowExecutionKey {
+        let key = WorkflowExecutionKey {
+            workflow_id: workflow_id.to_string(),
+            run_id: run_id.to_string(),
+        };
+        let info = crabdance_core::WorkflowInfo {
+            workflow_execution: crabdance_core::WorkflowExecution {
+                workflow_id: workflow_id.to_string(),
+                run_id: run_id.to_string(),
+            },
+            workflow_type: crabdance_core::WorkflowType {
+                name: "Seed".to_string(),
+            },
+            task_list: "test-list".to_string(),
+            start_time: chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap(),
+            execution_start_to_close_timeout: Duration::from_secs(60),
+            task_start_to_close_timeout: Duration::from_secs(10),
+            attempt: 0,
+            continued_execution_run_id: None,
+            parent_workflow_execution: None,
+            cron_schedule: None,
+            memo: None,
+            search_attributes: None,
+        };
+        let execution = super::WorkflowExecution {
+            engine: Arc::new(Mutex::new(ReplayEngine::new())),
+            workflow_info: info,
+        };
+        cache.insert(
+            key.clone(),
+            CachedWorkflow {
+                execution: Arc::new(Mutex::new(execution)),
+                last_event_id: 0,
+            },
+        );
+        key
+    }
+
+    /// Builds the standard divergent history: the recorded execution scheduled
+    /// an activity where `DivergentWorkflow` now starts a timer.
+    fn divergent_events() -> Vec<HistoryEvent> {
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        vec![
+            history_started("DivergentWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ]
+    }
+
+    /// A terminal decision (here, normal completion) must evict the sticky cache
+    /// entry so a follow-up task replays from scratch rather than resuming a
+    /// finished engine.
+    #[tokio::test]
+    async fn test_completing_workflow_evicts_sticky_cache() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("NoActivityWf", Box::new(CompletesImmediatelyWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+
+        let t1 = 2_000_000_000_000i64;
+        let events = vec![
+            history_started("NoActivityWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let key = WorkflowExecutionKey {
+            workflow_id: "done-wf".to_string(),
+            run_id: "r1".to_string(),
+        };
+        let task = decision_task("done-wf", "r1", "NoActivityWf", events, 0, 3);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            decisions.iter().any(is_terminal_workflow_decision),
+            "workflow should complete with a terminal decision: {decisions:?}"
+        );
+        assert!(
+            cache.get(&key).is_none(),
+            "a completed workflow must not remain in the sticky cache"
+        );
+    }
+
+    /// An ongoing (non-terminal) workflow is cached so the next sticky decision
+    /// task resumes instead of full-replaying. Contrast with the eviction test.
+    #[tokio::test]
+    async fn test_ongoing_workflow_is_cached_for_sticky_replay() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TwoTimeReads", Box::new(TwoTimeReadsWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+
+        let t1 = 2_000_000_000_000i64;
+        let events = vec![
+            history_started("TwoTimeReads", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let key = WorkflowExecutionKey {
+            workflow_id: "sleep-wf".to_string(),
+            run_id: "r1".to_string(),
+        };
+        let task = decision_task("sleep-wf", "r1", "TwoTimeReads", events, 0, 3);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            !decisions.iter().any(is_terminal_workflow_decision),
+            "sleeping workflow should not emit a terminal decision: {decisions:?}"
+        );
+        assert!(
+            cache.get(&key).is_some(),
+            "an ongoing workflow must be cached for sticky replay"
+        );
+    }
+
+    /// Default `BlockWorkflow` policy: a detected divergence fails the DECISION
+    /// TASK (surfaced as an error the handler turns into
+    /// RespondDecisionTaskFailed) rather than the workflow execution, and evicts
+    /// the corrupted sticky entry so the retry replays cleanly.
+    #[tokio::test]
+    async fn test_block_workflow_policy_fails_decision_task_and_evicts_cache() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("DivergentWf", Box::new(DivergentWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        // Pre-seed a sticky entry so we can prove it is evicted on failure.
+        let key = seed_sticky_entry(&cache, "blk-wf", "r1");
+        assert!(cache.get(&key).is_some(), "precondition: entry seeded");
+
+        // Default options use BlockWorkflow.
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+        let task = decision_task("blk-wf", "r1", "DivergentWf", divergent_events(), 3, 7);
+        let result = executor.execute_decision_task(task).await;
+
+        let err = result.expect_err("BlockWorkflow must fail the decision task, not complete it");
+        assert!(
+            crabdance_core::is_non_deterministic_error(&err),
+            "the decision task must fail with a non-determinism error, got: {err:?}"
+        );
+        assert!(
+            cache.get(&key).is_none(),
+            "the corrupted engine must be evicted on a nondeterminism failure"
+        );
+    }
+
+    /// `FailWorkflow` policy: a detected divergence fails the WORKFLOW EXECUTION
+    /// (a FailWorkflowExecution decision) and evicts the sticky entry.
+    #[tokio::test]
+    async fn test_fail_workflow_policy_fails_workflow_execution_and_evicts_cache() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("DivergentWf", Box::new(DivergentWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let key = seed_sticky_entry(&cache, "fail-wf", "r1");
+        assert!(cache.get(&key).is_some(), "precondition: entry seeded");
+
+        let executor = make_executor_with_cache(registry, fail_workflow_options(), cache.clone());
+        let task = decision_task("fail-wf", "r1", "DivergentWf", divergent_events(), 3, 7);
+        let (decisions, _) = executor
+            .execute_decision_task(task)
+            .await
+            .expect("FailWorkflow must complete the decision task with a fail decision");
+
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
+        assert_eq!(
+            decisions[0].decision_type,
+            crabdance_proto::shared::DecisionType::FailWorkflowExecution,
+            "FailWorkflow must emit a FailWorkflowExecution decision"
+        );
+        let reason = fail_reason(&decisions).expect("the fail decision must carry a reason");
+        assert!(
+            reason.contains("Non-deterministic"),
+            "failure reason should identify non-determinism, got: {reason}"
+        );
+        assert!(
+            cache.get(&key).is_none(),
+            "a terminal fail decision must evict the sticky entry"
+        );
     }
 }
