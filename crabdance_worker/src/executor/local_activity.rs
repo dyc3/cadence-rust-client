@@ -106,17 +106,32 @@ impl LocalActivityExecutor {
                     let _ = task.result_sender.send(Ok(output.clone()));
                     return Ok(output);
                 }
-                Err(err) if !should_retry(&err, &retry_policy, attempt) => {
-                    error!(
-                        activity_type = %task.activity_type,
-                        activity_id = %task.activity_id,
-                        error = %err,
-                        "local activity failed permanently"
-                    );
-                    let _ = task.result_sender.send(Err(err.clone()));
-                    return Err(err);
-                }
                 Err(err) => {
+                    // Decide whether another attempt is warranted and, if so, the
+                    // backoff before it, mirroring Go's `getRetryBackoffWithNowTime`
+                    // (honors `maximum_attempts`, `expiration_interval`, and
+                    // non-retryable error reasons).
+                    let now = SystemTime::now();
+                    let backoff = match get_retry_backoff(
+                        &err,
+                        &retry_policy,
+                        attempt,
+                        now,
+                        task.scheduled_time,
+                    ) {
+                        None => {
+                            error!(
+                                activity_type = %task.activity_type,
+                                activity_id = %task.activity_id,
+                                error = %err,
+                                "local activity failed permanently"
+                            );
+                            let _ = task.result_sender.send(Err(err.clone()));
+                            return Err(err);
+                        }
+                        Some(backoff) => backoff,
+                    };
+
                     warn!(
                         activity_type = %task.activity_type,
                         activity_id = %task.activity_id,
@@ -125,10 +140,9 @@ impl LocalActivityExecutor {
                         "local activity failed, may retry"
                     );
 
-                    // Calculate backoff and check if we have time to retry
-                    let backoff = calculate_backoff(&retry_policy, attempt);
-                    let backoff_deadline = SystemTime::now() + backoff;
-
+                    // The schedule-to-close deadline still bounds the retry: if the
+                    // backoff would push the next attempt past it, surface a timeout.
+                    let backoff_deadline = now + backoff;
                     if backoff_deadline >= deadline {
                         warn!(
                             backoff_ms = backoff.as_millis(),
@@ -328,6 +342,60 @@ fn calculate_backoff(retry_policy: &Option<RetryPolicy>, attempt: i32) -> Durati
     } else {
         backoff
     }
+}
+
+/// Decide whether a failed local activity should be retried and, if so, the
+/// backoff to wait before the next attempt. Returns `None` to stop retrying.
+///
+/// Mirrors Go's `getRetryBackoffWithNowTime`
+/// (`cadence-go-client/internal/internal_task_handlers.go`):
+///
+/// - A policy with both `maximum_attempts == 0` and `expiration_interval == 0`
+///   never retries (Go's `MaximumAttempts == 0 && ExpirationInterval == 0`).
+/// - The maximum-attempts cap and the non-retryable variant/reason checks are
+///   delegated to [`should_retry`].
+/// - When the policy sets an `expiration_interval`, the next backoff'd attempt
+///   must still start before `expireTime` (`scheduled_time + expiration_interval`);
+///   otherwise no further attempt is made. This is Go's `expireTime` check.
+fn get_retry_backoff(
+    error: &ActivityError,
+    retry_policy: &Option<RetryPolicy>,
+    attempt: i32,
+    now: SystemTime,
+    scheduled_time: SystemTime,
+) -> Option<Duration> {
+    let policy = retry_policy.as_ref()?;
+
+    // Go: a policy with neither a maximum-attempts cap nor an expiration window
+    // means "do not retry", rather than "retry forever".
+    if policy.maximum_attempts == 0 && policy.expiration_interval.is_zero() {
+        debug!("retry policy has no maximum_attempts and no expiration_interval; not retrying");
+        return None;
+    }
+
+    // Maximum-attempts cap plus non-retryable variant/reason checks.
+    if !should_retry(error, retry_policy, attempt) {
+        return None;
+    }
+
+    let backoff = calculate_backoff(retry_policy, attempt);
+
+    // Go: the next attempt must still begin before the policy's expiration. When
+    // `expiration_interval` is unset (zero) Go leaves `expireTime` zero and skips
+    // this check entirely.
+    if !policy.expiration_interval.is_zero() {
+        let expire_time = scheduled_time + policy.expiration_interval;
+        let next_schedule_time = now.checked_add(backoff);
+        if next_schedule_time.is_none_or(|next| next > expire_time) {
+            debug!(
+                backoff_ms = backoff.as_millis(),
+                "next attempt would start after expiration_interval; not retrying"
+            );
+            return None;
+        }
+    }
+
+    Some(backoff)
 }
 
 #[cfg(test)]
@@ -741,6 +809,188 @@ mod tests {
         assert_eq!(total_attempts, 3, "Should have made 3 attempts total");
 
         // Close queue to stop executor
+        drop(queue);
+        let _ = tokio::time::timeout(Duration::from_secs(1), executor_handle).await;
+    }
+
+    fn retry_policy_with_expiration(
+        maximum_attempts: i32,
+        expiration_interval: Duration,
+    ) -> RetryPolicy {
+        RetryPolicy {
+            initial_interval: Duration::from_secs(10),
+            backoff_coefficient: 2.0,
+            maximum_interval: Duration::from_secs(100),
+            maximum_attempts,
+            non_retryable_error_types: vec![],
+            expiration_interval,
+        }
+    }
+
+    #[test]
+    fn test_get_retry_backoff_none_policy_never_retries() {
+        let err = ActivityError::retryable("boom");
+        let now = SystemTime::now();
+        assert!(
+            get_retry_backoff(&err, &None, 0, now, now).is_none(),
+            "absent retry policy must not retry"
+        );
+    }
+
+    #[test]
+    fn test_get_retry_backoff_zero_max_and_zero_expiration_no_retry() {
+        // Go: `MaximumAttempts == 0 && ExpirationInterval == 0` => no retry, even
+        // for an otherwise-retryable error. (Previously this was treated as
+        // "retry forever".)
+        let err = ActivityError::retryable("boom");
+        let now = SystemTime::now();
+        let policy = Some(retry_policy_with_expiration(0, Duration::from_secs(0)));
+        assert!(
+            get_retry_backoff(&err, &policy, 0, now, now).is_none(),
+            "maximum_attempts == 0 && expiration_interval == 0 must not retry"
+        );
+    }
+
+    #[test]
+    fn test_get_retry_backoff_zero_max_with_expiration_retries_within_window() {
+        // maximum_attempts == 0 but a non-zero expiration window means "retry
+        // until the window is exhausted".
+        let err = ActivityError::retryable("boom");
+        let scheduled = SystemTime::now();
+        // 60s window, first backoff is 10s starting now == scheduled -> fits.
+        let policy = Some(retry_policy_with_expiration(0, Duration::from_secs(60)));
+        let backoff = get_retry_backoff(&err, &policy, 0, scheduled, scheduled)
+            .expect("first attempt should retry within the expiration window");
+        assert_eq!(backoff, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_get_retry_backoff_stops_when_expiration_exhausted() {
+        // The next attempt's backoff pushes it past `scheduled + expiration`, so
+        // Go's expireTime check stops the retry.
+        let err = ActivityError::retryable("boom");
+        let scheduled = SystemTime::now();
+        // 5s window; first backoff is 10s -> now(=scheduled) + 10s > scheduled + 5s.
+        let policy = Some(retry_policy_with_expiration(0, Duration::from_secs(5)));
+        assert!(
+            get_retry_backoff(&err, &policy, 0, scheduled, scheduled).is_none(),
+            "retry must stop once the next attempt would start after expiration"
+        );
+    }
+
+    #[test]
+    fn test_get_retry_backoff_expiration_measured_from_scheduled_time() {
+        // With time already elapsed since scheduling, less of the window remains.
+        let err = ActivityError::retryable("boom");
+        let scheduled = SystemTime::now();
+        // 30s window, but 25s already elapsed -> only 5s left, 10s backoff won't fit.
+        let now = scheduled + Duration::from_secs(25);
+        let policy = Some(retry_policy_with_expiration(0, Duration::from_secs(30)));
+        assert!(
+            get_retry_backoff(&err, &policy, 0, now, scheduled).is_none(),
+            "elapsed time since scheduling counts against the expiration window"
+        );
+    }
+
+    #[test]
+    fn test_get_retry_backoff_max_attempts_without_expiration_still_retries() {
+        // Regression: a bounded maximum_attempts with no expiration keeps retrying
+        // until the attempt cap is reached.
+        let err = ActivityError::retryable("boom");
+        let now = SystemTime::now();
+        let policy = Some(retry_policy_with_expiration(5, Duration::from_secs(0)));
+        assert!(
+            get_retry_backoff(&err, &policy, 0, now, now).is_some(),
+            "first attempt should retry when attempts remain"
+        );
+        // attempt index 4 is the 5th (last) attempt: no further retry.
+        assert!(
+            get_retry_backoff(&err, &policy, 4, now, now).is_none(),
+            "no retry once the maximum-attempts cap is reached"
+        );
+    }
+
+    #[test]
+    fn test_get_retry_backoff_non_retryable_reason_stops() {
+        // A custom error whose reason is listed as non-retryable is not retried,
+        // even with an open expiration window.
+        let err = ActivityError::custom_with_details("BizFailure", Vec::new());
+        let now = SystemTime::now();
+        let mut policy = retry_policy_with_expiration(0, Duration::from_secs(60));
+        policy.non_retryable_error_types = vec!["BizFailure".to_string()];
+        assert!(
+            get_retry_backoff(&err, &Some(policy), 0, now, now).is_none(),
+            "non-retryable error reason must stop retries regardless of expiration"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_retry_stops_at_expiration_interval() {
+        // An always-failing retryable activity with `maximum_attempts == 0` (no
+        // count cap) but a short `expiration_interval` must stop retrying once the
+        // window is exhausted and surface the original error (not a synthetic
+        // timeout). Without honoring `expiration_interval` this would retry until
+        // the schedule-to-close deadline.
+        let registry = Arc::new(WorkflowRegistry::new());
+        let attempts = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "CustomFailActivity",
+            Box::new(CustomFailActivity {
+                attempts: attempts.clone(),
+                reason: "Transient".to_string(),
+            }),
+        );
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = LocalActivityTask {
+            activity_id: "test-expire".to_string(),
+            activity_type: "CustomFailActivity".to_string(),
+            args: None,
+            options: LocalActivityOptions {
+                schedule_to_close_timeout: Duration::from_secs(10),
+                retry_policy: Some(RetryPolicy {
+                    initial_interval: Duration::from_millis(50),
+                    backoff_coefficient: 2.0,
+                    maximum_interval: Duration::from_secs(1),
+                    maximum_attempts: 0, // unlimited by count; bounded by expiration
+                    non_retryable_error_types: vec![],
+                    expiration_interval: Duration::from_millis(120),
+                }),
+            },
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            result_sender: result_tx,
+        };
+
+        queue.send(task).expect("Failed to send task");
+
+        let executor_handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = executor.run() => {},
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            }
+        });
+
+        let result = result_rx.await.expect("Failed to receive result");
+        // The original error is surfaced, not a schedule-to-close timeout.
+        assert!(
+            matches!(result, Err(ActivityError::Custom { .. })),
+            "expiration cutoff must surface the original error, got {result:?}"
+        );
+
+        // Retries were bounded by the ~120ms expiration window, not the 10s
+        // schedule-to-close deadline. A handful of attempts at most.
+        let total_attempts = attempts.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&total_attempts),
+            "expected retries bounded by expiration_interval, got {total_attempts}"
+        );
+
         drop(queue);
         let _ = tokio::time::timeout(Duration::from_secs(1), executor_handle).await;
     }
