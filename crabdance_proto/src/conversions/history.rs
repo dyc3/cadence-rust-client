@@ -67,6 +67,9 @@ fn pb_attributes_to_api_attributes(
         Attributes::WorkflowExecutionTimedOutEventAttributes(a) => Some(
             ApiAttr::WorkflowExecutionTimedOutEventAttributes(Box::new(a.into())),
         ),
+        Attributes::WorkflowExecutionContinuedAsNewEventAttributes(a) => Some(
+            ApiAttr::WorkflowExecutionContinuedAsNewEventAttributes(Box::new(a.into())),
+        ),
         Attributes::DecisionTaskStartedEventAttributes(a) => Some(
             ApiAttr::DecisionTaskStartedEventAttributes(Box::new(a.into())),
         ),
@@ -332,6 +335,16 @@ impl From<pb::WorkflowExecutionTimedOutEventAttributes>
         };
         api_types::WorkflowExecutionTimedOutEventAttributes {
             timeout_type: Some(timeout_type),
+        }
+    }
+}
+
+impl From<pb::WorkflowExecutionContinuedAsNewEventAttributes>
+    for api_types::WorkflowExecutionContinuedAsNewEventAttributes
+{
+    fn from(pb: pb::WorkflowExecutionContinuedAsNewEventAttributes) -> Self {
+        api_types::WorkflowExecutionContinuedAsNewEventAttributes {
+            new_execution_run_id: pb.new_execution_run_id,
         }
     }
 }
@@ -756,6 +769,9 @@ fn pb_attributes_to_event_type(
         }
         Some(Attributes::WorkflowExecutionTimedOutEventAttributes(_)) => {
             api_types::EventType::WorkflowExecutionTimedOut
+        }
+        Some(Attributes::WorkflowExecutionContinuedAsNewEventAttributes(_)) => {
+            api_types::EventType::WorkflowExecutionContinuedAsNew
         }
         Some(Attributes::DecisionTaskScheduledEventAttributes(_)) => {
             api_types::EventType::DecisionTaskScheduled

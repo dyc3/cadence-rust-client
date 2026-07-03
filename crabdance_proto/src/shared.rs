@@ -112,6 +112,7 @@ pub enum EventType {
     SignalExternalWorkflowExecutionFailed = 28,
     ExternalWorkflowExecutionSignaled = 29,
     UpsertWorkflowSearchAttributes = 30,
+    WorkflowExecutionContinuedAsNew = 31,
     StartChildWorkflowExecutionInitiated = 35,
     ChildWorkflowExecutionStarted = 36,
     ChildWorkflowExecutionCompleted = 37,
@@ -128,6 +129,9 @@ pub enum EventAttributes {
     WorkflowExecutionCompletedEventAttributes(Box<WorkflowExecutionCompletedEventAttributes>),
     WorkflowExecutionFailedEventAttributes(Box<WorkflowExecutionFailedEventAttributes>),
     WorkflowExecutionTimedOutEventAttributes(Box<WorkflowExecutionTimedOutEventAttributes>),
+    WorkflowExecutionContinuedAsNewEventAttributes(
+        Box<WorkflowExecutionContinuedAsNewEventAttributes>,
+    ),
     DecisionTaskScheduledEventAttributes(Box<DecisionTaskScheduledEventAttributes>),
     DecisionTaskStartedEventAttributes(Box<DecisionTaskStartedEventAttributes>),
     DecisionTaskCompletedEventAttributes(Box<DecisionTaskCompletedEventAttributes>),
@@ -245,6 +249,17 @@ pub struct WorkflowExecutionFailedEventAttributes {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionTimedOutEventAttributes {
     pub timeout_type: Option<TimeoutType>,
+}
+
+/// Attributes of a `WorkflowExecutionContinuedAsNew` close event.
+///
+/// The client follows the `new_execution_run_id` when resolving a workflow
+/// result so that continue-as-new / cron / retry chains are transparently
+/// walked to their terminal run. Mirrors Go's
+/// `WorkflowExecutionContinuedAsNewEventAttributes`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowExecutionContinuedAsNewEventAttributes {
+    pub new_execution_run_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

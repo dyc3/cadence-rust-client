@@ -1749,67 +1749,36 @@ impl WorkflowRun for WorkflowRunImpl {
     }
 
     async fn get(&self) -> CadenceResult<Option<Vec<u8>>> {
-        loop {
-            let request = GetWorkflowExecutionHistoryRequest {
-                domain: self.client.domain.clone(),
-                execution: Some(make_proto_execution(
-                    self.workflow_id.clone(),
-                    self.run_id.clone(),
-                )),
-                page_size: 100,
-                next_page_token: None,
-                wait_for_new_event: true,
-                history_event_filter_type: Some(HistoryEventFilterType::CloseEvent),
-                skip_archival: true,
-                query_consistency_level: None,
-            };
+        let client = self.client.clone();
+        let domain = self.client.domain.clone();
+        let workflow_id = self.workflow_id.clone();
 
-            let response = self
-                .client
-                .service
-                .get_workflow_execution_history(request)
-                .await
-                .map_err(|e| CadenceError::Other(e.to_string()))?;
+        resolve_workflow_result(self.run_id.clone(), move |run_id| {
+            let client = client.clone();
+            let domain = domain.clone();
+            let workflow_id = workflow_id.clone();
+            async move {
+                let request = GetWorkflowExecutionHistoryRequest {
+                    domain,
+                    execution: Some(make_proto_execution(workflow_id, run_id)),
+                    page_size: 100,
+                    next_page_token: None,
+                    wait_for_new_event: true,
+                    history_event_filter_type: Some(HistoryEventFilterType::CloseEvent),
+                    skip_archival: true,
+                    query_consistency_level: None,
+                };
 
-            if let Some(history) = response.history {
-                for event in history.events {
-                    match event.event_type {
-                        EventType::WorkflowExecutionCompleted => {
-                            if let Some(
-                                EventAttributes::WorkflowExecutionCompletedEventAttributes(attr),
-                            ) = event.attributes
-                            {
-                                return Ok(attr.result);
-                            }
-                        }
-                        EventType::WorkflowExecutionFailed => {
-                            if let Some(EventAttributes::WorkflowExecutionFailedEventAttributes(
-                                attr,
-                            )) = event.attributes
-                            {
-                                return Err(CadenceError::WorkflowExecutionFailed(
-                                    attr.reason.unwrap_or_default(),
-                                    attr.details.unwrap_or_default(),
-                                ));
-                            }
-                        }
-                        EventType::WorkflowExecutionTimedOut => {
-                            return Err(CadenceError::WorkflowExecutionTimedOut);
-                        }
-                        EventType::WorkflowExecutionCanceled => {
-                            return Err(CadenceError::WorkflowExecutionCancelled);
-                        }
-                        EventType::WorkflowExecutionTerminated => {
-                            return Err(CadenceError::WorkflowExecutionTerminated);
-                        }
-                        _ => {}
-                    }
-                }
+                let response = client
+                    .service
+                    .get_workflow_execution_history(request)
+                    .await
+                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+
+                Ok(response.history)
             }
-
-            // If we are here, we didn't find the close event, but wait_for_new_event returned.
-            // Loop again.
-        }
+        })
+        .await
     }
 
     async fn get_with_timeout(&self, timeout: Duration) -> CadenceResult<Option<Vec<u8>>> {
@@ -1819,6 +1788,103 @@ impl WorkflowRun for WorkflowRunImpl {
             Err(_) => Err(CadenceError::Other(format!(
                 "timed out waiting for workflow result after {timeout:?}"
             ))),
+        }
+    }
+}
+
+/// What inspecting a run's close event tells us about how to resolve the result.
+///
+/// Mirrors the close-event switch in Go's `workflowRunImpl.Get`. Continue-as-new
+/// is surfaced as a follow signal rather than a terminal state so the caller can
+/// walk the chain to its final run.
+enum CloseEventOutcome {
+    /// A terminal close event was found; carries the result (or typed error).
+    Terminal(CadenceResult<Option<Vec<u8>>>),
+    /// The run continued-as-new; follow the chain with this new run id.
+    ContinueAsNew(String),
+    /// No close event in this batch; the caller should keep long-polling the
+    /// same run.
+    Pending,
+}
+
+/// Inspect a fetched close-event history and classify it.
+///
+/// Only close events are expected here (the history is fetched with
+/// `HistoryEventFilterType::CloseEvent`), but we scan defensively and ignore any
+/// non-terminal events.
+fn resolve_close_event(history: Option<History>) -> CloseEventOutcome {
+    let Some(history) = history else {
+        return CloseEventOutcome::Pending;
+    };
+
+    for event in history.events {
+        match event.event_type {
+            EventType::WorkflowExecutionCompleted => {
+                if let Some(EventAttributes::WorkflowExecutionCompletedEventAttributes(attr)) =
+                    event.attributes
+                {
+                    return CloseEventOutcome::Terminal(Ok(attr.result));
+                }
+            }
+            EventType::WorkflowExecutionFailed => {
+                if let Some(EventAttributes::WorkflowExecutionFailedEventAttributes(attr)) =
+                    event.attributes
+                {
+                    return CloseEventOutcome::Terminal(Err(
+                        CadenceError::WorkflowExecutionFailed(
+                            attr.reason.unwrap_or_default(),
+                            attr.details.unwrap_or_default(),
+                        ),
+                    ));
+                }
+            }
+            EventType::WorkflowExecutionTimedOut => {
+                return CloseEventOutcome::Terminal(Err(CadenceError::WorkflowExecutionTimedOut));
+            }
+            EventType::WorkflowExecutionCanceled => {
+                return CloseEventOutcome::Terminal(Err(CadenceError::WorkflowExecutionCancelled));
+            }
+            EventType::WorkflowExecutionTerminated => {
+                return CloseEventOutcome::Terminal(Err(CadenceError::WorkflowExecutionTerminated));
+            }
+            EventType::WorkflowExecutionContinuedAsNew => {
+                if let Some(EventAttributes::WorkflowExecutionContinuedAsNewEventAttributes(attr)) =
+                    event.attributes
+                {
+                    return CloseEventOutcome::ContinueAsNew(attr.new_execution_run_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    CloseEventOutcome::Pending
+}
+
+/// Resolve a workflow's terminal result, following continue-as-new chains.
+///
+/// `fetch` returns the close-event history for a given run id (long-polling in
+/// production). On a `WorkflowExecutionContinuedAsNew` close event the chain is
+/// followed to the new run id until a terminal close event is reached, so the
+/// result (or typed error) is always surfaced from the final run. Mirrors Go's
+/// `workflowRunImpl.Get` / `iterFn` indirection, which keeps the follow logic
+/// unit-testable without a live server.
+async fn resolve_workflow_result<F, Fut>(
+    first_run_id: String,
+    mut fetch: F,
+) -> CadenceResult<Option<Vec<u8>>>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = CadenceResult<Option<History>>>,
+{
+    let mut current_run_id = first_run_id;
+    loop {
+        let history = fetch(current_run_id.clone()).await?;
+        match resolve_close_event(history) {
+            CloseEventOutcome::Terminal(result) => return result,
+            CloseEventOutcome::ContinueAsNew(next_run_id) => current_run_id = next_run_id,
+            // No close event yet: `wait_for_new_event` returned early, keep polling.
+            CloseEventOutcome::Pending => {}
         }
     }
 }
@@ -2257,5 +2323,206 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
+    }
+
+    // ---- WorkflowRun::get continue-as-new following (#52) ----------------
+    //
+    // The client's `get()` holds a concrete gRPC service (there is no service
+    // trait to `mockall`), so the follow logic is exercised through the
+    // `resolve_workflow_result` seam by scripting a per-run-id history chain —
+    // the direct analogue of Go's `iterFn` indirection.
+
+    fn history_of(event: HistoryEvent) -> Option<History> {
+        Some(History {
+            events: vec![event],
+        })
+    }
+
+    fn completed_event(result: &[u8]) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 0,
+            event_type: EventType::WorkflowExecutionCompleted,
+            version: 0,
+            task_id: 0,
+            attributes: Some(EventAttributes::WorkflowExecutionCompletedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::WorkflowExecutionCompletedEventAttributes {
+                        result: Some(result.to_vec()),
+                        decision_task_completed_event_id: 0,
+                    },
+                ),
+            )),
+        }
+    }
+
+    fn failed_event(reason: &str) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 0,
+            event_type: EventType::WorkflowExecutionFailed,
+            version: 0,
+            task_id: 0,
+            attributes: Some(EventAttributes::WorkflowExecutionFailedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::WorkflowExecutionFailedEventAttributes {
+                        reason: Some(reason.to_string()),
+                        details: None,
+                        decision_task_completed_event_id: 0,
+                    },
+                ),
+            )),
+        }
+    }
+
+    fn timed_out_event() -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 0,
+            event_type: EventType::WorkflowExecutionTimedOut,
+            version: 0,
+            task_id: 0,
+            attributes: Some(EventAttributes::WorkflowExecutionTimedOutEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::WorkflowExecutionTimedOutEventAttributes {
+                        timeout_type: None,
+                    },
+                ),
+            )),
+        }
+    }
+
+    fn continued_as_new_event(next_run_id: &str) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 0,
+            event_type: EventType::WorkflowExecutionContinuedAsNew,
+            version: 0,
+            task_id: 0,
+            attributes: Some(
+                EventAttributes::WorkflowExecutionContinuedAsNewEventAttributes(Box::new(
+                    crabdance_proto::shared::WorkflowExecutionContinuedAsNewEventAttributes {
+                        new_execution_run_id: next_run_id.to_string(),
+                    },
+                )),
+            ),
+        }
+    }
+
+    /// Drive `resolve_workflow_result` over a scripted `run_id -> history` chain,
+    /// recording the order of run ids fetched so tests can assert the chain was
+    /// actually walked.
+    async fn resolve_over_chain(
+        first_run_id: &str,
+        chain: HashMap<String, Option<History>>,
+    ) -> (CadenceResult<Option<Vec<u8>>>, Vec<String>) {
+        let visited = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let visited_for_fetch = visited.clone();
+        let result = resolve_workflow_result(first_run_id.to_string(), move |run_id| {
+            visited_for_fetch.borrow_mut().push(run_id.clone());
+            let history = chain
+                .get(&run_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("no scripted history for run id {run_id}"));
+            async move { Ok(history) }
+        })
+        .await;
+        let visited = visited.borrow().clone();
+        (result, visited)
+    }
+
+    #[test]
+    fn test_resolve_close_event_continued_as_new_returns_follow_signal() {
+        match resolve_close_event(history_of(continued_as_new_event("run-2"))) {
+            CloseEventOutcome::ContinueAsNew(next) => assert_eq!(next, "run-2"),
+            _ => panic!("expected ContinueAsNew outcome"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_follows_single_continue_as_new_to_terminal_result() {
+        let mut chain = HashMap::new();
+        chain.insert(
+            "run-1".to_string(),
+            history_of(continued_as_new_event("run-2")),
+        );
+        chain.insert("run-2".to_string(), history_of(completed_event(b"final")));
+
+        let (result, visited) = resolve_over_chain("run-1", chain).await;
+
+        assert_eq!(result.unwrap(), Some(b"final".to_vec()));
+        assert_eq!(visited, vec!["run-1".to_string(), "run-2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_get_follows_multiple_continue_as_new_hops() {
+        let mut chain = HashMap::new();
+        chain.insert(
+            "run-1".to_string(),
+            history_of(continued_as_new_event("run-2")),
+        );
+        chain.insert(
+            "run-2".to_string(),
+            history_of(continued_as_new_event("run-3")),
+        );
+        chain.insert(
+            "run-3".to_string(),
+            history_of(completed_event(b"final-result")),
+        );
+
+        let (result, visited) = resolve_over_chain("run-1", chain).await;
+
+        assert_eq!(result.unwrap(), Some(b"final-result".to_vec()));
+        assert_eq!(
+            visited,
+            vec![
+                "run-1".to_string(),
+                "run-2".to_string(),
+                "run-3".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_surfaces_final_run_failure_not_first() {
+        let mut chain = HashMap::new();
+        chain.insert(
+            "run-1".to_string(),
+            history_of(continued_as_new_event("run-2")),
+        );
+        chain.insert(
+            "run-2".to_string(),
+            history_of(continued_as_new_event("run-3")),
+        );
+        chain.insert(
+            "run-3".to_string(),
+            history_of(failed_event("final-run-boom")),
+        );
+
+        let (result, _visited) = resolve_over_chain("run-1", chain).await;
+
+        match result {
+            Err(CadenceError::WorkflowExecutionFailed(reason, _)) => {
+                assert_eq!(reason, "final-run-boom");
+            }
+            other => panic!("expected failure from final run, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_surfaces_final_run_timeout_after_continue_as_new() {
+        let mut chain = HashMap::new();
+        chain.insert(
+            "run-1".to_string(),
+            history_of(continued_as_new_event("run-2")),
+        );
+        chain.insert("run-2".to_string(), history_of(timed_out_event()));
+
+        let (result, _visited) = resolve_over_chain("run-1", chain).await;
+
+        assert!(matches!(
+            result,
+            Err(CadenceError::WorkflowExecutionTimedOut)
+        ));
     }
 }
