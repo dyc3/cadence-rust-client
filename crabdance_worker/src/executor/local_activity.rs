@@ -271,7 +271,8 @@ fn should_retry(error: &ActivityError, retry_policy: &Option<RetryPolicy>, attem
         }
         ActivityError::ExecutionFailed(_)
         | ActivityError::Panic(_)
-        | ActivityError::Application(_) => {
+        | ActivityError::Application(_)
+        | ActivityError::Custom { .. } => {
             // TODO: Check against non_retryable_error_types in policy
             debug!("execution error, will retry");
             true

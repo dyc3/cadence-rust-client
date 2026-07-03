@@ -3,21 +3,24 @@ use crate::executor::replay::ReplayEngine;
 use crate::local_activity_queue::LocalActivityQueue;
 use crate::registry::Registry;
 use crate::replay_verifier::match_replay_with_history;
-use crate::WorkerOptions;
+use crate::{NonDeterministicWorkflowPolicy, WorkerOptions};
 use crabdance_core::{
     CadenceError, DataConverter, InterceptorChain, InterceptorContext, JsonDataConverter,
     Operation, Outcome, ReplayContext, WorkflowInfo,
 };
 use crabdance_proto::shared::{
-    ActivityType, ContinueAsNewWorkflowExecutionDecisionAttributes, Decision,
+    ActivityType, ContinueAsNewWorkflowExecutionDecisionAttributes, Decision, Memo,
     RequestCancelExternalWorkflowExecutionDecisionAttributes,
-    ScheduleActivityTaskDecisionAttributes, SignalExternalWorkflowExecutionDecisionAttributes,
+    ScheduleActivityTaskDecisionAttributes, SearchAttributes,
+    SignalExternalWorkflowExecutionDecisionAttributes,
     StartChildWorkflowExecutionDecisionAttributes, StartTimerDecisionAttributes, TaskList,
     TaskListKind, WorkflowType,
 };
 use crabdance_proto::workflow_service::PollForDecisionTaskResponse;
 use crabdance_proto::{QueryResultType, WorkflowQueryResult};
-use crabdance_workflow::commands::WorkflowCommand;
+use crabdance_workflow::commands::{
+    ContinueAsNewWorkflowCommand, StartChildWorkflowCommand, WorkflowCommand,
+};
 use crabdance_workflow::context::{CommandSink, WorkflowContext};
 use crabdance_workflow::dispatcher::{WorkflowDispatcher, WorkflowTask};
 use std::sync::atomic::AtomicU64;
@@ -29,6 +32,7 @@ use crabdance_workflow::future::{
 };
 use crabdance_workflow::state_machine::{
     ActivityDecisionStateMachine, ChildWorkflowDecisionStateMachine, DecisionId,
+    RequestCancelExternalWorkflowDecisionStateMachine, SignalExternalWorkflowDecisionStateMachine,
     StateMachineDecisionType, TimerDecisionStateMachine,
 };
 use std::collections::HashMap;
@@ -70,6 +74,12 @@ fn activity_error_to_failure_info(error: &crate::registry::ActivityError) -> Act
             failure_type: ActivityFailureType::Application,
             message: err.to_string(),
             details: None,
+            retryable: false,
+        },
+        ActivityError::Custom { reason, details } => ActivityFailureInfo {
+            failure_type: ActivityFailureType::Application,
+            message: reason.clone(),
+            details: (!details.is_empty()).then(|| details.clone()),
             retryable: false,
         },
         ActivityError::RetryableWithDelay(err, _delay) => ActivityFailureInfo {
@@ -201,6 +211,148 @@ fn note_divergence_if_replaying(
     }
 }
 
+/// Map the authoring-crate workflow-ID-reuse policy onto its wire enum.
+fn convert_workflow_id_reuse_policy(
+    policy: crabdance_core::WorkflowIdReusePolicy,
+) -> crabdance_proto::shared::WorkflowIdReusePolicy {
+    use crabdance_core::WorkflowIdReusePolicy as Core;
+    use crabdance_proto::shared::WorkflowIdReusePolicy as Wire;
+    match policy {
+        Core::AllowDuplicateFailedOnly => Wire::AllowDuplicateFailedOnly,
+        Core::AllowDuplicate => Wire::AllowDuplicate,
+        Core::RejectDuplicate => Wire::RejectDuplicate,
+        Core::TerminateIfRunning => Wire::TerminateIfRunning,
+    }
+}
+
+/// Map the authoring-crate parent-close policy onto its wire enum.
+fn convert_parent_close_policy(
+    policy: crabdance_core::ParentClosePolicy,
+) -> crabdance_proto::shared::ParentClosePolicy {
+    use crabdance_core::ParentClosePolicy as Core;
+    use crabdance_proto::shared::ParentClosePolicy as Wire;
+    match policy {
+        Core::Terminate => Wire::Terminate,
+        Core::RequestCancel => Wire::RequestCancel,
+        Core::Abandon => Wire::Abandon,
+    }
+}
+
+/// Build a wire `Memo` from an iterator of key/value payload pairs, returning
+/// `None` when there are no fields so the common path leaves the memo unset.
+fn memo_from_pairs<I>(pairs: Option<I>) -> Option<Memo>
+where
+    I: IntoIterator<Item = (String, Vec<u8>)>,
+{
+    let fields: HashMap<String, Vec<u8>> = pairs?.into_iter().collect();
+    if fields.is_empty() {
+        None
+    } else {
+        Some(Memo { fields })
+    }
+}
+
+/// Build wire `SearchAttributes` from an iterator of key/value payload pairs,
+/// returning `None` when there are no fields.
+fn search_attributes_from_pairs<I>(pairs: Option<I>) -> Option<SearchAttributes>
+where
+    I: IntoIterator<Item = (String, Vec<u8>)>,
+{
+    let indexed_fields: HashMap<String, Vec<u8>> = pairs?.into_iter().collect();
+    if indexed_fields.is_empty() {
+        None
+    } else {
+        Some(SearchAttributes { indexed_fields })
+    }
+}
+
+/// Map the authoring-crate retry policy onto its wire representation.
+fn convert_retry_policy(
+    policy: crabdance_core::RetryPolicy,
+) -> crabdance_proto::shared::RetryPolicy {
+    crabdance_proto::shared::RetryPolicy {
+        initial_interval_in_seconds: policy.initial_interval.as_secs() as i32,
+        backoff_coefficient: policy.backoff_coefficient,
+        maximum_interval_in_seconds: policy.maximum_interval.as_secs() as i32,
+        maximum_attempts: policy.maximum_attempts,
+        non_retryable_error_types: policy.non_retryable_error_types,
+        expiration_interval_in_seconds: policy.expiration_interval.as_secs() as i32,
+    }
+}
+
+/// Build the wire attributes for a `StartChildWorkflowExecution` decision,
+/// threading every option the authoring API accepts (parent-close and
+/// workflow-ID-reuse policies, memo, search attributes) plus the outbound
+/// propagation `header` onto the decision.
+fn build_start_child_workflow_attrs(
+    cmd: &StartChildWorkflowCommand,
+    header: Option<crabdance_proto::shared::Header>,
+) -> StartChildWorkflowExecutionDecisionAttributes {
+    StartChildWorkflowExecutionDecisionAttributes {
+        domain: cmd.options.domain.clone().unwrap_or_default(),
+        workflow_id: cmd.workflow_id.clone(),
+        workflow_type: Some(WorkflowType {
+            name: cmd.workflow_type.clone(),
+        }),
+        task_list: Some(TaskList {
+            name: cmd.options.task_list.clone().unwrap_or_default(),
+            kind: TaskListKind::Normal,
+        }),
+        input: cmd.args.clone(),
+        execution_start_to_close_timeout_seconds: Some(
+            cmd.options.execution_start_to_close_timeout.as_secs() as i32,
+        ),
+        task_start_to_close_timeout_seconds: Some(
+            cmd.options.task_start_to_close_timeout.as_secs() as i32,
+        ),
+        retry_policy: cmd.options.retry_policy.clone().map(convert_retry_policy),
+        cron_schedule: cmd.options.cron_schedule.clone(),
+        header,
+        memo: memo_from_pairs(cmd.options.memo.clone()),
+        search_attributes: search_attributes_from_pairs(cmd.options.search_attributes.clone()),
+        workflow_id_reuse_policy: Some(convert_workflow_id_reuse_policy(
+            cmd.options.workflow_id_reuse_policy,
+        )),
+        parent_close_policy: Some(convert_parent_close_policy(cmd.options.parent_close_policy)),
+        control: None,
+        decision_task_completed_event_id: 0,
+    }
+}
+
+/// Build the wire attributes for a `ContinueAsNewWorkflowExecution` decision,
+/// threading the memo and search attributes from the continue-as-new options
+/// plus the outbound propagation `header` onto the decision.
+fn build_continue_as_new_attrs(
+    cmd: ContinueAsNewWorkflowCommand,
+    header: Option<crabdance_proto::shared::Header>,
+) -> ContinueAsNewWorkflowExecutionDecisionAttributes {
+    ContinueAsNewWorkflowExecutionDecisionAttributes {
+        workflow_type: Some(WorkflowType {
+            name: cmd.workflow_type,
+        }),
+        task_list: Some(TaskList {
+            name: cmd.options.task_list,
+            kind: TaskListKind::Normal,
+        }),
+        input: cmd.input,
+        execution_start_to_close_timeout_seconds: Some(
+            cmd.options.execution_start_to_close_timeout.as_secs() as i32,
+        ),
+        task_start_to_close_timeout_seconds: Some(
+            cmd.options.task_start_to_close_timeout.as_secs() as i32,
+        ),
+        backoff_start_interval_in_seconds: None,
+        retry_policy: cmd.options.retry_policy.map(convert_retry_policy),
+        initiator: None,
+        failure_details: None,
+        last_completion_result: None,
+        cron_schedule: cmd.options.cron_schedule,
+        header,
+        memo: memo_from_pairs(cmd.options.memo),
+        search_attributes: search_attributes_from_pairs(cmd.options.search_attributes),
+    }
+}
+
 impl CommandSink for ReplayCommandSink {
     fn submit(
         &self,
@@ -294,6 +446,12 @@ impl CommandSink for ReplayCommandSink {
                         debug!(activity_id = %cmd.activity_id, "activity completed immediately from history");
                         return match result {
                             Ok(data) => Ok(data),
+                            // A cancelled activity (recorded ActivityTaskCanceled) resolves
+                            // as WorkflowError::Cancelled, so a CancellableActivity future
+                            // observes cancellation rather than a generic failure.
+                            Err(crate::registry::ActivityError::Cancelled) => {
+                                Err(WorkflowError::Cancelled)
+                            }
                             Err(e) => Err(WorkflowError::ActivityFailed(
                                 activity_error_to_failure_info(&e),
                             )),
@@ -343,18 +501,24 @@ impl CommandSink for ReplayCommandSink {
                     };
 
                     // Claim the pre-initiated state machine (see the activity arm),
-                    // then check if the timer already fired.
-                    let already_fired = {
+                    // then check whether the timer already resolved in history.
+                    let recorded_result = {
                         let mut engine_lock = engine.lock().unwrap();
                         engine_lock.claim_replay_decision(
                             &DecisionId::new(StateMachineDecisionType::Timer, &cmd.timer_id),
                             &decision_proto,
                         );
-                        engine_lock.consume_timer_result(&cmd.timer_id).is_some()
+                        engine_lock.consume_timer_result(&cmd.timer_id)
                     };
 
-                    if already_fired {
-                        return Ok(Vec::new());
+                    if let Some(result) = recorded_result {
+                        // A recorded `TimerFired` resolves the timer as fired; a recorded
+                        // `TimerCanceled` (stored as an error) resolves it as cancelled so
+                        // the `CancellableTimer` future observes the cancellation.
+                        return match result {
+                            Ok(_) => Ok(Vec::new()),
+                            Err(_) => Err(WorkflowError::Cancelled),
+                        };
                     }
 
                     // Try to add decision - if it already exists (from replay), add_decision returns false
@@ -388,44 +552,23 @@ impl CommandSink for ReplayCommandSink {
                     }
                     return Ok(Vec::new());
                 }
+                WorkflowCommand::RequestCancelActivity(cmd) => {
+                    // Mirror the CancelTimer arm: drive the activity decision state
+                    // machine's cancel transition. From `Initiated` this reaches
+                    // `CanceledAfterInitiated`, whose `get_decision` emits
+                    // `RequestCancelActivityTask`. Cancelling a machine that already
+                    // reached a terminal state during replay (its `ActivityTaskCanceled`
+                    // is in history) is a no-op, so a cancel already recorded in history is
+                    // never re-emitted.
+                    let mut engine_lock = engine.lock().unwrap();
+                    let id = DecisionId::new(StateMachineDecisionType::Activity, cmd.activity_id);
+                    if let Some(decision) = engine_lock.decisions_helper.get_decision(&id) {
+                        decision.cancel();
+                    }
+                    return Ok(Vec::new());
+                }
                 WorkflowCommand::StartChildWorkflow(cmd) => {
-                    let attrs = StartChildWorkflowExecutionDecisionAttributes {
-                        domain: cmd.options.domain.unwrap_or_default(),
-                        workflow_id: cmd.workflow_id.clone(),
-                        workflow_type: Some(crabdance_proto::shared::WorkflowType {
-                            name: cmd.workflow_type,
-                        }),
-                        task_list: Some(TaskList {
-                            name: cmd.options.task_list.unwrap_or_default(),
-                            kind: TaskListKind::Normal,
-                        }),
-                        input: cmd.args,
-                        execution_start_to_close_timeout_seconds: Some(
-                            cmd.options.execution_start_to_close_timeout.as_secs() as i32,
-                        ),
-                        task_start_to_close_timeout_seconds: Some(
-                            cmd.options.task_start_to_close_timeout.as_secs() as i32,
-                        ),
-                        retry_policy: cmd.options.retry_policy.map(|p| {
-                            crabdance_proto::shared::RetryPolicy {
-                                initial_interval_in_seconds: p.initial_interval.as_secs() as i32,
-                                backoff_coefficient: p.backoff_coefficient,
-                                maximum_interval_in_seconds: p.maximum_interval.as_secs() as i32,
-                                maximum_attempts: p.maximum_attempts,
-                                non_retryable_error_types: p.non_retryable_error_types,
-                                expiration_interval_in_seconds: p.expiration_interval.as_secs()
-                                    as i32,
-                            }
-                        }),
-                        cron_schedule: cmd.options.cron_schedule,
-                        header: outbound_header.clone(),
-                        memo: None,
-                        search_attributes: None,
-                        workflow_id_reuse_policy: None,
-                        parent_close_policy: None,
-                        control: None,
-                        decision_task_completed_event_id: 0,
-                    };
+                    let attrs = build_start_child_workflow_attrs(&cmd, outbound_header.clone());
 
                     let decision_proto = Decision {
                         decision_type:
@@ -486,41 +629,7 @@ impl CommandSink for ReplayCommandSink {
                 WorkflowCommand::ContinueAsNewWorkflow(cmd) => {
                     let mut engine_lock = engine.lock().unwrap();
 
-                    let attrs = ContinueAsNewWorkflowExecutionDecisionAttributes {
-                        workflow_type: Some(WorkflowType {
-                            name: cmd.workflow_type,
-                        }),
-                        task_list: Some(TaskList {
-                            name: cmd.options.task_list,
-                            kind: TaskListKind::Normal,
-                        }),
-                        input: cmd.input,
-                        execution_start_to_close_timeout_seconds: Some(
-                            cmd.options.execution_start_to_close_timeout.as_secs() as i32,
-                        ),
-                        task_start_to_close_timeout_seconds: Some(
-                            cmd.options.task_start_to_close_timeout.as_secs() as i32,
-                        ),
-                        backoff_start_interval_in_seconds: None,
-                        retry_policy: cmd.options.retry_policy.map(|p| {
-                            crabdance_proto::shared::RetryPolicy {
-                                initial_interval_in_seconds: p.initial_interval.as_secs() as i32,
-                                backoff_coefficient: p.backoff_coefficient,
-                                maximum_interval_in_seconds: p.maximum_interval.as_secs() as i32,
-                                maximum_attempts: p.maximum_attempts,
-                                non_retryable_error_types: p.non_retryable_error_types,
-                                expiration_interval_in_seconds: p.expiration_interval.as_secs()
-                                    as i32,
-                            }
-                        }),
-                        initiator: None,
-                        failure_details: None,
-                        last_completion_result: None,
-                        cron_schedule: cmd.options.cron_schedule,
-                        header: None,
-                        memo: None,
-                        search_attributes: None,
-                    };
+                    let attrs = build_continue_as_new_attrs(cmd, outbound_header);
 
                     engine_lock
                         .decisions_helper
@@ -529,19 +638,6 @@ impl CommandSink for ReplayCommandSink {
                     return Ok(Vec::new());
                 }
                 WorkflowCommand::SignalExternalWorkflow(cmd) => {
-                    let mut engine_lock = engine.lock().unwrap();
-
-                    if let Some(result) =
-                        engine_lock.consume_signal_external_workflow_result(&cmd.signal_id)
-                    {
-                        return match result {
-                            Ok(_) => Ok(Vec::new()),
-                            Err(e) => Err(WorkflowError::ActivityFailed(
-                                activity_error_to_failure_info(&e),
-                            )),
-                        };
-                    }
-
                     let attrs = SignalExternalWorkflowExecutionDecisionAttributes {
                         domain: cmd.domain.unwrap_or_default(),
                         workflow_execution: Some(crabdance_proto::shared::WorkflowExecution {
@@ -554,20 +650,31 @@ impl CommandSink for ReplayCommandSink {
                         child_workflow_only: cmd.child_workflow_only,
                     };
 
-                    engine_lock
-                        .decisions_helper
-                        .signal_external_workflow_execution(cmd.signal_id, attrs);
-                    drop(engine_lock);
-                    // Don't return pending yet, wait for completion?
-                    // Cadence semantics: signal returns Future that completes when signal is *accepted* by external workflow (or at least sent).
-                    // So we treat it like an activity/timer.
-                }
-                WorkflowCommand::RequestCancelExternalWorkflow(cmd) => {
-                    let mut engine_lock = engine.lock().unwrap();
+                    let decision_proto = Decision {
+                        decision_type:
+                            crabdance_proto::shared::DecisionType::SignalExternalWorkflowExecution,
+                        attributes: Some(
+                            crabdance_proto::shared::DecisionAttributes::SignalExternalWorkflowExecutionDecisionAttributes(
+                                Box::new(attrs.clone()),
+                            ),
+                        ),
+                    };
 
-                    if let Some(result) = engine_lock
-                        .consume_request_cancel_external_workflow_result(&cmd.cancellation_id)
-                    {
+                    // Claim the pre-initiated state machine (see the activity arm),
+                    // then check if the signal already completed in history.
+                    let already_completed = {
+                        let mut engine_lock = engine.lock().unwrap();
+                        engine_lock.claim_replay_decision(
+                            &DecisionId::new(
+                                StateMachineDecisionType::ExternalWorkflowSignal,
+                                &cmd.signal_id,
+                            ),
+                            &decision_proto,
+                        );
+                        engine_lock.consume_signal_external_workflow_result(&cmd.signal_id)
+                    };
+
+                    if let Some(result) = already_completed {
                         return match result {
                             Ok(_) => Ok(Vec::new()),
                             Err(e) => Err(WorkflowError::ActivityFailed(
@@ -576,6 +683,27 @@ impl CommandSink for ReplayCommandSink {
                         };
                     }
 
+                    // Try to add decision - if it already exists (from replay), add_decision returns false
+                    let decision = Box::new(SignalExternalWorkflowDecisionStateMachine::new(
+                        cmd.signal_id.clone(),
+                        attrs,
+                    ));
+
+                    {
+                        let mut engine_lock = engine.lock().unwrap();
+                        let added = engine_lock.decisions_helper.add_decision(decision);
+                        note_divergence_if_replaying(
+                            &mut engine_lock,
+                            added,
+                            StateMachineDecisionType::ExternalWorkflowSignal,
+                            &cmd.signal_id,
+                        );
+                    }
+                    // Cadence semantics: signal returns a Future that completes when the
+                    // signal is accepted by the external workflow, observed on a later
+                    // decision task. Block until then (fall through to pending below).
+                }
+                WorkflowCommand::RequestCancelExternalWorkflow(cmd) => {
                     let attrs = RequestCancelExternalWorkflowExecutionDecisionAttributes {
                         domain: cmd.domain.unwrap_or_default(),
                         workflow_execution: Some(crabdance_proto::shared::WorkflowExecution {
@@ -586,10 +714,59 @@ impl CommandSink for ReplayCommandSink {
                         child_workflow_only: cmd.child_workflow_only,
                     };
 
-                    engine_lock
-                        .decisions_helper
-                        .request_cancel_external_workflow_execution(cmd.cancellation_id, attrs);
-                    drop(engine_lock);
+                    let decision_proto = Decision {
+                        decision_type:
+                            crabdance_proto::shared::DecisionType::RequestCancelExternalWorkflowExecution,
+                        attributes: Some(
+                            crabdance_proto::shared::DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
+                                Box::new(attrs.clone()),
+                            ),
+                        ),
+                    };
+
+                    // Claim the pre-initiated state machine (see the activity arm),
+                    // then check if the cancel request already completed in history.
+                    let already_completed = {
+                        let mut engine_lock = engine.lock().unwrap();
+                        engine_lock.claim_replay_decision(
+                            &DecisionId::new(
+                                StateMachineDecisionType::ExternalWorkflowCancellation,
+                                &cmd.cancellation_id,
+                            ),
+                            &decision_proto,
+                        );
+                        engine_lock
+                            .consume_request_cancel_external_workflow_result(&cmd.cancellation_id)
+                    };
+
+                    if let Some(result) = already_completed {
+                        return match result {
+                            Ok(_) => Ok(Vec::new()),
+                            Err(e) => Err(WorkflowError::ActivityFailed(
+                                activity_error_to_failure_info(&e),
+                            )),
+                        };
+                    }
+
+                    // Try to add decision - if it already exists (from replay), add_decision returns false
+                    let decision =
+                        Box::new(RequestCancelExternalWorkflowDecisionStateMachine::new(
+                            cmd.cancellation_id.clone(),
+                            attrs,
+                        ));
+
+                    {
+                        let mut engine_lock = engine.lock().unwrap();
+                        let added = engine_lock.decisions_helper.add_decision(decision);
+                        note_divergence_if_replaying(
+                            &mut engine_lock,
+                            added,
+                            StateMachineDecisionType::ExternalWorkflowCancellation,
+                            &cmd.cancellation_id,
+                        );
+                    }
+                    // Fall through to pending below until the cancel is observed on a
+                    // later decision task.
                 }
                 WorkflowCommand::ScheduleLocalActivity(cmd) => {
                     debug!(activity_id = %cmd.activity_id, "scheduling local activity");
@@ -743,6 +920,20 @@ pub struct WorkflowExecutor {
 pub struct WorkflowExecution {
     pub engine: Arc<Mutex<ReplayEngine>>,
     pub workflow_info: WorkflowInfo,
+}
+
+/// A decision that closes or restarts the workflow execution: after emitting
+/// one, the cached engine must not be resumed by a later decision task. Mirrors
+/// Go's terminal decision types (complete / fail / cancel / continue-as-new).
+fn is_terminal_workflow_decision(decision: &Decision) -> bool {
+    use crabdance_proto::shared::DecisionType;
+    matches!(
+        decision.decision_type,
+        DecisionType::CompleteWorkflowExecution
+            | DecisionType::FailWorkflowExecution
+            | DecisionType::CancelWorkflowExecution
+            | DecisionType::ContinueAsNewWorkflowExecution
+    )
 }
 
 impl WorkflowExecutor {
@@ -1094,22 +1285,37 @@ impl WorkflowExecutor {
                                         &self.task_list,
                                     );
                                 }
+                                // Encode the terminal error into the Go-compatible
+                                // (reason, details) pair so peers reconstruct the
+                                // right typed error from this FailWorkflowExecution.
+                                let (reason, details) =
+                                    crate::error_encoding_bridge::workflow_failure_reason_details(
+                                        &e,
+                                    );
                                 engine
                                     .decisions_helper
-                                    .fail_workflow_execution(e.to_string(), "".to_string());
+                                    .fail_workflow_execution(reason, details);
                             }
                         }
                     } else {
                         error!("failed to downcast workflow result");
+                        let (reason, details) =
+                            crate::error_encoding_bridge::workflow_failure_reason_details(
+                                &WorkflowError::message("Type error"),
+                            );
                         engine
                             .decisions_helper
-                            .fail_workflow_execution("Type error".to_string(), "".to_string());
+                            .fail_workflow_execution(reason, details);
                     }
                 } else {
                     error!("root task result not found");
+                    let (reason, details) =
+                        crate::error_encoding_bridge::workflow_failure_reason_details(
+                            &WorkflowError::message("Missing result"),
+                        );
                     engine
                         .decisions_helper
-                        .fail_workflow_execution("Missing result".to_string(), "".to_string());
+                        .fail_workflow_execution(reason, details);
                 }
                 break; // Exit loop - workflow is done
             }
@@ -1309,8 +1515,11 @@ impl WorkflowExecutor {
             last_event_id,
         };
 
-        self.cache.insert(key, cached);
-
+        // Defer the sticky-cache disposition until the decisions for this task
+        // are known: a terminal decision (complete/fail/cancel/continue-as-new)
+        // or a nondeterminism failure must EVICT the entry so a retried task
+        // replays the full history against a fresh engine, while an ongoing
+        // workflow re-caches its engine for the next sticky decision task.
         let mut engine = engine_arc.lock().unwrap();
 
         // Non-determinism checks for the replayed segment, all grounded in the
@@ -1362,17 +1571,40 @@ impl WorkflowExecutor {
                     "non-determinism detected"
                 );
 
-                // TODO: Apply NonDeterministicWorkflowPolicy based on worker
-                // configuration (BlockWorkflow: fail the decision task instead).
-                // For now, we fail the workflow execution.
-                engine.decisions_helper.fail_workflow_execution(
-                    format!(
-                        "Non-deterministic workflow execution: {}",
-                        non_deterministic_error
-                    ),
-                    "".to_string(),
-                );
-                failed_as_non_deterministic = true;
+                // Apply the worker's configured NonDeterministicWorkflowPolicy
+                // (Go's `nonDeterministicWorkflowPolicy` switch in
+                // `internal_task_handlers.go`).
+                match self.options.non_deterministic_workflow_policy {
+                    NonDeterministicWorkflowPolicy::FailWorkflow => {
+                        // Fail the WORKFLOW EXECUTION: emit a
+                        // FailWorkflowExecution decision that terminates the
+                        // workflow. The descriptive reason stays a custom
+                        // reason (no `cadenceInternal:` prefix), so the text
+                        // is preserved rather than collapsed into a generic
+                        // failure.
+                        engine.decisions_helper.fail_workflow_execution(
+                            format!(
+                                "Non-deterministic workflow execution: {}",
+                                non_deterministic_error
+                            ),
+                            Vec::new(),
+                        );
+                        failed_as_non_deterministic = true;
+                    }
+                    NonDeterministicWorkflowPolicy::BlockWorkflow => {
+                        // Fail the DECISION TASK, not the workflow: drop the
+                        // engine lock, evict the corrupted sticky entry so the
+                        // server's retry replays the full history against a
+                        // fresh engine, and surface the error. The
+                        // decision-task handler converts it into
+                        // RespondDecisionTaskFailed (cause
+                        // WorkflowWorkerUnhandledFailure) — the workflow
+                        // survives and retries.
+                        drop(engine);
+                        self.cache.remove(&key);
+                        return Err(CadenceError::NonDeterministic(non_deterministic_error));
+                    }
+                }
             }
         }
 
@@ -1389,6 +1621,18 @@ impl WorkflowExecutor {
 
         // Mark decisions as sent to prevent them from being returned again
         engine.decisions_helper.mark_decisions_sent();
+        drop(engine);
+
+        // Sticky-cache disposition: a terminal decision closes or restarts the
+        // execution, so resuming its engine on the next task would be wrong;
+        // evict and let a follow-up task replay from scratch. Non-terminal
+        // tasks re-cache the engine so the next sticky decision task resumes
+        // instead of full-replaying.
+        if decisions.iter().any(is_terminal_workflow_decision) {
+            self.cache.remove(&key);
+        } else {
+            self.cache.insert(key, cached);
+        }
 
         info!(
             decision_count = decisions.len(),
@@ -2277,6 +2521,29 @@ mod tests {
         }
     }
 
+    fn timer_canceled(
+        event_id: i64,
+        started_event_id: i64,
+        timer_id: &str,
+        ts: i64,
+    ) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::TimerCanceled,
+            attributes: Some(EventAttributes::TimerCanceledEventAttributes(Box::new(
+                crabdance_proto::shared::TimerCanceledEventAttributes {
+                    timer_id: timer_id.to_string(),
+                    started_event_id,
+                    decision_task_completed_event_id: event_id - 1,
+                    identity: "test-worker".to_string(),
+                },
+            ))),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
     fn activity_scheduled(
         event_id: i64,
         activity_id: &str,
@@ -2381,6 +2648,33 @@ mod tests {
             LocalActivityQueue::new(),
             None,
         )
+    }
+
+    /// Builds an executor sharing an explicit cache, so a test can assert what
+    /// the sticky cache retains or evicts across decision tasks.
+    fn make_executor_with_cache(
+        registry: Arc<WorkflowRegistry>,
+        options: WorkerOptions,
+        cache: Arc<WorkflowCache>,
+    ) -> WorkflowExecutor {
+        WorkflowExecutor::new(
+            registry,
+            cache,
+            options,
+            "test-list".to_string(),
+            LocalActivityQueue::new(),
+            None,
+        )
+    }
+
+    /// Worker options whose nondeterminism policy fails the workflow execution,
+    /// so a detected divergence surfaces as a `FailWorkflowExecution` decision
+    /// rather than a failed decision task (the `BlockWorkflow` default).
+    fn fail_workflow_options() -> WorkerOptions {
+        WorkerOptions {
+            non_deterministic_workflow_policy: NonDeterministicWorkflowPolicy::FailWorkflow,
+            ..Default::default()
+        }
     }
 
     fn complete_result(decisions: &[Decision]) -> Option<Vec<u8>> {
@@ -2692,7 +2986,10 @@ mod tests {
             decision_started(7, t2),
         ];
 
-        let executor = make_executor(registry, WorkerOptions::default());
+        // Use the FailWorkflow policy so the detected divergence surfaces as a
+        // FailWorkflowExecution decision (BlockWorkflow, the default, is covered
+        // separately and fails the decision task instead).
+        let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("div-wf", "r1", "DivergentWf", events, 3, 7);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
@@ -2733,6 +3030,66 @@ mod tests {
     }
 
     /// Pulls the reason out of a `FailWorkflowExecution` decision, if present.
+    fn activity_started(event_id: i64, scheduled_event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskStarted,
+            attributes: Some(EventAttributes::ActivityTaskStartedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskStartedEventAttributes {
+                        scheduled_event_id,
+                        identity: "test-worker".to_string(),
+                        request_id: "req-1".to_string(),
+                        attempt: 0,
+                        last_failure_details: None,
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn activity_cancel_requested(event_id: i64, activity_id: &str, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskCancelRequested,
+            attributes: Some(EventAttributes::ActivityTaskCancelRequestedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskCancelRequestedEventAttributes {
+                        activity_id: activity_id.to_string(),
+                        decision_task_completed_event_id: event_id - 1,
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn activity_canceled(event_id: i64, scheduled_event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskCanceled,
+            attributes: Some(EventAttributes::ActivityTaskCanceledEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskCanceledEventAttributes {
+                        details: None,
+                        latest_cancel_requested_event_id: event_id - 1,
+                        scheduled_event_id,
+                        started_event_id: scheduled_event_id + 1,
+                        identity: "test-worker".to_string(),
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
     fn fail_reason(decisions: &[Decision]) -> Option<String> {
         decisions.iter().find_map(|d| match &d.attributes {
             Some(
@@ -2780,7 +3137,7 @@ mod tests {
             decision_started(8, t2),
         ];
 
-        let executor = make_executor(registry, WorkerOptions::default());
+        let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("miss-wf", "r1", "NoActivityWf", events, 3, 8);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
@@ -2873,6 +3230,534 @@ mod tests {
         );
     }
 
+    fn has_cancel_timer(decisions: &[Decision], timer_id: &str) -> bool {
+        decisions.iter().any(|d| match &d.attributes {
+            Some(crabdance_proto::shared::DecisionAttributes::CancelTimerDecisionAttributes(a)) => {
+                a.timer_id == timer_id
+            }
+            _ => false,
+        })
+    }
+
+    /// Starts a cancellable timer, waits for the `cancel` signal, then cancels the
+    /// timer and reports whether the timer future resolved as cancelled.
+    #[derive(Clone)]
+    struct CancelTimerOnSignalWorkflow;
+
+    impl Workflow for CancelTimerOnSignalWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let timer = ctx.new_timer(Duration::from_secs(30));
+                let handle = timer.cancel_handle();
+                let mut signal = ctx.get_signal_channel("cancel");
+                let _ = signal.recv().await;
+                handle.cancel();
+                let cancelled = timer.await.is_err();
+                Ok(vec![cancelled as u8])
+            })
+        }
+    }
+
+    /// AC #2: cancelling a started timer emits a `CancelTimer` decision and the
+    /// timer future resolves as cancelled (the workflow completes with `[1]`).
+    #[tokio::test]
+    async fn test_cancel_started_timer_emits_cancel_timer_decision() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("CancelTimerOnSignal", Box::new(CancelTimerOnSignalWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Task 1 started the timer (id "0"); the `cancel` signal then arrives, so
+        // task 2 cancels the still-running timer.
+        let events = vec![
+            history_started("CancelTimerOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            HistoryEvent {
+                event_id: 6,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("cancel-wf", "r1", "CancelTimerOnSignal", events, 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "cancelling a started timer must not fail the workflow: {decisions:?}"
+        );
+        assert!(
+            has_cancel_timer(&decisions, "0"),
+            "a CancelTimer decision must be emitted for the started timer: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the timer future must resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    /// AC #3: replaying a history that already contains `TimerCanceled` matches —
+    /// the workflow re-runs, observes the cancellation, and does *not* re-emit a
+    /// `CancelTimer` decision (that decision is already in history).
+    #[tokio::test]
+    async fn test_replay_with_timer_canceled_does_not_reemit_cancel() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("CancelTimerOnSignal", Box::new(CancelTimerOnSignalWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        let t3 = 4_000_000_000_000i64;
+
+        // Full replay of a completed cancellation: the timer was started (evt5),
+        // the signal arrived (evt6), the CancelTimer decision was made and recorded
+        // as TimerCanceled (evt10), and now the final decision task re-runs the
+        // workflow. No new timer decision should be produced.
+        let events = vec![
+            history_started("CancelTimerOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            HistoryEvent {
+                event_id: 6,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+            decision_completed(9, t2),
+            timer_canceled(10, 5, "0", t2),
+            decision_scheduled(11, t3),
+            decision_started(12, t3),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "replay-cancel-wf",
+            "r1",
+            "CancelTimerOnSignal",
+            events,
+            8,
+            12,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "replaying a TimerCanceled history must match, not fail: {decisions:?}"
+        );
+        assert!(
+            !has_cancel_timer(&decisions, "0"),
+            "a CancelTimer already in history must not be re-emitted: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the replayed timer future must still resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    fn has_request_cancel_activity(decisions: &[Decision], activity_id: &str) -> bool {
+        decisions.iter().any(|d| match &d.attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::RequestCancelActivityTaskDecisionAttributes(
+                    a,
+                ),
+            ) => a.activity_id == activity_id,
+            _ => false,
+        })
+    }
+
+    fn has_schedule_activity(decisions: &[Decision], activity_id: &str) -> bool {
+        decisions.iter().any(|d| match &d.attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::ScheduleActivityTaskDecisionAttributes(
+                    a,
+                ),
+            ) => a.activity_id == activity_id,
+            _ => false,
+        })
+    }
+
+    /// Starts a cancellable activity (`wait_for_cancellation: false`), waits for the
+    /// `cancel` signal, then cancels the activity and reports whether the activity
+    /// future resolved as cancelled.
+    #[derive(Clone)]
+    struct CancelActivityOnSignalWorkflow;
+
+    impl Workflow for CancelActivityOnSignalWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let activity = ctx.execute_activity_cancellable(
+                    "slow_activity",
+                    None,
+                    crabdance_core::ActivityOptions {
+                        wait_for_cancellation: false,
+                        ..Default::default()
+                    },
+                );
+                let handle = activity.cancel_handle();
+                let mut signal = ctx.get_signal_channel("cancel");
+                let _ = signal.recv().await;
+                handle.cancel();
+                let cancelled = matches!(activity.await, Err(ref e) if e.is_cancelled());
+                Ok(vec![cancelled as u8])
+            })
+        }
+    }
+
+    /// AC #1: cancelling a started activity emits a `RequestCancelActivityTask` decision
+    /// and the activity future resolves as cancelled (the workflow completes with `[1]`).
+    #[tokio::test]
+    async fn test_cancel_started_activity_emits_request_cancel_decision() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "CancelActivityOnSignal",
+            Box::new(CancelActivityOnSignalWorkflow),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Task 1 scheduled the activity (id "0") and it started; the `cancel` signal
+        // then arrives, so task 2 cancels the still-running activity.
+        let events = vec![
+            history_started("CancelActivityOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            HistoryEvent {
+                event_id: 7,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "cancel-act-wf",
+            "r1",
+            "CancelActivityOnSignal",
+            events,
+            3,
+            9,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "cancelling a started activity must not fail the workflow: {decisions:?}"
+        );
+        assert!(
+            has_request_cancel_activity(&decisions, "0"),
+            "a RequestCancelActivityTask decision must be emitted for the started activity: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the activity future must resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    /// AC #4 (cancel-after-started): replaying a history that already contains
+    /// `ActivityTaskCanceled` matches — the workflow re-runs, observes the
+    /// cancellation, and does *not* re-emit a `RequestCancelActivityTask` decision.
+    #[tokio::test]
+    async fn test_replay_cancel_after_started_does_not_reemit_cancel() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "CancelActivityOnSignal",
+            Box::new(CancelActivityOnSignalWorkflow),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        let t3 = 4_000_000_000_000i64;
+
+        // Full replay of a completed cancellation: the activity was scheduled (evt5)
+        // and started (evt6), the signal arrived (evt7), the RequestCancelActivityTask
+        // decision was made and recorded as ActivityTaskCancelRequested (evt11) then
+        // ActivityTaskCanceled (evt12); now the final task re-runs the workflow.
+        let events = vec![
+            history_started("CancelActivityOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            HistoryEvent {
+                event_id: 7,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+            decision_completed(10, t2),
+            activity_cancel_requested(11, "0", t2),
+            activity_canceled(12, 5, t2),
+            decision_scheduled(13, t3),
+            decision_started(14, t3),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "replay-cancel-after-wf",
+            "r1",
+            "CancelActivityOnSignal",
+            events,
+            9,
+            14,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "replaying an ActivityTaskCanceled history must match, not fail: {decisions:?}"
+        );
+        assert!(
+            !has_request_cancel_activity(&decisions, "0"),
+            "a RequestCancelActivityTask already in history must not be re-emitted: {decisions:?}"
+        );
+        assert!(
+            !has_schedule_activity(&decisions, "0"),
+            "the already-scheduled activity must not be re-scheduled: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the replayed activity future must still resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    /// AC #4 (cancel-before-started): the activity was cancelled while scheduled but
+    /// before it started running (no `ActivityTaskStarted` event). Full replay of the
+    /// completed cancellation must still match and resolve the future as cancelled.
+    #[tokio::test]
+    async fn test_replay_cancel_before_started_does_not_reemit_cancel() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "CancelActivityOnSignal",
+            Box::new(CancelActivityOnSignalWorkflow),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        let t3 = 4_000_000_000_000i64;
+
+        // Full replay: activity scheduled (evt5) but never started; the signal arrived
+        // (evt6); the cancel was requested and the activity canceled (evt11, evt12).
+        let events = vec![
+            history_started("CancelActivityOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            HistoryEvent {
+                event_id: 6,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+            decision_completed(9, t2),
+            activity_cancel_requested(10, "0", t2),
+            activity_canceled(11, 5, t2),
+            decision_scheduled(12, t3),
+            decision_started(13, t3),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "replay-cancel-before-wf",
+            "r1",
+            "CancelActivityOnSignal",
+            events,
+            8,
+            13,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "replaying a cancel-before-started history must match, not fail: {decisions:?}"
+        );
+        assert!(
+            !has_request_cancel_activity(&decisions, "0"),
+            "a RequestCancelActivityTask already in history must not be re-emitted: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the replayed activity future must still resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    /// Schedules a cancellable activity and immediately cancels it within the same
+    /// decision task, before the schedule decision is sent. Used for AC #2.
+    #[derive(Clone)]
+    struct ScheduleThenCancelActivityWorkflow;
+
+    impl Workflow for ScheduleThenCancelActivityWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let activity = ctx.execute_activity_cancellable(
+                    "slow_activity",
+                    None,
+                    crabdance_core::ActivityOptions {
+                        wait_for_cancellation: false,
+                        ..Default::default()
+                    },
+                );
+                let handle = activity.cancel_handle();
+                // Poll the schedule once (registering the decision as Created), then
+                // cancel it in the same task before it is sent to the server.
+                let cancelled = {
+                    let mut activity = Box::pin(activity);
+                    let poll_once = futures::future::poll_fn(|cx| {
+                        let _ = activity.as_mut().poll(cx);
+                        std::task::Poll::Ready(())
+                    });
+                    poll_once.await;
+                    handle.cancel();
+                    matches!(activity.await, Err(ref e) if e.is_cancelled())
+                };
+                Ok(vec![cancelled as u8])
+            })
+        }
+    }
+
+    /// AC #2: cancelling an activity before its `ScheduleActivityTask` decision is sent
+    /// produces no net activity decisions — the state machine goes `Created -> Completed`
+    /// and emits neither `ScheduleActivityTask` nor `RequestCancelActivityTask`.
+    #[tokio::test]
+    async fn test_cancel_before_schedule_sent_produces_no_net_activity_decisions() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "ScheduleThenCancelActivity",
+            Box::new(ScheduleThenCancelActivityWorkflow),
+        );
+
+        let t1 = 2_000_000_000_000i64;
+
+        // A fresh first decision task (not replaying).
+        let events = vec![
+            history_started("ScheduleThenCancelActivity", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "no-net-wf",
+            "r1",
+            "ScheduleThenCancelActivity",
+            events,
+            0,
+            3,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "cancel-before-send must not fail the workflow: {decisions:?}"
+        );
+        assert!(
+            !has_schedule_activity(&decisions, "0"),
+            "a cancelled-before-send activity must not emit ScheduleActivityTask: {decisions:?}"
+        );
+        assert!(
+            !has_request_cancel_activity(&decisions, "0"),
+            "a never-sent activity must not emit RequestCancelActivityTask: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the activity future must resolve as cancelled: {decisions:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_unresolved_removed_decision_is_exempt_until_it_resolves() {
         let registry = Arc::new(WorkflowRegistry::new());
@@ -2954,7 +3839,7 @@ mod tests {
             decision_started(7, t2),
         ];
 
-        let executor = make_executor(registry, WorkerOptions::default());
+        let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("rename-wf", "r1", "RenamedWf", events, 3, 7);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
@@ -2989,7 +3874,7 @@ mod tests {
             decision_started(8, t2),
         ];
 
-        let executor = make_executor(registry, WorkerOptions::default());
+        let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("rename-wf2", "r1", "RenamedWf", events, 3, 8);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
@@ -3185,6 +4070,337 @@ mod tests {
             *interceptor.seen.lock().unwrap(),
             vec![false, true],
             "interceptor must observe live on the first task and replaying afterwards"
+        );
+    }
+
+    fn test_header(key: &str, value: &[u8]) -> crabdance_proto::shared::Header {
+        let mut fields = HashMap::new();
+        fields.insert(key.to_string(), value.to_vec());
+        crabdance_proto::shared::Header { fields }
+    }
+
+    #[test]
+    fn test_build_start_child_workflow_attrs_carries_all_options() {
+        let mut memo = HashMap::new();
+        memo.insert("memo-key".to_string(), b"memo-value".to_vec());
+        let mut search = HashMap::new();
+        search.insert("sa-key".to_string(), b"sa-value".to_vec());
+
+        let cmd = StartChildWorkflowCommand {
+            workflow_id: "child-wf".to_string(),
+            workflow_type: "ChildType".to_string(),
+            args: Some(b"input".to_vec()),
+            options: crabdance_core::ChildWorkflowOptions {
+                domain: Some("child-domain".to_string()),
+                workflow_id: "child-wf".to_string(),
+                task_list: Some("child-list".to_string()),
+                retry_policy: None,
+                cron_schedule: Some("* * * * *".to_string()),
+                execution_start_to_close_timeout: Duration::from_secs(30),
+                task_start_to_close_timeout: Duration::from_secs(10),
+                wait_for_cancellation: false,
+                workflow_id_reuse_policy: crabdance_core::WorkflowIdReusePolicy::RejectDuplicate,
+                parent_close_policy: crabdance_core::ParentClosePolicy::Abandon,
+                memo: Some(memo),
+                search_attributes: Some(search),
+            },
+        };
+
+        let header = test_header("traceparent", b"00-trace-01");
+        let attrs = build_start_child_workflow_attrs(&cmd, Some(header.clone()));
+
+        assert_eq!(attrs.domain, "child-domain");
+        assert_eq!(attrs.workflow_id, "child-wf");
+        assert_eq!(
+            attrs.parent_close_policy,
+            Some(crabdance_proto::shared::ParentClosePolicy::Abandon)
+        );
+        assert_eq!(
+            attrs.workflow_id_reuse_policy,
+            Some(crabdance_proto::shared::WorkflowIdReusePolicy::RejectDuplicate)
+        );
+        assert_eq!(
+            attrs.memo.as_ref().unwrap().fields.get("memo-key"),
+            Some(&b"memo-value".to_vec())
+        );
+        assert_eq!(
+            attrs
+                .search_attributes
+                .as_ref()
+                .unwrap()
+                .indexed_fields
+                .get("sa-key"),
+            Some(&b"sa-value".to_vec())
+        );
+        assert_eq!(attrs.header, Some(header));
+    }
+
+    #[test]
+    fn test_build_start_child_workflow_attrs_uses_defaults() {
+        let cmd = StartChildWorkflowCommand {
+            workflow_id: "child-wf".to_string(),
+            workflow_type: "ChildType".to_string(),
+            args: None,
+            options: crabdance_core::ChildWorkflowOptions::default(),
+        };
+
+        let attrs = build_start_child_workflow_attrs(&cmd, None);
+
+        // Policies are always sent (Go parity), defaulting to the option defaults.
+        assert_eq!(
+            attrs.parent_close_policy,
+            Some(crabdance_proto::shared::ParentClosePolicy::Terminate)
+        );
+        assert_eq!(
+            attrs.workflow_id_reuse_policy,
+            Some(crabdance_proto::shared::WorkflowIdReusePolicy::AllowDuplicateFailedOnly)
+        );
+        assert!(attrs.memo.is_none());
+        assert!(attrs.search_attributes.is_none());
+        assert!(attrs.header.is_none());
+    }
+
+    #[test]
+    fn test_build_continue_as_new_attrs_carries_all_options() {
+        let cmd = ContinueAsNewWorkflowCommand {
+            workflow_type: "NextRun".to_string(),
+            input: Some(b"next-input".to_vec()),
+            options: crabdance_workflow::context::ContinueAsNewOptions {
+                task_list: "can-list".to_string(),
+                execution_start_to_close_timeout: Duration::from_secs(60),
+                task_start_to_close_timeout: Duration::from_secs(20),
+                retry_policy: None,
+                cron_schedule: Some("0 * * * *".to_string()),
+                memo: Some(vec![("memo-key".to_string(), b"memo-value".to_vec())]),
+                search_attributes: Some(vec![("sa-key".to_string(), b"sa-value".to_vec())]),
+            },
+        };
+
+        let header = test_header("traceparent", b"00-trace-02");
+        let attrs = build_continue_as_new_attrs(cmd, Some(header.clone()));
+
+        assert_eq!(attrs.input, Some(b"next-input".to_vec()));
+        assert_eq!(
+            attrs.memo.as_ref().unwrap().fields.get("memo-key"),
+            Some(&b"memo-value".to_vec())
+        );
+        assert_eq!(
+            attrs
+                .search_attributes
+                .as_ref()
+                .unwrap()
+                .indexed_fields
+                .get("sa-key"),
+            Some(&b"sa-value".to_vec())
+        );
+        assert_eq!(attrs.header, Some(header));
+    }
+
+    #[test]
+    fn test_build_continue_as_new_attrs_uses_defaults() {
+        let cmd = ContinueAsNewWorkflowCommand {
+            workflow_type: "NextRun".to_string(),
+            input: None,
+            options: crabdance_workflow::context::ContinueAsNewOptions::default(),
+        };
+
+        let attrs = build_continue_as_new_attrs(cmd, None);
+
+        assert!(attrs.memo.is_none());
+        assert!(attrs.search_attributes.is_none());
+        assert!(attrs.header.is_none());
+    }
+
+    /// Inserts a live (non-terminal) engine into the sticky cache under the
+    /// given key so a test can assert a later task evicts it. The engine is a
+    /// fresh `ReplayEngine`, equivalent to a first-poll state.
+    fn seed_sticky_entry(
+        cache: &WorkflowCache,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> WorkflowExecutionKey {
+        let key = WorkflowExecutionKey {
+            workflow_id: workflow_id.to_string(),
+            run_id: run_id.to_string(),
+        };
+        let info = crabdance_core::WorkflowInfo {
+            workflow_execution: crabdance_core::WorkflowExecution {
+                workflow_id: workflow_id.to_string(),
+                run_id: run_id.to_string(),
+            },
+            workflow_type: crabdance_core::WorkflowType {
+                name: "Seed".to_string(),
+            },
+            task_list: "test-list".to_string(),
+            start_time: chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap(),
+            execution_start_to_close_timeout: Duration::from_secs(60),
+            task_start_to_close_timeout: Duration::from_secs(10),
+            attempt: 0,
+            continued_execution_run_id: None,
+            parent_workflow_execution: None,
+            cron_schedule: None,
+            memo: None,
+            search_attributes: None,
+        };
+        let execution = super::WorkflowExecution {
+            engine: Arc::new(Mutex::new(ReplayEngine::new())),
+            workflow_info: info,
+        };
+        cache.insert(
+            key.clone(),
+            CachedWorkflow {
+                execution: Arc::new(Mutex::new(execution)),
+                last_event_id: 0,
+            },
+        );
+        key
+    }
+
+    /// Builds the standard divergent history: the recorded execution scheduled
+    /// an activity where `DivergentWorkflow` now starts a timer.
+    fn divergent_events() -> Vec<HistoryEvent> {
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        vec![
+            history_started("DivergentWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ]
+    }
+
+    /// A terminal decision (here, normal completion) must evict the sticky cache
+    /// entry so a follow-up task replays from scratch rather than resuming a
+    /// finished engine.
+    #[tokio::test]
+    async fn test_completing_workflow_evicts_sticky_cache() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("NoActivityWf", Box::new(CompletesImmediatelyWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+
+        let t1 = 2_000_000_000_000i64;
+        let events = vec![
+            history_started("NoActivityWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let key = WorkflowExecutionKey {
+            workflow_id: "done-wf".to_string(),
+            run_id: "r1".to_string(),
+        };
+        let task = decision_task("done-wf", "r1", "NoActivityWf", events, 0, 3);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            decisions.iter().any(is_terminal_workflow_decision),
+            "workflow should complete with a terminal decision: {decisions:?}"
+        );
+        assert!(
+            cache.get(&key).is_none(),
+            "a completed workflow must not remain in the sticky cache"
+        );
+    }
+
+    /// An ongoing (non-terminal) workflow is cached so the next sticky decision
+    /// task resumes instead of full-replaying. Contrast with the eviction test.
+    #[tokio::test]
+    async fn test_ongoing_workflow_is_cached_for_sticky_replay() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TwoTimeReads", Box::new(TwoTimeReadsWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+
+        let t1 = 2_000_000_000_000i64;
+        let events = vec![
+            history_started("TwoTimeReads", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let key = WorkflowExecutionKey {
+            workflow_id: "sleep-wf".to_string(),
+            run_id: "r1".to_string(),
+        };
+        let task = decision_task("sleep-wf", "r1", "TwoTimeReads", events, 0, 3);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            !decisions.iter().any(is_terminal_workflow_decision),
+            "sleeping workflow should not emit a terminal decision: {decisions:?}"
+        );
+        assert!(
+            cache.get(&key).is_some(),
+            "an ongoing workflow must be cached for sticky replay"
+        );
+    }
+
+    /// Default `BlockWorkflow` policy: a detected divergence fails the DECISION
+    /// TASK (surfaced as an error the handler turns into
+    /// RespondDecisionTaskFailed) rather than the workflow execution, and evicts
+    /// the corrupted sticky entry so the retry replays cleanly.
+    #[tokio::test]
+    async fn test_block_workflow_policy_fails_decision_task_and_evicts_cache() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("DivergentWf", Box::new(DivergentWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        // Pre-seed a sticky entry so we can prove it is evicted on failure.
+        let key = seed_sticky_entry(&cache, "blk-wf", "r1");
+        assert!(cache.get(&key).is_some(), "precondition: entry seeded");
+
+        // Default options use BlockWorkflow.
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+        let task = decision_task("blk-wf", "r1", "DivergentWf", divergent_events(), 3, 7);
+        let result = executor.execute_decision_task(task).await;
+
+        let err = result.expect_err("BlockWorkflow must fail the decision task, not complete it");
+        assert!(
+            crabdance_core::is_non_deterministic_error(&err),
+            "the decision task must fail with a non-determinism error, got: {err:?}"
+        );
+        assert!(
+            cache.get(&key).is_none(),
+            "the corrupted engine must be evicted on a nondeterminism failure"
+        );
+    }
+
+    /// `FailWorkflow` policy: a detected divergence fails the WORKFLOW EXECUTION
+    /// (a FailWorkflowExecution decision) and evicts the sticky entry.
+    #[tokio::test]
+    async fn test_fail_workflow_policy_fails_workflow_execution_and_evicts_cache() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("DivergentWf", Box::new(DivergentWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let key = seed_sticky_entry(&cache, "fail-wf", "r1");
+        assert!(cache.get(&key).is_some(), "precondition: entry seeded");
+
+        let executor = make_executor_with_cache(registry, fail_workflow_options(), cache.clone());
+        let task = decision_task("fail-wf", "r1", "DivergentWf", divergent_events(), 3, 7);
+        let (decisions, _) = executor
+            .execute_decision_task(task)
+            .await
+            .expect("FailWorkflow must complete the decision task with a fail decision");
+
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
+        assert_eq!(
+            decisions[0].decision_type,
+            crabdance_proto::shared::DecisionType::FailWorkflowExecution,
+            "FailWorkflow must emit a FailWorkflowExecution decision"
+        );
+        let reason = fail_reason(&decisions).expect("the fail decision must carry a reason");
+        assert!(
+            reason.contains("Non-deterministic"),
+            "failure reason should identify non-determinism, got: {reason}"
+        );
+        assert!(
+            cache.get(&key).is_none(),
+            "a terminal fail decision must evict the sticky entry"
         );
     }
 }

@@ -307,6 +307,18 @@ pub struct RespondActivityTaskFailedRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RespondActivityTaskFailedResponse {}
 
+/// Respond activity task canceled request (token-based)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RespondActivityTaskCanceledRequest {
+    pub task_token: Vec<u8>,
+    pub details: Option<Vec<u8>>,
+    pub identity: String,
+}
+
+/// Respond activity task canceled response (token-based)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RespondActivityTaskCanceledResponse {}
+
 /// Get workflow execution history request
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetWorkflowExecutionHistoryRequest {
@@ -845,6 +857,11 @@ pub trait WorkflowService: Send + Sync {
         &self,
         request: RespondActivityTaskFailedRequest,
     ) -> Result<RespondActivityTaskFailedResponse, Self::Error>;
+
+    async fn respond_activity_task_canceled(
+        &self,
+        request: RespondActivityTaskCanceledRequest,
+    ) -> Result<RespondActivityTaskCanceledResponse, Self::Error>;
 
     async fn get_workflow_execution_history(
         &self,

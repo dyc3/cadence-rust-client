@@ -58,6 +58,12 @@ fn pb_attributes_to_api_attributes(
         Attributes::ActivityTaskTimedOutEventAttributes(a) => Some(
             ApiAttr::ActivityTaskTimedOutEventAttributes(Box::new(a.into())),
         ),
+        Attributes::ActivityTaskCancelRequestedEventAttributes(a) => Some(
+            ApiAttr::ActivityTaskCancelRequestedEventAttributes(Box::new(a.into())),
+        ),
+        Attributes::ActivityTaskCanceledEventAttributes(a) => Some(
+            ApiAttr::ActivityTaskCanceledEventAttributes(Box::new(a.into())),
+        ),
         Attributes::WorkflowExecutionCompletedEventAttributes(a) => Some(
             ApiAttr::WorkflowExecutionCompletedEventAttributes(Box::new(a.into())),
         ),
@@ -66,6 +72,9 @@ fn pb_attributes_to_api_attributes(
         ),
         Attributes::WorkflowExecutionTimedOutEventAttributes(a) => Some(
             ApiAttr::WorkflowExecutionTimedOutEventAttributes(Box::new(a.into())),
+        ),
+        Attributes::WorkflowExecutionContinuedAsNewEventAttributes(a) => Some(
+            ApiAttr::WorkflowExecutionContinuedAsNewEventAttributes(Box::new(a.into())),
         ),
         Attributes::DecisionTaskStartedEventAttributes(a) => Some(
             ApiAttr::DecisionTaskStartedEventAttributes(Box::new(a.into())),
@@ -285,6 +294,31 @@ impl From<pb::ActivityTaskTimedOutEventAttributes>
     }
 }
 
+impl From<pb::ActivityTaskCancelRequestedEventAttributes>
+    for api_types::ActivityTaskCancelRequestedEventAttributes
+{
+    fn from(pb: pb::ActivityTaskCancelRequestedEventAttributes) -> Self {
+        api_types::ActivityTaskCancelRequestedEventAttributes {
+            activity_id: pb.activity_id,
+            decision_task_completed_event_id: pb.decision_task_completed_event_id,
+        }
+    }
+}
+
+impl From<pb::ActivityTaskCanceledEventAttributes>
+    for api_types::ActivityTaskCanceledEventAttributes
+{
+    fn from(pb: pb::ActivityTaskCanceledEventAttributes) -> Self {
+        api_types::ActivityTaskCanceledEventAttributes {
+            details: payload_to_bytes(pb.details),
+            latest_cancel_requested_event_id: pb.latest_cancel_requested_event_id,
+            scheduled_event_id: pb.scheduled_event_id,
+            started_event_id: pb.started_event_id,
+            identity: pb.identity,
+        }
+    }
+}
+
 impl From<pb::DecisionTaskScheduledEventAttributes>
     for api_types::DecisionTaskScheduledEventAttributes
 {
@@ -332,6 +366,16 @@ impl From<pb::WorkflowExecutionTimedOutEventAttributes>
         };
         api_types::WorkflowExecutionTimedOutEventAttributes {
             timeout_type: Some(timeout_type),
+        }
+    }
+}
+
+impl From<pb::WorkflowExecutionContinuedAsNewEventAttributes>
+    for api_types::WorkflowExecutionContinuedAsNewEventAttributes
+{
+    fn from(pb: pb::WorkflowExecutionContinuedAsNewEventAttributes) -> Self {
+        api_types::WorkflowExecutionContinuedAsNewEventAttributes {
+            new_execution_run_id: pb.new_execution_run_id,
         }
     }
 }
@@ -756,6 +800,9 @@ fn pb_attributes_to_event_type(
         }
         Some(Attributes::WorkflowExecutionTimedOutEventAttributes(_)) => {
             api_types::EventType::WorkflowExecutionTimedOut
+        }
+        Some(Attributes::WorkflowExecutionContinuedAsNewEventAttributes(_)) => {
+            api_types::EventType::WorkflowExecutionContinuedAsNew
         }
         Some(Attributes::DecisionTaskScheduledEventAttributes(_)) => {
             api_types::EventType::DecisionTaskScheduled

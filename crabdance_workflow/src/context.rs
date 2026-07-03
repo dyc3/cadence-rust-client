@@ -4,8 +4,8 @@
 //! scheduling activities, child workflows, handling signals, and more.
 
 use crate::commands::{
-    RecordMarkerCommand, ScheduleActivityCommand, ScheduleLocalActivityCommand,
-    StartChildWorkflowCommand, StartTimerCommand, WorkflowCommand,
+    CancelTimerCommand, RecordMarkerCommand, RequestCancelActivityCommand, ScheduleActivityCommand,
+    ScheduleLocalActivityCommand, StartChildWorkflowCommand, StartTimerCommand, WorkflowCommand,
 };
 use crate::local_activity::LocalActivityMarkerData;
 use crabdance_core::{
@@ -367,6 +367,52 @@ impl WorkflowContext {
         });
         let sink = self.command_sink.clone();
         async move { sink.submit(command).await }
+    }
+
+    /// Execute an activity, returning a [`CancellableActivity`] that can be cancelled
+    /// from workflow code (Go's `RequestCancelActivity` via a cancellable context).
+    ///
+    /// Awaiting the returned [`CancellableActivity`] resolves to the activity result,
+    /// exactly like [`execute_activity`](Self::execute_activity). To cancel, take an
+    /// [`ActivityCancelHandle`] with [`CancellableActivity::cancel_handle`] *before*
+    /// awaiting (awaiting consumes the activity) and call
+    /// [`ActivityCancelHandle::cancel`] from another `select!` branch or task. Cancelling
+    /// a running activity submits a `RequestCancelActivityTask` decision (Go's activity
+    /// cancel semantics).
+    ///
+    /// [`ActivityOptions::wait_for_cancellation`] controls how the future resolves after
+    /// a cancel request: when `false` (the default) it resolves immediately with
+    /// [`WorkflowError::Cancelled`]; when `true` it resolves only once the activity's
+    /// terminal event (`ActivityTaskCanceled`, or a racing completion/failure) arrives.
+    ///
+    /// Like [`execute_activity`](Self::execute_activity), the activity id is drawn from
+    /// the deterministic sequence when this is *called*, not when the future is first
+    /// polled, so id assignment stays stable under racing combinators during replay.
+    pub fn execute_activity_cancellable(
+        &self,
+        activity_type: &str,
+        args: Option<Vec<u8>>,
+        options: ActivityOptions,
+    ) -> CancellableActivity {
+        let activity_id = self.next_id();
+        let wait_for_cancellation = options.wait_for_cancellation;
+        let command = WorkflowCommand::ScheduleActivity(ScheduleActivityCommand {
+            activity_id: activity_id.clone(),
+            activity_type: activity_type.to_string(),
+            args,
+            options,
+        });
+        let future = self.command_sink.submit(command);
+        let handle = ActivityCancelHandle {
+            activity_id,
+            sink: self.command_sink.clone(),
+            canceled: Arc::new(AtomicBool::new(false)),
+        };
+        CancellableActivity {
+            future,
+            handle,
+            wait_for_cancellation,
+        }
     }
 
     /// Execute a local activity (executed synchronously in workflow thread)
@@ -1205,14 +1251,36 @@ impl WorkflowContext {
         self.now()
     }
 
-    /// Create a timer
-    pub fn new_timer(&self, duration: Duration) -> TimerFuture {
+    /// Create a cancellable workflow timer that fires after `duration`.
+    ///
+    /// Returns a [`CancellableTimer`], which is a `Future`: awaiting it resolves
+    /// `Ok(())` when the timer fires and `Err(`[`TimerCanceled`]`)` if it is
+    /// cancelled first. To cancel, take a [`TimerCancelHandle`] with
+    /// [`CancellableTimer::cancel_handle`] *before* awaiting (awaiting consumes the
+    /// timer) and call [`TimerCancelHandle::cancel`] from another `select!` branch
+    /// or task. Cancelling a started timer submits a `CancelTimer` decision (Go's
+    /// timer-cancel semantics) and resolves the future as cancelled; cancelling a
+    /// timer that already fired is a no-op.
+    ///
+    /// Like [`sleep`](Self::sleep), the timer id is drawn from the deterministic
+    /// sequence when `new_timer` is *called*, not when the future is first polled,
+    /// so id assignment stays stable under racing combinators during replay.
+    ///
+    /// For a fire-and-forget delay that cannot be cancelled, prefer
+    /// [`sleep`](Self::sleep).
+    pub fn new_timer(&self, duration: Duration) -> CancellableTimer {
         let timer_id = self.next_id();
-        let command = WorkflowCommand::StartTimer(StartTimerCommand { timer_id, duration });
+        let command = WorkflowCommand::StartTimer(StartTimerCommand {
+            timer_id: timer_id.clone(),
+            duration,
+        });
         let future = self.command_sink.submit(command);
-        Box::pin(async move {
-            let _ = future.await;
-        })
+        let handle = TimerCancelHandle {
+            timer_id,
+            sink: self.command_sink.clone(),
+            canceled: Arc::new(AtomicBool::new(false)),
+        };
+        CancellableTimer { future, handle }
     }
 
     /// Enable or disable workflow log emission during replay (Go's
@@ -1594,6 +1662,218 @@ impl CancellationChannel {
             }
         })
         .await
+    }
+}
+
+/// Error returned by awaiting a [`CancellableTimer`] that was cancelled before it fired.
+///
+/// Cancellation is deterministic workflow control flow, not a failure: it is the
+/// Rust analogue of Go's `CanceledError` delivered to a cancelled timer future.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("timer was cancelled before it fired")]
+pub struct TimerCanceled;
+
+/// A cheap, cloneable handle used to cancel a [`CancellableTimer`].
+///
+/// Obtain one with [`CancellableTimer::cancel_handle`] before awaiting the timer,
+/// then hand it to another `select!` branch or spawned task and call
+/// [`cancel`](Self::cancel). Cancelling is idempotent and is a no-op once the timer
+/// has fired or been cancelled.
+#[derive(Clone)]
+pub struct TimerCancelHandle {
+    timer_id: String,
+    sink: Arc<dyn CommandSink>,
+    canceled: Arc<AtomicBool>,
+}
+
+impl TimerCancelHandle {
+    /// The deterministic id of the timer this handle cancels.
+    pub fn timer_id(&self) -> &str {
+        &self.timer_id
+    }
+
+    /// Whether cancellation has already been requested through this timer.
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+
+    /// Request cancellation of the timer.
+    ///
+    /// Submits a `CancelTimer` decision for the timer (driving the timer decision
+    /// state machine's cancel transition) and causes the paired [`CancellableTimer`]
+    /// future to resolve with [`TimerCanceled`]. Idempotent: repeated calls, or a
+    /// call after the timer already fired, do nothing.
+    ///
+    /// The `CancelTimer` command is submitted synchronously and in order (like a
+    /// marker), so it cannot be reordered relative to surrounding workflow decisions
+    /// — a determinism requirement.
+    pub fn cancel(&self) {
+        // Only the first cancellation submits a decision; later calls are no-ops.
+        if self.canceled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.sink
+            .submit_now(WorkflowCommand::CancelTimer(CancelTimerCommand {
+                timer_id: self.timer_id.clone(),
+            }));
+    }
+}
+
+/// A cancellable workflow timer returned by [`WorkflowContext::new_timer`].
+///
+/// This is a `Future`: awaiting it resolves `Ok(())` when the timer fires and
+/// `Err(`[`TimerCanceled`]`)` if it is cancelled first (see
+/// [`cancel_handle`](Self::cancel_handle)).
+pub struct CancellableTimer {
+    future: Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>,
+    handle: TimerCancelHandle,
+}
+
+impl CancellableTimer {
+    /// Obtain a [`TimerCancelHandle`] for this timer.
+    ///
+    /// Call this *before* awaiting the timer — awaiting consumes the
+    /// `CancellableTimer` — then use the returned handle to cancel it from
+    /// elsewhere.
+    pub fn cancel_handle(&self) -> TimerCancelHandle {
+        self.handle.clone()
+    }
+
+    /// The deterministic id assigned to this timer.
+    pub fn timer_id(&self) -> &str {
+        self.handle.timer_id()
+    }
+}
+
+impl Future for CancellableTimer {
+    type Output = Result<(), TimerCanceled>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        // Poll the underlying StartTimer submission first: its first poll is what
+        // registers/claims the timer decision against replay history (and, during
+        // replay, consumes the recorded result). Only when it is still pending do we
+        // let a pending cancellation resolve the future — so a cancelled-but-awaited
+        // timer both resolves as cancelled *and* has its decision claimed during
+        // replay.
+        match self.future.as_mut().poll(cx) {
+            // The timer fired.
+            Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+            // During replay of a cancelled timer, the recorded result is a
+            // cancellation rather than a firing.
+            Poll::Ready(Err(WorkflowError::Cancelled)) => Poll::Ready(Err(TimerCanceled)),
+            // Any other resolution is treated as the timer completing.
+            Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
+            Poll::Pending => {
+                // The StartTimer submission is still in flight; a cancellation
+                // request resolves the timer as cancelled.
+                if self.handle.canceled.load(Ordering::SeqCst) {
+                    Poll::Ready(Err(TimerCanceled))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+/// A cheap, cloneable handle used to cancel a [`CancellableActivity`].
+///
+/// Obtain one with [`CancellableActivity::cancel_handle`] before awaiting the activity,
+/// then hand it to another `select!` branch or spawned task and call
+/// [`cancel`](Self::cancel). Cancelling is idempotent and is a no-op once the activity
+/// has completed or been cancelled.
+#[derive(Clone)]
+pub struct ActivityCancelHandle {
+    activity_id: String,
+    sink: Arc<dyn CommandSink>,
+    canceled: Arc<AtomicBool>,
+}
+
+impl ActivityCancelHandle {
+    /// The deterministic id of the activity this handle cancels.
+    pub fn activity_id(&self) -> &str {
+        &self.activity_id
+    }
+
+    /// Whether cancellation has already been requested through this handle.
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+
+    /// Request cancellation of the activity.
+    ///
+    /// Submits a `RequestCancelActivityTask` decision for the activity (driving the
+    /// activity decision state machine's cancel transition). Whether the paired
+    /// [`CancellableActivity`] future then resolves immediately depends on the
+    /// activity's `wait_for_cancellation` option. Idempotent: repeated calls, or a call
+    /// after the activity already completed, do nothing.
+    ///
+    /// The `RequestCancelActivityTask` command is submitted synchronously and in order
+    /// (like a marker), so it cannot be reordered relative to surrounding workflow
+    /// decisions — a determinism requirement.
+    pub fn cancel(&self) {
+        // Only the first cancellation submits a decision; later calls are no-ops.
+        if self.canceled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.sink.submit_now(WorkflowCommand::RequestCancelActivity(
+            RequestCancelActivityCommand {
+                activity_id: self.activity_id.clone(),
+            },
+        ));
+    }
+}
+
+/// A cancellable activity returned by [`WorkflowContext::execute_activity_cancellable`].
+///
+/// This is a `Future`: awaiting it resolves to the activity result
+/// (`Result<Vec<u8>, `[`DefaultWorkflowError`]`>`), exactly like
+/// [`WorkflowContext::execute_activity`]. A cancelled activity resolves with
+/// [`WorkflowError::Cancelled`] — immediately when the activity's
+/// [`wait_for_cancellation`](crabdance_core::ActivityOptions::wait_for_cancellation) is
+/// `false`, or only once its terminal event arrives when `true`.
+pub struct CancellableActivity {
+    future: Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>,
+    handle: ActivityCancelHandle,
+    wait_for_cancellation: bool,
+}
+
+impl CancellableActivity {
+    /// Obtain an [`ActivityCancelHandle`] for this activity.
+    ///
+    /// Call this *before* awaiting the activity — awaiting consumes the
+    /// `CancellableActivity` — then use the returned handle to cancel it from elsewhere.
+    pub fn cancel_handle(&self) -> ActivityCancelHandle {
+        self.handle.clone()
+    }
+
+    /// The deterministic id assigned to this activity.
+    pub fn activity_id(&self) -> &str {
+        self.handle.activity_id()
+    }
+}
+
+impl Future for CancellableActivity {
+    type Output = Result<Vec<u8>, DefaultWorkflowError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        // Poll the underlying ScheduleActivity submission first: its first poll is what
+        // registers/claims the activity decision against replay history (and, during
+        // replay, consumes the recorded result — including a recorded cancellation).
+        match self.future.as_mut().poll(cx) {
+            // The activity resolved (completed, failed, or — from history — cancelled).
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => {
+                // The activity is still in flight. With `wait_for_cancellation == false`,
+                // a cancel request resolves the future immediately as cancelled; with
+                // `true`, we keep waiting for the activity's terminal event.
+                if !self.wait_for_cancellation && self.handle.canceled.load(Ordering::SeqCst) {
+                    Poll::Ready(Err(WorkflowError::Cancelled))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
     }
 }
 

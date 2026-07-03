@@ -5,6 +5,7 @@
 
 pub mod encoded;
 pub mod error;
+pub mod error_encoding;
 pub mod interceptor;
 pub mod propagation;
 pub mod resources;
@@ -12,6 +13,11 @@ pub mod types;
 
 pub use encoded::*;
 pub use error::*;
+pub use error_encoding::{
+    construct_error, decode_panic_details, encode_error_details, encode_json_values,
+    CADENCE_INTERNAL_PREFIX, ERR_REASON_CANCELED, ERR_REASON_GENERIC, ERR_REASON_PANIC,
+    ERR_REASON_TIMEOUT,
+};
 pub use interceptor::{Interceptor, InterceptorChain, InterceptorContext, Operation, Outcome};
 pub use propagation::{
     ContextPropagator, NoopContextPropagator, PropagationCarrier, PropagationContext,

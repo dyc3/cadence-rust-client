@@ -223,6 +223,14 @@ where
     Application(E),
     #[error("Retryable with delay: {0}ms")]
     RetryableWithDelay(E, u64),
+    /// A custom, application-defined failure carrying a caller-chosen `reason`
+    /// and opaque JSON-framed `details`. The Rust analogue of Go's
+    /// `NewCustomError`: the reason survives to the workflow (as a
+    /// `CadenceError::Custom`) and the details decode back to the typed value(s)
+    /// the activity supplied. The reason must not start with `cadenceInternal:`,
+    /// which is reserved for SDK-internal reasons (panic/generic/canceled/timeout).
+    #[error("Custom activity error: {reason}")]
+    Custom { reason: String, details: Vec<u8> },
     #[error("Activity cancelled")]
     Cancelled,
     #[error("Activity timed out: {0:?}")]
@@ -268,6 +276,36 @@ impl ActivityError<BoxError> {
     /// Create an application error
     pub fn application(message: impl Into<String>) -> Self {
         Self::Application(boxed_error(message))
+    }
+
+    /// Fail the activity with a custom `reason` and a single typed detail value,
+    /// Go's `NewCustomError` analogue. The detail is JSON-framed the way a Go
+    /// peer expects (`json.Encoder` framing), so it round-trips to the workflow
+    /// as a `CadenceError::Custom` whose details decode back to `T`.
+    ///
+    /// Panics if `reason` starts with the reserved `cadenceInternal:` prefix,
+    /// mirroring Go's guard in `NewCustomError`.
+    pub fn custom<T: serde::Serialize>(reason: impl Into<String>, details: &T) -> Self {
+        let reason = reason.into();
+        assert!(
+            !reason.starts_with(crabdance_core::CADENCE_INTERNAL_PREFIX),
+            "'cadenceInternal:' is a reserved reason prefix; use a different reason"
+        );
+        let details = crabdance_core::encode_json_values(std::slice::from_ref(details))
+            .expect("activity custom-error details must be JSON-serializable");
+        Self::Custom { reason, details }
+    }
+
+    /// Fail the activity with a custom `reason` and already-encoded detail bytes.
+    /// Use this when the details are pre-serialized (or empty); see [`Self::custom`]
+    /// for the typed-value convenience.
+    pub fn custom_with_details(reason: impl Into<String>, details: Vec<u8>) -> Self {
+        let reason = reason.into();
+        assert!(
+            !reason.starts_with(crabdance_core::CADENCE_INTERNAL_PREFIX),
+            "'cadenceInternal:' is a reserved reason prefix; use a different reason"
+        );
+        Self::Custom { reason, details }
     }
 
     /// Create an execution failed error

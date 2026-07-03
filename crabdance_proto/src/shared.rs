@@ -112,6 +112,7 @@ pub enum EventType {
     SignalExternalWorkflowExecutionFailed = 28,
     ExternalWorkflowExecutionSignaled = 29,
     UpsertWorkflowSearchAttributes = 30,
+    WorkflowExecutionContinuedAsNew = 31,
     StartChildWorkflowExecutionInitiated = 35,
     ChildWorkflowExecutionStarted = 36,
     ChildWorkflowExecutionCompleted = 37,
@@ -128,6 +129,9 @@ pub enum EventAttributes {
     WorkflowExecutionCompletedEventAttributes(Box<WorkflowExecutionCompletedEventAttributes>),
     WorkflowExecutionFailedEventAttributes(Box<WorkflowExecutionFailedEventAttributes>),
     WorkflowExecutionTimedOutEventAttributes(Box<WorkflowExecutionTimedOutEventAttributes>),
+    WorkflowExecutionContinuedAsNewEventAttributes(
+        Box<WorkflowExecutionContinuedAsNewEventAttributes>,
+    ),
     DecisionTaskScheduledEventAttributes(Box<DecisionTaskScheduledEventAttributes>),
     DecisionTaskStartedEventAttributes(Box<DecisionTaskStartedEventAttributes>),
     DecisionTaskCompletedEventAttributes(Box<DecisionTaskCompletedEventAttributes>),
@@ -136,6 +140,8 @@ pub enum EventAttributes {
     ActivityTaskCompletedEventAttributes(Box<ActivityTaskCompletedEventAttributes>),
     ActivityTaskFailedEventAttributes(Box<ActivityTaskFailedEventAttributes>),
     ActivityTaskTimedOutEventAttributes(Box<ActivityTaskTimedOutEventAttributes>),
+    ActivityTaskCancelRequestedEventAttributes(Box<ActivityTaskCancelRequestedEventAttributes>),
+    ActivityTaskCanceledEventAttributes(Box<ActivityTaskCanceledEventAttributes>),
     TimerStartedEventAttributes(Box<TimerStartedEventAttributes>),
     TimerFiredEventAttributes(Box<TimerFiredEventAttributes>),
     WorkflowExecutionCancelRequestedEventAttributes(
@@ -247,6 +253,17 @@ pub struct WorkflowExecutionTimedOutEventAttributes {
     pub timeout_type: Option<TimeoutType>,
 }
 
+/// Attributes of a `WorkflowExecutionContinuedAsNew` close event.
+///
+/// The client follows the `new_execution_run_id` when resolving a workflow
+/// result so that continue-as-new / cron / retry chains are transparently
+/// walked to their terminal run. Mirrors Go's
+/// `WorkflowExecutionContinuedAsNewEventAttributes`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowExecutionContinuedAsNewEventAttributes {
+    pub new_execution_run_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskScheduledEventAttributes {
     pub task_list: Option<TaskList>,
@@ -315,6 +332,21 @@ pub struct ActivityTaskTimedOutEventAttributes {
     pub scheduled_event_id: i64,
     pub started_event_id: i64,
     pub timeout_type: TimeoutType,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityTaskCancelRequestedEventAttributes {
+    pub activity_id: String,
+    pub decision_task_completed_event_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityTaskCanceledEventAttributes {
+    pub details: Option<Vec<u8>>,
+    pub latest_cancel_requested_event_id: i64,
+    pub scheduled_event_id: i64,
+    pub started_event_id: i64,
+    pub identity: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -502,6 +534,7 @@ pub struct Decision {
 #[serde(rename_all = "camelCase")]
 pub enum DecisionAttributes {
     ScheduleActivityTaskDecisionAttributes(Box<ScheduleActivityTaskDecisionAttributes>),
+    RequestCancelActivityTaskDecisionAttributes(Box<RequestCancelActivityTaskDecisionAttributes>),
     StartTimerDecisionAttributes(Box<StartTimerDecisionAttributes>),
     CompleteWorkflowExecutionDecisionAttributes(Box<CompleteWorkflowExecutionDecisionAttributes>),
     FailWorkflowExecutionDecisionAttributes(Box<FailWorkflowExecutionDecisionAttributes>),
@@ -559,6 +592,11 @@ pub struct FailWorkflowExecutionDecisionAttributes {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CancelTimerDecisionAttributes {
     pub timer_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestCancelActivityTaskDecisionAttributes {
+    pub activity_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

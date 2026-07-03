@@ -198,6 +198,24 @@ impl fmt::Display for TimeoutType {
     }
 }
 
+impl TimeoutType {
+    /// Parse the wire text form emitted by [`fmt::Display`] (and by Go's
+    /// `TimeoutType.MarshalText`) back into a [`TimeoutType`].
+    ///
+    /// Mirrors Go's `TimeoutType.UnmarshalText`: the four canonical strings map
+    /// to their variants; anything else (including the numeric forms a prior
+    /// client version may emit) yields `None`, so the caller can fall back.
+    pub fn from_wire_str(s: &str) -> Option<Self> {
+        match s {
+            "START_TO_CLOSE" => Some(TimeoutType::StartToClose),
+            "SCHEDULE_TO_START" => Some(TimeoutType::ScheduleToStart),
+            "SCHEDULE_TO_CLOSE" => Some(TimeoutType::ScheduleToClose),
+            "HEARTBEAT" => Some(TimeoutType::Heartbeat),
+            _ => None,
+        }
+    }
+}
+
 /// Error type for terminated workflows
 #[derive(Debug, Clone, Error)]
 #[error("TerminatedError: details={details:?}")]
