@@ -1273,6 +1273,7 @@ impl WorkflowExecutor {
         // Matching against an empty event list turns each into an
         // ExtraReplayDecision error with the decision preserved.
         let divergent = std::mem::take(&mut engine.replay_divergent_decisions);
+        let mut failed_as_non_deterministic = false;
         if !divergent.is_empty() {
             let replay_context = ReplayContext::new(
                 &workflow_type,
@@ -1303,10 +1304,20 @@ impl WorkflowExecutor {
                     ),
                     "".to_string(),
                 );
+                failed_as_non_deterministic = true;
             }
         }
 
-        let decisions = engine.decisions_helper.get_pending_decisions();
+        let mut decisions = engine.decisions_helper.get_pending_decisions();
+
+        // When failing for non-determinism, the divergent decision(s) are still
+        // pending in the helper; a batch carrying both them and the failure would
+        // be an invalid decision-task response, so keep only the failure.
+        if failed_as_non_deterministic {
+            decisions.retain(|d| {
+                d.decision_type == crabdance_proto::shared::DecisionType::FailWorkflowExecution
+            });
+        }
 
         // Mark decisions as sent to prevent them from being returned again
         engine.decisions_helper.mark_decisions_sent();
@@ -2617,6 +2628,9 @@ mod tests {
         let task = decision_task("div-wf", "r1", "DivergentWf", events, 3, 7);
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
 
+        // The response must carry only the failure — shipping the divergent
+        // decision alongside it would be an invalid decision-task response.
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
         let fail_reason = decisions.iter().find_map(|d| match &d.attributes {
             Some(
                 crabdance_proto::shared::DecisionAttributes::FailWorkflowExecutionDecisionAttributes(a),

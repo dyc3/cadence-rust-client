@@ -1116,11 +1116,23 @@ impl WorkflowContext {
         self.set_current_session(None);
     }
 
-    /// Sleep for a duration (workflow-aware)
-    pub async fn sleep(&self, duration: Duration) {
+    /// Sleep for a duration (workflow-aware).
+    ///
+    /// The timer id is drawn from the deterministic sequence when `sleep` is
+    /// *called*, not when the returned future is first polled. This keeps id
+    /// assignment stable when the future is handed to a racing combinator
+    /// (`tokio::select!` polls branches in random order and may never poll this
+    /// future once another branch is ready) — with lazy assignment, whether the
+    /// timer consumed a sequence number would differ between original execution
+    /// and replay, shifting every later id and diverging from history. The
+    /// timer decision itself is still only submitted when the future is polled.
+    pub fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
         let timer_id = self.next_id();
         let command = WorkflowCommand::StartTimer(StartTimerCommand { timer_id, duration });
-        let _ = self.command_sink.submit(command).await;
+        let sink = self.command_sink.clone();
+        async move {
+            let _ = sink.submit(command).await;
+        }
     }
 
     /// Get current workflow time (deterministic)
