@@ -48,7 +48,9 @@ pub const ERR_REASON_TIMEOUT: &str = "cadenceInternal:Timeout";
 pub fn encode_json_values<T: Serialize>(values: &[T]) -> Result<Vec<u8>, EncodingError> {
     let mut buf = Vec::new();
     for value in values {
-        serde_json::to_writer(&mut buf, value)
+        // Go-compatible per-value encoding (compact + HTML escaping), matching
+        // `json.Encoder.Encode`, then the encoder's trailing newline.
+        crate::go_json::write_value(&mut buf, value)
             .map_err(|e| EncodingError::Serialization(e.to_string()))?;
         buf.push(b'\n');
     }
