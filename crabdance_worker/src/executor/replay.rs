@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use crabdance_core::CadenceResult;
 use crabdance_proto::shared::{EventAttributes, EventType, HistoryEvent};
 use crabdance_workflow::local_activity::{decode_local_activity_marker, LocalActivityMarkerData};
+use crabdance_workflow::replay_clock::ReplayClock;
 use crabdance_workflow::side_effect_serialization::{
     decode_mutable_side_effect_details, decode_side_effect_details, decode_version_details,
 };
@@ -19,17 +20,35 @@ pub struct ReplayEngine {
     pub decisions_helper: DecisionsHelper,
     pub event_results: HashMap<i64, EventResult>,
     pub scheduled_event_id_to_decision_id: HashMap<i64, DecisionId>,
-    pub signals: HashMap<String, Vec<Vec<u8>>>,
+    /// Per-name signal payloads, each tagged with the history event id it was
+    /// recorded at (so consumption can advance the replay clock).
+    pub signals: HashMap<String, Vec<(i64, Vec<u8>)>>,
     pub cancel_requested: bool,
     pub last_processed_event_id: i64,
     // Side effect result caches for replay
     pub side_effect_results: HashMap<u64, Vec<u8>>,
     pub mutable_side_effects: HashMap<String, Vec<u8>>,
-    // Flag indicating we're in replay mode
+    // Whether the current decision task began in replay mode (derived from
+    // `previous_started_event_id` in `prepare_decision_task`).
     pub is_replay: bool,
     // Deterministic time tracking
     pub workflow_start_time_nanos: Option<i64>,
     pub workflow_task_time_nanos: Option<i64>,
+    /// `(event_id, timestamp)` of every `DecisionTaskStarted` event, in history
+    /// order — the boundaries the replay clock advances through.
+    pub decision_task_boundaries: Vec<(i64, i64)>,
+    /// Scheduled/initiated event id → the event id of the completion event that
+    /// resolved it (where in history the workflow observed the result).
+    result_event_ids: HashMap<i64, i64>,
+    /// The deterministic clock + replay flag for the current decision task,
+    /// shared (via `Arc`) with the `WorkflowContext`. Rebuilt per task by
+    /// `prepare_decision_task`.
+    clock: Arc<ReplayClock>,
+    /// Decisions the workflow emitted while the clock said "replaying" — for
+    /// deterministic code these cannot exist (replayed decisions are absorbed
+    /// by pre-initiated state machines), so any entry is a divergence from
+    /// recorded history. Cleared per task by `prepare_decision_task`.
+    pub replay_divergent_decisions: Vec<crabdance_proto::shared::Decision>,
     // Version markers cache for workflow versioning
     pub change_versions: HashMap<String, i32>,
     // Local activity results cache for replay (shared with workflow context)
@@ -44,21 +63,55 @@ impl ReplayEngine {
         }
     }
 
+    /// Position this engine at the start of a decision task: build the
+    /// deterministic clock from the `DecisionTaskStarted` boundaries folded so
+    /// far and the task's `previous_started_event_id` (the replay boundary, per
+    /// Go's `IsReplayEvent`), and reset per-task divergence tracking. Must be
+    /// called after `replay_history` and before workflow code runs.
+    pub fn prepare_decision_task(
+        &mut self,
+        previous_started_event_id: i64,
+        fallback_time_nanos: i64,
+    ) {
+        self.clock = Arc::new(ReplayClock::from_history(
+            self.decision_task_boundaries.clone(),
+            previous_started_event_id,
+            fallback_time_nanos,
+        ));
+        self.is_replay = self.clock.is_replay();
+        self.replay_divergent_decisions.clear();
+    }
+
+    /// The deterministic clock for the current decision task.
+    pub fn clock(&self) -> Arc<ReplayClock> {
+        self.clock.clone()
+    }
+
+    /// Whether execution is replaying right now (live view of the clock, unlike
+    /// the `is_replay` field which is the state at task start).
+    pub fn is_replaying_now(&self) -> bool {
+        self.clock.is_replay()
+    }
+
+    /// Record a decision the workflow emitted while replaying — a divergence
+    /// from recorded history (see `replay_divergent_decisions`).
+    pub fn note_replay_divergence(&mut self, decision: crabdance_proto::shared::Decision) {
+        self.replay_divergent_decisions.push(decision);
+    }
+
     /// Produce the [`ReplayState`](crabdance_workflow::ReplayState) seed for a
     /// `WorkflowContext` from this engine's reconstructed caches and flags. The
-    /// deterministic clock (`current_time_nanos`) is supplied by the caller, which
-    /// reconciles engine timestamps with the decision task. The local-activity Arc is
-    /// shared (cloned), so completions are visible to both engine and context.
-    pub fn to_replay_state(&self, current_time_nanos: i64) -> crabdance_workflow::ReplayState {
+    /// deterministic clock and the local-activity map are shared `Arc`s, so the
+    /// context and engine advance together during the task.
+    pub fn to_replay_state(&self) -> crabdance_workflow::ReplayState {
         crabdance_workflow::ReplayState {
             signals: self.signals.clone(),
             side_effect_results: self.side_effect_results.clone(),
             mutable_side_effects: self.mutable_side_effects.clone(),
             change_versions: self.change_versions.clone(),
             local_activity_results: self.local_activity_results.clone(),
-            is_replay: self.is_replay,
             cancel_requested: self.cancel_requested,
-            current_time_nanos,
+            clock: self.clock.clone(),
         }
     }
 
@@ -86,8 +139,11 @@ impl ReplayEngine {
                 debug!(timestamp = event.timestamp, "captured workflow start time");
             }
             EventType::DecisionTaskStarted => {
-                // Capture decision task time (workflow "current time")
+                // Capture decision task time (workflow "current time") and the
+                // boundary the replay clock advances through.
                 self.workflow_task_time_nanos = Some(event.timestamp);
+                self.decision_task_boundaries
+                    .push((event.event_id, event.timestamp));
                 debug!(timestamp = event.timestamp, "captured decision task time");
             }
             EventType::ActivityTaskScheduled => {
@@ -144,7 +200,7 @@ impl ReplayEngine {
                     }
 
                     let result = attrs.result.clone().unwrap_or_default();
-                    self.event_results.insert(scheduled_id, Ok(result));
+                    self.record_event_result(scheduled_id, event.event_id, Ok(result));
                 }
             }
             EventType::ActivityTaskFailed => {
@@ -180,7 +236,7 @@ impl ReplayEngine {
                             String::from_utf8_lossy(&details)
                         ))
                     };
-                    self.event_results.insert(scheduled_id, Err(error));
+                    self.record_event_result(scheduled_id, event.event_id, Err(error));
                 }
             }
             EventType::TimerStarted => {
@@ -209,7 +265,7 @@ impl ReplayEngine {
 
                     // Timers usually result in a "void" success or just waking up.
                     // We treat it as empty result.
-                    self.event_results.insert(started_id, Ok(Vec::new()));
+                    self.record_event_result(started_id, event.event_id, Ok(Vec::new()));
                 }
             }
             EventType::TimerCanceled => {
@@ -223,8 +279,11 @@ impl ReplayEngine {
                         self.decisions_helper.handle_timer_canceled(&decision_id.id);
                     }
                     // Timer cancellation is successful if we see this event
-                    self.event_results
-                        .insert(started_id, Err(ActivityError::Cancelled));
+                    self.record_event_result(
+                        started_id,
+                        event.event_id,
+                        Err(ActivityError::Cancelled),
+                    );
                 }
             }
             EventType::StartChildWorkflowExecutionInitiated => {
@@ -270,7 +329,7 @@ impl ReplayEngine {
                             .handle_child_workflow_closed(&decision_id.id);
                     }
                     let result = attrs.result.clone().unwrap_or_default();
-                    self.event_results.insert(initiated_id, Ok(result));
+                    self.record_event_result(initiated_id, event.event_id, Ok(result));
                 }
             }
             EventType::ChildWorkflowExecutionFailed => {
@@ -290,7 +349,7 @@ impl ReplayEngine {
                         "Child Workflow Failed: {}: {:?}",
                         reason, details
                     ));
-                    self.event_results.insert(initiated_id, Err(error));
+                    self.record_event_result(initiated_id, event.event_id, Err(error));
                 }
             }
             EventType::ChildWorkflowExecutionTimedOut => {
@@ -305,7 +364,7 @@ impl ReplayEngine {
                             .handle_child_workflow_closed(&decision_id.id);
                     }
                     let error = ActivityError::Timeout(attrs.timeout_type);
-                    self.event_results.insert(initiated_id, Err(error));
+                    self.record_event_result(initiated_id, event.event_id, Err(error));
                 }
             }
             EventType::ChildWorkflowExecutionCanceled => {
@@ -319,8 +378,11 @@ impl ReplayEngine {
                         self.decisions_helper
                             .handle_child_workflow_closed(&decision_id.id);
                     }
-                    self.event_results
-                        .insert(initiated_id, Err(ActivityError::Cancelled));
+                    self.record_event_result(
+                        initiated_id,
+                        event.event_id,
+                        Err(ActivityError::Cancelled),
+                    );
                 }
             }
             EventType::ChildWorkflowExecutionTerminated => {
@@ -336,7 +398,7 @@ impl ReplayEngine {
                             .handle_child_workflow_closed(&decision_id.id);
                     }
                     let error = ActivityError::execution_failed("Child Workflow Terminated");
-                    self.event_results.insert(initiated_id, Err(error));
+                    self.record_event_result(initiated_id, event.event_id, Err(error));
                 }
             }
             EventType::WorkflowExecutionSignaled => {
@@ -345,7 +407,10 @@ impl ReplayEngine {
                 {
                     let signal_name = attrs.signal_name.clone();
                     let input = attrs.input.clone().unwrap_or_default();
-                    self.signals.entry(signal_name).or_default().push(input);
+                    self.signals
+                        .entry(signal_name)
+                        .or_default()
+                        .push((event.event_id, input));
                 }
             }
             EventType::WorkflowExecutionCancelRequested => {
@@ -381,7 +446,7 @@ impl ReplayEngine {
                         self.decisions_helper
                             .handle_signal_external_workflow_completed(&decision_id.id);
                     }
-                    self.event_results.insert(initiated_id, Ok(Vec::new()));
+                    self.record_event_result(initiated_id, event.event_id, Ok(Vec::new()));
                 }
             }
             EventType::SignalExternalWorkflowExecutionFailed => {
@@ -400,7 +465,7 @@ impl ReplayEngine {
                         "Signal External Workflow Failed: {:?}",
                         attrs.cause
                     ));
-                    self.event_results.insert(initiated_id, Err(error));
+                    self.record_event_result(initiated_id, event.event_id, Err(error));
                 }
             }
             EventType::RequestCancelExternalWorkflowExecutionInitiated => {
@@ -435,7 +500,7 @@ impl ReplayEngine {
                         self.decisions_helper
                             .handle_request_cancel_external_workflow_completed(&decision_id.id);
                     }
-                    self.event_results.insert(initiated_id, Ok(Vec::new()));
+                    self.record_event_result(initiated_id, event.event_id, Ok(Vec::new()));
                 }
             }
             EventType::RequestCancelExternalWorkflowExecutionFailed => {
@@ -456,7 +521,7 @@ impl ReplayEngine {
                         "Request Cancel External Workflow Failed: {:?}",
                         attrs.cause
                     ));
-                    self.event_results.insert(initiated_id, Err(error));
+                    self.record_event_result(initiated_id, event.event_id, Err(error));
                 }
             }
             EventType::MarkerRecorded => {
@@ -528,6 +593,96 @@ impl ReplayEngine {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Store the result of a scheduled/initiated event along with the id of the
+    /// completion event that produced it, so consuming the result can advance
+    /// the replay clock to the right history position.
+    fn record_event_result(&mut self, key_id: i64, completion_event_id: i64, result: EventResult) {
+        self.result_event_ids.insert(key_id, completion_event_id);
+        self.event_results.insert(key_id, result);
+    }
+
+    /// Advance the replay clock past the completion event that resolved
+    /// `key_id` (a scheduled/initiated event id), if known.
+    fn advance_clock_past_result(&self, key_id: i64) {
+        if let Some(&completion_id) = self.result_event_ids.get(&key_id) {
+            self.clock.advance_past(completion_id);
+        }
+    }
+
+    /// Look up a recorded result by decision type + user-visible id, returning
+    /// the scheduled/initiated event id it is keyed under.
+    fn find_result(
+        &self,
+        decision_type: StateMachineDecisionType,
+        id: &str,
+    ) -> Option<(i64, &EventResult)> {
+        for (sched_id, decision_id) in &self.scheduled_event_id_to_decision_id {
+            if decision_id.decision_type == decision_type && decision_id.id == id {
+                return self.event_results.get(sched_id).map(|r| (*sched_id, r));
+            }
+        }
+        None
+    }
+
+    /// Fetch a recorded result and advance the replay clock past the history
+    /// position where the workflow observed it. The sink uses these `consume_*`
+    /// variants when serving workflow awaits; the plain `get_*` accessors are
+    /// side-effect-free lookups.
+    fn consume_result(
+        &self,
+        decision_type: StateMachineDecisionType,
+        id: &str,
+    ) -> Option<EventResult> {
+        let (key_id, result) = self.find_result(decision_type, id)?;
+        let result = result.clone();
+        self.advance_clock_past_result(key_id);
+        Some(result)
+    }
+
+    /// Fetch a recorded result and advance the replay clock past its history position.
+    pub fn consume_activity_result(&self, activity_id: &str) -> Option<EventResult> {
+        self.consume_result(StateMachineDecisionType::Activity, activity_id)
+    }
+
+    /// Fetch a recorded result and advance the replay clock past its history position.
+    pub fn consume_timer_result(&self, timer_id: &str) -> Option<EventResult> {
+        self.consume_result(StateMachineDecisionType::Timer, timer_id)
+    }
+
+    /// Fetch a recorded result and advance the replay clock past its history position.
+    pub fn consume_child_workflow_result(&self, workflow_id: &str) -> Option<EventResult> {
+        self.consume_result(StateMachineDecisionType::ChildWorkflow, workflow_id)
+    }
+
+    /// Fetch a recorded result and advance the replay clock past its history position.
+    pub fn consume_signal_external_workflow_result(&self, signal_id: &str) -> Option<EventResult> {
+        self.consume_result(StateMachineDecisionType::ExternalWorkflowSignal, signal_id)
+    }
+
+    /// Fetch a recorded result and advance the replay clock past its history position.
+    pub fn consume_request_cancel_external_workflow_result(
+        &self,
+        cancel_id: &str,
+    ) -> Option<EventResult> {
+        self.consume_result(
+            StateMachineDecisionType::ExternalWorkflowCancellation,
+            cancel_id,
+        )
+    }
+
+    /// Fetch a recorded local-activity result and advance the deterministic
+    /// clock to the marker's completion time (Go advances replay time from
+    /// local-activity markers).
+    pub fn consume_local_activity_result(
+        &self,
+        activity_id: &str,
+    ) -> Option<LocalActivityMarkerData> {
+        let marker = self.get_local_activity_result(activity_id)?;
+        self.clock
+            .advance_time(marker.replay_time.saturating_mul(1_000_000_000));
+        Some(marker)
     }
 
     pub fn get_activity_result(&self, activity_id: &str) -> Option<&EventResult> {
@@ -797,8 +952,14 @@ mod tests {
         assert_eq!(engine.signals.len(), 2);
         assert_eq!(engine.signals.get("test-signal").unwrap().len(), 2);
         assert_eq!(engine.signals.get("other-signal").unwrap().len(), 1);
-        assert_eq!(engine.signals.get("test-signal").unwrap()[0], vec![1, 2, 3]);
-        assert_eq!(engine.signals.get("test-signal").unwrap()[1], vec![4, 5, 6]);
+        assert_eq!(
+            engine.signals.get("test-signal").unwrap()[0].1,
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            engine.signals.get("test-signal").unwrap()[1].1,
+            vec![4, 5, 6]
+        );
     }
 
     #[test]
@@ -1204,10 +1365,10 @@ mod tests {
         }
 
         assert_eq!(engine.signals.get("batch-signal").unwrap().len(), 5);
-        for i in 0..5 {
+        for i in 0..5i64 {
             assert_eq!(
                 engine.signals.get("batch-signal").unwrap()[i as usize],
-                vec![i as u8]
+                (40 + i, vec![i as u8])
             );
         }
     }

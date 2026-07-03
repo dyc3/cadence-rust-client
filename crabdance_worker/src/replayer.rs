@@ -152,7 +152,10 @@ impl WorkflowReplayer {
             history: Some(History {
                 events: history.clone(),
             }),
-            previous_started_event_id: 0,
+            // Everything up to the last decision task is replay: recorded side
+            // effects and versions are served from markers instead of
+            // re-executing, matching a real post-eviction full replay.
+            previous_started_event_id: started_event_id,
             started_event_id,
             attempt: 0,
             backlog_count_hint: 0,

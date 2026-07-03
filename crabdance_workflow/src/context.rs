@@ -26,11 +26,16 @@ use tracing::debug;
 // Type aliases to reduce complexity
 type PendingSpawnTasks = Arc<Mutex<Option<Arc<Mutex<Vec<WorkflowTask>>>>>>;
 type CompletedResults = Arc<Mutex<Option<Arc<Mutex<HashMap<u64, Box<dyn Any + Send>>>>>>>;
+/// Per-name signal queues; each payload carries the history event id it was
+/// recorded at (`i64::MAX` for signals injected at runtime, e.g. by tests), so
+/// consuming a signal can advance the [`ReplayClock`].
+type SignalQueues = Arc<Mutex<HashMap<String, Vec<(i64, Vec<u8>)>>>>;
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::channel::{channel, Receiver, Sender};
 use crate::dispatcher::{WorkflowDispatcher, WorkflowTask};
+use crate::replay_clock::ReplayClock;
 use crabdance_core::ResourceContext;
 
 /// Marker names for side effects
@@ -84,22 +89,23 @@ pub type QueryHandler = Box<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
 /// the single deep entry point for building a seeded context, replacing nine
 /// positional caches plus a handful of post-construction setters.
 pub struct ReplayState {
-    pub signals: HashMap<String, Vec<Vec<u8>>>,
+    /// Per-name signal payloads, each with the history event id it was recorded at.
+    pub signals: HashMap<String, Vec<(i64, Vec<u8>)>>,
     pub side_effect_results: HashMap<u64, Vec<u8>>,
     pub mutable_side_effects: HashMap<String, Vec<u8>>,
     pub change_versions: HashMap<String, i32>,
     /// Shared with the producing engine (an `Arc` clone), so a local activity
     /// completing mid-task is visible to both.
     pub local_activity_results: Arc<Mutex<HashMap<String, LocalActivityMarkerData>>>,
-    pub is_replay: bool,
     pub cancel_requested: bool,
-    /// Deterministic "now" in unix-epoch nanoseconds.
-    pub current_time_nanos: i64,
+    /// The deterministic clock + replay flag, shared with the producing engine
+    /// (an `Arc` clone) so both advance together as execution consumes history.
+    pub clock: Arc<ReplayClock>,
 }
 
 impl ReplayState {
-    /// An empty seed (no recorded history) starting the clock at `current_time_nanos`
-    /// — for in-memory runs that have no replay engine.
+    /// An empty seed (no recorded history) starting a live clock at
+    /// `current_time_nanos` — for in-memory runs that have no replay engine.
     pub fn empty(current_time_nanos: i64) -> Self {
         Self {
             signals: HashMap::new(),
@@ -107,9 +113,8 @@ impl ReplayState {
             mutable_side_effects: HashMap::new(),
             change_versions: HashMap::new(),
             local_activity_results: Arc::new(Mutex::new(HashMap::new())),
-            is_replay: false,
             cancel_requested: false,
-            current_time_nanos,
+            clock: Arc::new(ReplayClock::live(current_time_nanos)),
         }
     }
 }
@@ -158,19 +163,17 @@ pub struct WorkflowContext {
     workflow_info: WorkflowInfo,
     command_sink: Arc<dyn CommandSink>,
     sequence: Arc<AtomicU64>,
-    signals: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>,
+    signals: SignalQueues,
     query_handlers: Arc<Mutex<HashMap<String, QueryHandler>>>,
     cancelled: Arc<AtomicBool>,
     // Side effect result caches for replay
     side_effect_results: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
     mutable_side_effects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    // Replay flag - true when workflow is being replayed from history
-    is_replay: Arc<AtomicBool>,
     // When false (default), workflow logs are suppressed during replay (Go's
     // EnableLoggingInReplay). The worker sets this from its options.
     log_in_replay: Arc<AtomicBool>,
-    // Deterministic time - current time in nanoseconds (unix epoch)
-    current_time_nanos: Arc<AtomicI64>,
+    // Deterministic clock + replay flag, shared with the worker's replay engine.
+    clock: Arc<ReplayClock>,
     // Version markers cache for workflow versioning
     change_versions: Arc<Mutex<HashMap<String, i32>>>,
     // Search attributes, seeded from WorkflowInfo and updated by upsert_search_attributes.
@@ -242,9 +245,8 @@ impl WorkflowContext {
             cancelled: Arc::new(AtomicBool::new(state.cancel_requested)),
             side_effect_results: Arc::new(Mutex::new(state.side_effect_results)),
             mutable_side_effects: Arc::new(Mutex::new(state.mutable_side_effects)),
-            is_replay: Arc::new(AtomicBool::new(state.is_replay)),
             log_in_replay: Arc::new(AtomicBool::new(false)),
-            current_time_nanos: Arc::new(AtomicI64::new(state.current_time_nanos)),
+            clock: state.clock,
             change_versions: Arc::new(Mutex::new(state.change_versions)),
             search_attributes: Arc::new(Mutex::new(search_attributes)),
             last_completion_result: Arc::new(Mutex::new(None)),
@@ -295,12 +297,12 @@ impl WorkflowContext {
 
     /// Set replay mode
     pub fn set_replay_mode(&self, is_replay: bool) {
-        self.is_replay.store(is_replay, Ordering::SeqCst);
+        self.clock.set_replay(is_replay);
     }
 
     /// Set current workflow time (from deterministic source)
     pub fn set_current_time_nanos(&self, time_nanos: i64) {
-        self.current_time_nanos.store(time_nanos, Ordering::SeqCst);
+        self.clock.set_time(time_nanos);
     }
 
     /// Set side effect results cache (used during replay)
@@ -379,8 +381,13 @@ impl WorkflowContext {
         let activity_id = self.next_id();
 
         // Check if replay mode - return cached result if available
-        if self.is_replay.load(Ordering::SeqCst) {
+        if self.clock.is_replay() {
             if let Some(marker_data) = self.get_local_activity_result(&activity_id) {
+                // The marker's completion time is when the workflow originally
+                // observed this result (Go advances replay time from local
+                // activity markers too).
+                self.clock
+                    .advance_time(marker_data.replay_time.saturating_mul(1_000_000_000));
                 return crate::local_activity::marker_data_to_result(marker_data);
             }
             // If not in cache during replay, this is a non-determinism error
@@ -427,18 +434,19 @@ impl WorkflowContext {
 
     /// Get a signal channel for receiving signals
     pub fn get_signal_channel(&self, signal_name: &str) -> SignalChannel {
-        SignalChannel::new(signal_name, self.signals.clone())
+        SignalChannel::new(signal_name, self.signals.clone(), self.clock.clone())
     }
 
     /// Deliver a signal to the workflow (used by the worker on signal events and by the
-    /// test environment to inject signals before a run).
+    /// test environment to inject signals before a run). A runtime-injected signal has
+    /// no history position, so it is tagged `i64::MAX` — consuming it is always live.
     pub fn add_signal(&self, signal_name: &str, payload: Vec<u8>) {
         self.signals
             .lock()
             .unwrap()
             .entry(signal_name.to_string())
             .or_default()
-            .push(payload);
+            .push((i64::MAX, payload));
     }
 
     /// Signal an external workflow
@@ -507,7 +515,7 @@ impl WorkflowContext {
         let side_effect_id = self.next_sequence_id();
 
         // Check if we're in replay mode
-        let is_replay = self.is_replay.load(Ordering::SeqCst);
+        let is_replay = self.clock.is_replay();
 
         if is_replay {
             // During replay: retrieve cached result
@@ -589,7 +597,7 @@ impl WorkflowContext {
     {
         use crate::side_effect_serialization::encode_mutable_side_effect_details;
 
-        let is_replay = self.is_replay.load(Ordering::SeqCst);
+        let is_replay = self.clock.is_replay();
 
         // Check cache for existing result
         let cached_result = {
@@ -750,7 +758,7 @@ impl WorkflowContext {
         }
 
         // Step 2: choose the version for this first execution.
-        let is_replay = self.is_replay.load(Ordering::SeqCst);
+        let is_replay = self.clock.is_replay();
         let version = if is_replay {
             // The actual version is loaded from history markers (seeded into the cache);
             // an uncached changeID during replay predates this change → DEFAULT_VERSION.
@@ -871,7 +879,7 @@ impl WorkflowContext {
         }
 
         // Emit the decision only during execution; on replay it is already in history.
-        if !self.is_replay.load(Ordering::SeqCst) {
+        if !self.clock.is_replay() {
             let command = crate::commands::UpsertSearchAttributesCommand { search_attributes };
             self.command_sink
                 .submit_now(WorkflowCommand::UpsertSearchAttributes(command));
@@ -889,7 +897,7 @@ impl WorkflowContext {
     /// Use this to suppress non-replay-safe side effects (e.g. external logging) when
     /// the dispatcher is re-deriving state from history rather than executing live.
     pub fn is_replaying(&self) -> bool {
-        self.is_replay.load(Ordering::SeqCst)
+        self.clock.is_replay()
     }
 
     /// Whether this run has a previous-run result available (cron workflows).
@@ -1108,16 +1116,28 @@ impl WorkflowContext {
         self.set_current_session(None);
     }
 
-    /// Sleep for a duration (workflow-aware)
-    pub async fn sleep(&self, duration: Duration) {
+    /// Sleep for a duration (workflow-aware).
+    ///
+    /// The timer id is drawn from the deterministic sequence when `sleep` is
+    /// *called*, not when the returned future is first polled. This keeps id
+    /// assignment stable when the future is handed to a racing combinator
+    /// (`tokio::select!` polls branches in random order and may never poll this
+    /// future once another branch is ready) — with lazy assignment, whether the
+    /// timer consumed a sequence number would differ between original execution
+    /// and replay, shifting every later id and diverging from history. The
+    /// timer decision itself is still only submitted when the future is polled.
+    pub fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
         let timer_id = self.next_id();
         let command = WorkflowCommand::StartTimer(StartTimerCommand { timer_id, duration });
-        let _ = self.command_sink.submit(command).await;
+        let sink = self.command_sink.clone();
+        async move {
+            let _ = sink.submit(command).await;
+        }
     }
 
     /// Get current workflow time (deterministic)
     pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
-        let nanos = self.current_time_nanos.load(Ordering::SeqCst);
+        let nanos = self.clock.now_nanos();
         chrono::DateTime::from_timestamp(nanos / 1_000_000_000, (nanos % 1_000_000_000) as u32)
             .unwrap_or_else(chrono::Utc::now)
     }
@@ -1147,7 +1167,7 @@ impl WorkflowContext {
     /// Whether a workflow log statement should be emitted right now: always during live
     /// execution, and during replay only when logging-in-replay is enabled.
     pub fn should_log(&self) -> bool {
-        !self.is_replay.load(Ordering::SeqCst) || self.log_in_replay.load(Ordering::SeqCst)
+        !self.clock.is_replay() || self.log_in_replay.load(Ordering::SeqCst)
     }
 
     /// Emit a workflow log event through `tracing`, suppressed during replay unless
@@ -1457,38 +1477,43 @@ pub struct ContinueAsNewOptions {
 /// Signal channel for receiving signals
 pub struct SignalChannel {
     signal_name: String,
-    signals: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>,
+    signals: SignalQueues,
+    clock: Arc<ReplayClock>,
 }
 
 impl SignalChannel {
-    pub fn new(signal_name: &str, signals: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>) -> Self {
+    pub fn new(signal_name: &str, signals: SignalQueues, clock: Arc<ReplayClock>) -> Self {
         Self {
             signal_name: signal_name.to_string(),
             signals,
+            clock,
         }
     }
 
-    pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        poll_fn(|_cx| {
-            let mut signals = self.signals.lock().unwrap();
-            if let Some(list) = signals.get_mut(&self.signal_name) {
-                if !list.is_empty() {
-                    return Poll::Ready(Some(list.remove(0)));
-                }
+    /// Pop the oldest pending signal payload and advance the deterministic
+    /// clock/replay state past the history position it was recorded at.
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let mut signals = self.signals.lock().unwrap();
+        if let Some(list) = signals.get_mut(&self.signal_name) {
+            if !list.is_empty() {
+                let (event_id, payload) = list.remove(0);
+                self.clock.advance_past(event_id);
+                return Some(payload);
             }
-            Poll::Pending
+        }
+        None
+    }
+
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        poll_fn(|_cx| match self.pop() {
+            Some(payload) => Poll::Ready(Some(payload)),
+            None => Poll::Pending,
         })
         .await
     }
 
     pub fn try_recv(&mut self) -> Option<Vec<u8>> {
-        let mut signals = self.signals.lock().unwrap();
-        if let Some(list) = signals.get_mut(&self.signal_name) {
-            if !list.is_empty() {
-                return Some(list.remove(0));
-            }
-        }
-        None
+        self.pop()
     }
 }
 
