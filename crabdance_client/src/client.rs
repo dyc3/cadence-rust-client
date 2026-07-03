@@ -412,7 +412,7 @@ impl HistoryPageFetcher for WorkflowClient {
         self.service
             .get_workflow_execution_history(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))
+            .map_err(CadenceError::from)
     }
 }
 
@@ -882,7 +882,7 @@ impl Client for WorkflowClient {
             .service
             .start_workflow_execution_with_extensions(request, extensions)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(WorkflowExecutionAsync { workflow_id })
     }
@@ -947,7 +947,7 @@ impl Client for WorkflowClient {
             .service
             .start_workflow_execution_with_extensions(request, extensions)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(Box::new(WorkflowRunImpl {
             client: Arc::new(WorkflowClient {
@@ -995,7 +995,7 @@ impl Client for WorkflowClient {
         self.service
             .signal_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(())
     }
 
@@ -1045,7 +1045,7 @@ impl Client for WorkflowClient {
             .service
             .signal_with_start_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(WorkflowExecution::new(workflow_id, response.run_id))
     }
@@ -1111,7 +1111,7 @@ impl Client for WorkflowClient {
         self.service
             .request_cancel_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(())
     }
 
@@ -1136,7 +1136,7 @@ impl Client for WorkflowClient {
         self.service
             .terminate_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(())
     }
 
@@ -1165,7 +1165,7 @@ impl Client for WorkflowClient {
             .service
             .get_workflow_execution_history(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(HistoryEventIterator::new(
             response.history.map(|h| h.events).unwrap_or_default(),
@@ -1205,7 +1205,7 @@ impl Client for WorkflowClient {
             .service
             .get_workflow_execution_history(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(HistoryEventIterator::new(
             response.history.map(|h| h.events).unwrap_or_default(),
@@ -1242,7 +1242,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_canceled(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
             ActivityCompletionRoute::Failed { reason } => {
                 let request = RespondActivityTaskFailedRequest {
@@ -1254,7 +1254,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_failed(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
             ActivityCompletionRoute::Completed => {
                 let request = RespondActivityTaskCompletedRequest {
@@ -1265,7 +1265,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_completed(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
         }
         Ok(())
@@ -1296,7 +1296,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_canceled_by_id(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
             ActivityCompletionRoute::Failed { reason } => {
                 let request = RespondActivityTaskFailedByIdRequest {
@@ -1311,7 +1311,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_failed_by_id(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
             ActivityCompletionRoute::Completed => {
                 let request = RespondActivityTaskCompletedByIdRequest {
@@ -1325,7 +1325,7 @@ impl Client for WorkflowClient {
                 self.service
                     .respond_activity_task_completed_by_id(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
             }
         }
         Ok(())
@@ -1345,7 +1345,7 @@ impl Client for WorkflowClient {
             .service
             .record_activity_task_heartbeat(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(response.cancel_requested)
     }
 
@@ -1369,7 +1369,7 @@ impl Client for WorkflowClient {
             .service
             .record_activity_task_heartbeat_by_id(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
         Ok(response.cancel_requested)
     }
 
@@ -1403,7 +1403,7 @@ impl Client for WorkflowClient {
             .service
             .list_closed_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1444,7 +1444,7 @@ impl Client for WorkflowClient {
             .service
             .list_open_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1473,7 +1473,7 @@ impl Client for WorkflowClient {
             .service
             .list_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1502,7 +1502,7 @@ impl Client for WorkflowClient {
             .service
             .list_archived_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1530,7 +1530,7 @@ impl Client for WorkflowClient {
             .service
             .scan_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ListWorkflowExecutionsResponse {
             executions: response
@@ -1555,7 +1555,7 @@ impl Client for WorkflowClient {
             .service
             .count_workflow_executions(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(CountWorkflowExecutionsResponse {
             count: response.count,
@@ -1568,7 +1568,7 @@ impl Client for WorkflowClient {
             .service
             .get_search_attributes(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         // Convert IndexedValueType enum to string representation
         let keys = response
@@ -1641,7 +1641,7 @@ impl Client for WorkflowClient {
             .service
             .query_workflow(pb_request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         // Surface the server-side query rejection (close-status mismatch)
         // instead of dropping it, matching Go's QueryWorkflowWithOptions.
@@ -1675,7 +1675,7 @@ impl Client for WorkflowClient {
             .service
             .reset_workflow_execution(req)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(ResetWorkflowExecutionResponse {
             run_id: response.run_id,
@@ -1699,7 +1699,7 @@ impl Client for WorkflowClient {
             .service
             .describe_workflow_execution(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(DescribeWorkflowExecutionResponse {
             execution_configuration: convert_execution_configuration(
@@ -1748,7 +1748,7 @@ impl Client for WorkflowClient {
             .service
             .describe_task_list(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         // Convert proto response to client response
         Ok(DescribeTaskListResponse {
@@ -1787,7 +1787,7 @@ impl Client for WorkflowClient {
         self.service
             .refresh_workflow_tasks(request)
             .await
-            .map_err(|e| CadenceError::Other(e.to_string()))?;
+            .map_err(CadenceError::from)?;
 
         Ok(())
     }
@@ -1871,7 +1871,7 @@ impl WorkflowRun for WorkflowRunImpl {
                     .service
                     .get_workflow_execution_history(request)
                     .await
-                    .map_err(|e| CadenceError::Other(e.to_string()))?;
+                    .map_err(CadenceError::from)?;
 
                 Ok(response.history)
             }

@@ -8,6 +8,8 @@ pub mod client;
 pub mod domain;
 pub mod error;
 pub mod grpc;
+mod retry;
+mod server_error;
 
 pub use auth::{AuthProvider, CustomClaims, JwtAuthProvider};
 pub use client::*;
