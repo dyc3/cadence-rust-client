@@ -502,15 +502,19 @@ impl ReplayEngine {
                 {
                     // Control is used as ID (set by CommandSink)
                     let signal_id = attrs.control.clone().unwrap_or_default();
+
+                    // Pre-create state machine in Initiated state (for replay)
                     self.decisions_helper
-                        .handle_signal_external_workflow_initiated(&signal_id);
-                    self.scheduled_event_id_to_decision_id.insert(
-                        event.event_id,
-                        DecisionId::new(
-                            StateMachineDecisionType::ExternalWorkflowSignal,
-                            signal_id,
-                        ),
+                        .add_initiated_signal_external_workflow(signal_id.clone());
+
+                    let decision_id = DecisionId::new(
+                        StateMachineDecisionType::ExternalWorkflowSignal,
+                        signal_id,
                     );
+                    self.replay_decision_events
+                        .insert(decision_id.clone(), event.clone());
+                    self.scheduled_event_id_to_decision_id
+                        .insert(event.event_id, decision_id);
                 }
             }
             EventType::ExternalWorkflowExecutionSignaled => {
@@ -556,15 +560,19 @@ impl ReplayEngine {
                 {
                     // Control is used as ID
                     let cancel_id = attrs.control.clone().unwrap_or_default();
+
+                    // Pre-create state machine in Initiated state (for replay)
                     self.decisions_helper
-                        .handle_request_cancel_external_workflow_initiated(&cancel_id);
-                    self.scheduled_event_id_to_decision_id.insert(
-                        event.event_id,
-                        DecisionId::new(
-                            StateMachineDecisionType::ExternalWorkflowCancellation,
-                            cancel_id,
-                        ),
+                        .add_initiated_request_cancel_external_workflow(cancel_id.clone());
+
+                    let decision_id = DecisionId::new(
+                        StateMachineDecisionType::ExternalWorkflowCancellation,
+                        cancel_id,
                     );
+                    self.replay_decision_events
+                        .insert(decision_id.clone(), event.clone());
+                    self.scheduled_event_id_to_decision_id
+                        .insert(event.event_id, decision_id);
                 }
             }
             EventType::ExternalWorkflowExecutionCancelRequested => {
@@ -934,6 +942,10 @@ mod tests {
     use crabdance_proto::shared::*;
     use crabdance_workflow::side_effect_serialization::{
         encode_mutable_side_effect_details, encode_side_effect_details, encode_version_details,
+    };
+    use crabdance_workflow::state_machine::{
+        RequestCancelExternalWorkflowDecisionStateMachine,
+        SignalExternalWorkflowDecisionStateMachine,
     };
 
     fn create_simple_event(event_id: i64, event_type: EventType) -> HistoryEvent {
@@ -1588,6 +1600,310 @@ mod tests {
         // the next task's re-execution must re-claim it.
         assert_eq!(engine.unclaimed_replay_events().len(), 1);
         assert!(engine.take_replay_attribute_mismatches().is_empty());
+    }
+
+    fn signal_external_decision(signal_id: &str, workflow_id: &str, signal_name: &str) -> Decision {
+        Decision {
+            decision_type: DecisionType::SignalExternalWorkflowExecution,
+            attributes: Some(
+                DecisionAttributes::SignalExternalWorkflowExecutionDecisionAttributes(Box::new(
+                    SignalExternalWorkflowExecutionDecisionAttributes {
+                        domain: String::new(),
+                        workflow_execution: Some(WorkflowExecution {
+                            workflow_id: workflow_id.to_string(),
+                            run_id: String::new(),
+                        }),
+                        signal_name: signal_name.to_string(),
+                        input: None,
+                        control: Some(signal_id.to_string()),
+                        child_workflow_only: false,
+                    },
+                )),
+            ),
+        }
+    }
+
+    fn signal_initiated_event(
+        event_id: i64,
+        signal_id: &str,
+        workflow_id: &str,
+        signal_name: &str,
+    ) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 1000000000 + event_id * 1000,
+            event_type: EventType::SignalExternalWorkflowExecutionInitiated,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(Box::new(
+                    SignalExternalWorkflowExecutionInitiatedEventAttributes {
+                        workflow_id: workflow_id.to_string(),
+                        run_id: None,
+                        signal_name: signal_name.to_string(),
+                        input: None,
+                        decision_task_completed_event_id: event_id - 1,
+                        control: Some(signal_id.to_string()),
+                        child_workflow_only: false,
+                        domain: None,
+                    },
+                )),
+            ),
+        }
+    }
+
+    fn signal_signaled_event(event_id: i64, initiated_event_id: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 1000000000 + event_id * 1000,
+            event_type: EventType::ExternalWorkflowExecutionSignaled,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::ExternalWorkflowExecutionSignaledEventAttributes(Box::new(
+                    ExternalWorkflowExecutionSignaledEventAttributes {
+                        initiated_event_id,
+                        domain: None,
+                        workflow_execution: None,
+                        control: None,
+                    },
+                )),
+            ),
+        }
+    }
+
+    fn cancel_external_decision(cancel_id: &str, workflow_id: &str) -> Decision {
+        Decision {
+            decision_type: DecisionType::RequestCancelExternalWorkflowExecution,
+            attributes: Some(
+                DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
+                    Box::new(RequestCancelExternalWorkflowExecutionDecisionAttributes {
+                        domain: String::new(),
+                        workflow_execution: Some(WorkflowExecution {
+                            workflow_id: workflow_id.to_string(),
+                            run_id: String::new(),
+                        }),
+                        control: Some(cancel_id.to_string()),
+                        child_workflow_only: false,
+                    }),
+                ),
+            ),
+        }
+    }
+
+    fn cancel_initiated_event(event_id: i64, cancel_id: &str, workflow_id: &str) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 1000000000 + event_id * 1000,
+            event_type: EventType::RequestCancelExternalWorkflowExecutionInitiated,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
+                    Box::new(
+                        RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+                            decision_task_completed_event_id: event_id - 1,
+                            domain: None,
+                            workflow_execution: Some(WorkflowExecution {
+                                workflow_id: workflow_id.to_string(),
+                                run_id: String::new(),
+                            }),
+                            control: Some(cancel_id.to_string()),
+                            child_workflow_only: false,
+                        },
+                    ),
+                ),
+            ),
+        }
+    }
+
+    fn cancel_requested_event(event_id: i64, initiated_event_id: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 1000000000 + event_id * 1000,
+            event_type: EventType::ExternalWorkflowExecutionCancelRequested,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::ExternalWorkflowExecutionCancelRequestedEventAttributes(Box::new(
+                    ExternalWorkflowExecutionCancelRequestedEventAttributes {
+                        initiated_event_id,
+                        domain: None,
+                        workflow_execution: None,
+                    },
+                )),
+            ),
+        }
+    }
+
+    #[test]
+    fn test_signal_external_initiated_precreates_initiated_machine() {
+        // An in-flight external signal (initiated, not yet completed) must be
+        // absorbed by a pre-created Initiated machine, so re-emitting the same
+        // decision is suppressed and no fresh decision is sent to the server.
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[signal_initiated_event(10, "sig-0", "target-wf", "go")])
+            .unwrap();
+
+        let id = DecisionId::new(StateMachineDecisionType::ExternalWorkflowSignal, "sig-0");
+        assert!(engine.decisions_helper.get_decision(&id).is_some());
+        // Pre-created machines are Initiated, not Created, so nothing is pending.
+        assert!(engine.decisions_helper.get_pending_decisions().is_empty());
+
+        // Re-emitting the decision is suppressed by the pre-created machine.
+        let decision = Box::new(SignalExternalWorkflowDecisionStateMachine::new(
+            "sig-0".to_string(),
+            SignalExternalWorkflowExecutionDecisionAttributes {
+                domain: String::new(),
+                workflow_execution: Some(WorkflowExecution {
+                    workflow_id: "target-wf".to_string(),
+                    run_id: String::new(),
+                }),
+                signal_name: "go".to_string(),
+                input: None,
+                control: Some("sig-0".to_string()),
+                child_workflow_only: false,
+            },
+        ));
+        assert!(!engine.decisions_helper.add_decision(decision));
+    }
+
+    #[test]
+    fn test_unclaimed_resolved_signal_external_is_reported() {
+        // A completed external signal that the current code no longer emits is a
+        // missing replay decision.
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                signal_initiated_event(10, "sig-0", "target-wf", "go"),
+                signal_signaled_event(12, 10),
+            ])
+            .unwrap();
+
+        let unclaimed = engine.unclaimed_replay_events();
+        assert_eq!(unclaimed.len(), 1);
+        assert_eq!(unclaimed[0].event_id, 10);
+    }
+
+    #[test]
+    fn test_claimed_signal_external_is_not_reported() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                signal_initiated_event(10, "sig-0", "target-wf", "go"),
+                signal_signaled_event(12, 10),
+            ])
+            .unwrap();
+
+        engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::ExternalWorkflowSignal, "sig-0"),
+            &signal_external_decision("sig-0", "target-wf", "go"),
+        );
+
+        assert!(engine.unclaimed_replay_events().is_empty());
+        assert!(engine.take_replay_attribute_mismatches().is_empty());
+    }
+
+    #[test]
+    fn test_signal_external_changed_signal_name_records_mismatch() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[signal_initiated_event(10, "sig-0", "target-wf", "go")])
+            .unwrap();
+
+        engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::ExternalWorkflowSignal, "sig-0"),
+            &signal_external_decision("sig-0", "target-wf", "stop"),
+        );
+
+        assert!(engine.unclaimed_replay_events().is_empty());
+        let mismatches = engine.take_replay_attribute_mismatches();
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].0.event_id, 10);
+    }
+
+    #[test]
+    fn test_signal_external_changed_target_workflow_records_mismatch() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[signal_initiated_event(10, "sig-0", "target-wf", "go")])
+            .unwrap();
+
+        engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::ExternalWorkflowSignal, "sig-0"),
+            &signal_external_decision("sig-0", "other-wf", "go"),
+        );
+
+        assert!(engine.unclaimed_replay_events().is_empty());
+        let mismatches = engine.take_replay_attribute_mismatches();
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].0.event_id, 10);
+    }
+
+    #[test]
+    fn test_cancel_external_initiated_precreates_initiated_machine() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[cancel_initiated_event(10, "cancel-0", "target-wf")])
+            .unwrap();
+
+        let id = DecisionId::new(
+            StateMachineDecisionType::ExternalWorkflowCancellation,
+            "cancel-0",
+        );
+        assert!(engine.decisions_helper.get_decision(&id).is_some());
+        assert!(engine.decisions_helper.get_pending_decisions().is_empty());
+
+        let decision = Box::new(RequestCancelExternalWorkflowDecisionStateMachine::new(
+            "cancel-0".to_string(),
+            RequestCancelExternalWorkflowExecutionDecisionAttributes {
+                domain: String::new(),
+                workflow_execution: Some(WorkflowExecution {
+                    workflow_id: "target-wf".to_string(),
+                    run_id: String::new(),
+                }),
+                control: Some("cancel-0".to_string()),
+                child_workflow_only: false,
+            },
+        ));
+        assert!(!engine.decisions_helper.add_decision(decision));
+    }
+
+    #[test]
+    fn test_unclaimed_resolved_cancel_external_is_reported() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                cancel_initiated_event(10, "cancel-0", "target-wf"),
+                cancel_requested_event(12, 10),
+            ])
+            .unwrap();
+
+        let unclaimed = engine.unclaimed_replay_events();
+        assert_eq!(unclaimed.len(), 1);
+        assert_eq!(unclaimed[0].event_id, 10);
+    }
+
+    #[test]
+    fn test_cancel_external_changed_target_workflow_records_mismatch() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[cancel_initiated_event(10, "cancel-0", "target-wf")])
+            .unwrap();
+
+        engine.claim_replay_decision(
+            &DecisionId::new(
+                StateMachineDecisionType::ExternalWorkflowCancellation,
+                "cancel-0",
+            ),
+            &cancel_external_decision("cancel-0", "other-wf"),
+        );
+
+        assert!(engine.unclaimed_replay_events().is_empty());
+        let mismatches = engine.take_replay_attribute_mismatches();
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].0.event_id, 10);
     }
 
     #[test]

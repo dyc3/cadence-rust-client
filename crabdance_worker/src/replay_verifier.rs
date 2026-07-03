@@ -174,13 +174,59 @@ pub(crate) fn is_decision_match_event(decision: &Decision, event: &HistoryEvent)
         (
             DecisionType::RequestCancelExternalWorkflowExecution,
             EventType::RequestCancelExternalWorkflowExecutionInitiated,
-        ) => true,
+        ) => {
+            match (&decision.attributes, &event.attributes) {
+                (
+                    Some(DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
+                        dec_attr,
+                    )),
+                    Some(EventAttributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
+                        event_attr,
+                    )),
+                ) => {
+                    // Compare the targeted external workflow id.
+                    let dec_workflow_id = dec_attr
+                        .workflow_execution
+                        .as_ref()
+                        .map(|w| w.workflow_id.as_str())
+                        .unwrap_or_default();
+                    let event_workflow_id = event_attr
+                        .workflow_execution
+                        .as_ref()
+                        .map(|w| w.workflow_id.as_str())
+                        .unwrap_or_default();
+                    dec_workflow_id == event_workflow_id
+                }
+                _ => false,
+            }
+        }
 
         // SignalExternalWorkflowExecution <-> SignalExternalWorkflowExecutionInitiated
         (
             DecisionType::SignalExternalWorkflowExecution,
             EventType::SignalExternalWorkflowExecutionInitiated,
-        ) => true,
+        ) => {
+            match (&decision.attributes, &event.attributes) {
+                (
+                    Some(DecisionAttributes::SignalExternalWorkflowExecutionDecisionAttributes(
+                        dec_attr,
+                    )),
+                    Some(EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(
+                        event_attr,
+                    )),
+                ) => {
+                    // Compare signal name and the targeted external workflow id.
+                    let dec_workflow_id = dec_attr
+                        .workflow_execution
+                        .as_ref()
+                        .map(|w| w.workflow_id.as_str())
+                        .unwrap_or_default();
+                    dec_workflow_id == event_attr.workflow_id
+                        && dec_attr.signal_name == event_attr.signal_name
+                }
+                _ => false,
+            }
+        }
 
         // CancelWorkflowExecution <-> WorkflowExecutionCanceled
         (DecisionType::CancelWorkflowExecution, EventType::WorkflowExecutionCanceled) => true,

@@ -29,6 +29,7 @@ use crabdance_workflow::future::{
 };
 use crabdance_workflow::state_machine::{
     ActivityDecisionStateMachine, ChildWorkflowDecisionStateMachine, DecisionId,
+    RequestCancelExternalWorkflowDecisionStateMachine, SignalExternalWorkflowDecisionStateMachine,
     StateMachineDecisionType, TimerDecisionStateMachine,
 };
 use std::collections::HashMap;
@@ -529,19 +530,6 @@ impl CommandSink for ReplayCommandSink {
                     return Ok(Vec::new());
                 }
                 WorkflowCommand::SignalExternalWorkflow(cmd) => {
-                    let mut engine_lock = engine.lock().unwrap();
-
-                    if let Some(result) =
-                        engine_lock.consume_signal_external_workflow_result(&cmd.signal_id)
-                    {
-                        return match result {
-                            Ok(_) => Ok(Vec::new()),
-                            Err(e) => Err(WorkflowError::ActivityFailed(
-                                activity_error_to_failure_info(&e),
-                            )),
-                        };
-                    }
-
                     let attrs = SignalExternalWorkflowExecutionDecisionAttributes {
                         domain: cmd.domain.unwrap_or_default(),
                         workflow_execution: Some(crabdance_proto::shared::WorkflowExecution {
@@ -554,20 +542,31 @@ impl CommandSink for ReplayCommandSink {
                         child_workflow_only: cmd.child_workflow_only,
                     };
 
-                    engine_lock
-                        .decisions_helper
-                        .signal_external_workflow_execution(cmd.signal_id, attrs);
-                    drop(engine_lock);
-                    // Don't return pending yet, wait for completion?
-                    // Cadence semantics: signal returns Future that completes when signal is *accepted* by external workflow (or at least sent).
-                    // So we treat it like an activity/timer.
-                }
-                WorkflowCommand::RequestCancelExternalWorkflow(cmd) => {
-                    let mut engine_lock = engine.lock().unwrap();
+                    let decision_proto = Decision {
+                        decision_type:
+                            crabdance_proto::shared::DecisionType::SignalExternalWorkflowExecution,
+                        attributes: Some(
+                            crabdance_proto::shared::DecisionAttributes::SignalExternalWorkflowExecutionDecisionAttributes(
+                                Box::new(attrs.clone()),
+                            ),
+                        ),
+                    };
 
-                    if let Some(result) = engine_lock
-                        .consume_request_cancel_external_workflow_result(&cmd.cancellation_id)
-                    {
+                    // Claim the pre-initiated state machine (see the activity arm),
+                    // then check if the signal already completed in history.
+                    let already_completed = {
+                        let mut engine_lock = engine.lock().unwrap();
+                        engine_lock.claim_replay_decision(
+                            &DecisionId::new(
+                                StateMachineDecisionType::ExternalWorkflowSignal,
+                                &cmd.signal_id,
+                            ),
+                            &decision_proto,
+                        );
+                        engine_lock.consume_signal_external_workflow_result(&cmd.signal_id)
+                    };
+
+                    if let Some(result) = already_completed {
                         return match result {
                             Ok(_) => Ok(Vec::new()),
                             Err(e) => Err(WorkflowError::ActivityFailed(
@@ -576,6 +575,27 @@ impl CommandSink for ReplayCommandSink {
                         };
                     }
 
+                    // Try to add decision - if it already exists (from replay), add_decision returns false
+                    let decision = Box::new(SignalExternalWorkflowDecisionStateMachine::new(
+                        cmd.signal_id.clone(),
+                        attrs,
+                    ));
+
+                    {
+                        let mut engine_lock = engine.lock().unwrap();
+                        let added = engine_lock.decisions_helper.add_decision(decision);
+                        note_divergence_if_replaying(
+                            &mut engine_lock,
+                            added,
+                            StateMachineDecisionType::ExternalWorkflowSignal,
+                            &cmd.signal_id,
+                        );
+                    }
+                    // Cadence semantics: signal returns a Future that completes when the
+                    // signal is accepted by the external workflow, observed on a later
+                    // decision task. Block until then (fall through to pending below).
+                }
+                WorkflowCommand::RequestCancelExternalWorkflow(cmd) => {
                     let attrs = RequestCancelExternalWorkflowExecutionDecisionAttributes {
                         domain: cmd.domain.unwrap_or_default(),
                         workflow_execution: Some(crabdance_proto::shared::WorkflowExecution {
@@ -586,10 +606,59 @@ impl CommandSink for ReplayCommandSink {
                         child_workflow_only: cmd.child_workflow_only,
                     };
 
-                    engine_lock
-                        .decisions_helper
-                        .request_cancel_external_workflow_execution(cmd.cancellation_id, attrs);
-                    drop(engine_lock);
+                    let decision_proto = Decision {
+                        decision_type:
+                            crabdance_proto::shared::DecisionType::RequestCancelExternalWorkflowExecution,
+                        attributes: Some(
+                            crabdance_proto::shared::DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
+                                Box::new(attrs.clone()),
+                            ),
+                        ),
+                    };
+
+                    // Claim the pre-initiated state machine (see the activity arm),
+                    // then check if the cancel request already completed in history.
+                    let already_completed = {
+                        let mut engine_lock = engine.lock().unwrap();
+                        engine_lock.claim_replay_decision(
+                            &DecisionId::new(
+                                StateMachineDecisionType::ExternalWorkflowCancellation,
+                                &cmd.cancellation_id,
+                            ),
+                            &decision_proto,
+                        );
+                        engine_lock
+                            .consume_request_cancel_external_workflow_result(&cmd.cancellation_id)
+                    };
+
+                    if let Some(result) = already_completed {
+                        return match result {
+                            Ok(_) => Ok(Vec::new()),
+                            Err(e) => Err(WorkflowError::ActivityFailed(
+                                activity_error_to_failure_info(&e),
+                            )),
+                        };
+                    }
+
+                    // Try to add decision - if it already exists (from replay), add_decision returns false
+                    let decision =
+                        Box::new(RequestCancelExternalWorkflowDecisionStateMachine::new(
+                            cmd.cancellation_id.clone(),
+                            attrs,
+                        ));
+
+                    {
+                        let mut engine_lock = engine.lock().unwrap();
+                        let added = engine_lock.decisions_helper.add_decision(decision);
+                        note_divergence_if_replaying(
+                            &mut engine_lock,
+                            added,
+                            StateMachineDecisionType::ExternalWorkflowCancellation,
+                            &cmd.cancellation_id,
+                        );
+                    }
+                    // Fall through to pending below until the cancel is observed on a
+                    // later decision task.
                 }
                 WorkflowCommand::ScheduleLocalActivity(cmd) => {
                     debug!(activity_id = %cmd.activity_id, "scheduling local activity");

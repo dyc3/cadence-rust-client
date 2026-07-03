@@ -1354,6 +1354,68 @@ impl DecisionsHelper {
         self.decisions.insert(id, Box::new(sm));
     }
 
+    /// Add a signal-external-workflow decision from history replay (already initiated).
+    ///
+    /// Keyed by `control` (the deterministic signal id), so an in-flight signal
+    /// recorded in history is absorbed by this pre-created machine when the
+    /// workflow re-emits it, instead of being re-sent to the server.
+    pub fn add_initiated_signal_external_workflow(&mut self, signal_id: String) {
+        let id = DecisionId::new(
+            StateMachineDecisionType::ExternalWorkflowSignal,
+            signal_id.clone(),
+        );
+        if self.decisions.contains_key(&id) {
+            return; // Already exists
+        }
+
+        // Create with minimal attributes (not needed for replay)
+        let attrs = SignalExternalWorkflowExecutionDecisionAttributes {
+            domain: String::new(),
+            workflow_execution: None,
+            signal_name: String::new(),
+            input: None,
+            control: Some(signal_id.clone()),
+            child_workflow_only: false,
+        };
+        let mut sm = SignalExternalWorkflowDecisionStateMachine::new(signal_id, attrs);
+
+        // Transition to Initiated state (matching history)
+        sm.base.transition_to(DecisionState::DecisionSent);
+        sm.base.transition_to(DecisionState::Initiated);
+
+        self.ordered_decisions.push(id.clone());
+        self.decisions.insert(id, Box::new(sm));
+    }
+
+    /// Add a request-cancel-external-workflow decision from history replay
+    /// (already initiated). Keyed by `control` (the deterministic cancellation
+    /// id), mirroring `add_initiated_signal_external_workflow`.
+    pub fn add_initiated_request_cancel_external_workflow(&mut self, cancel_id: String) {
+        let id = DecisionId::new(
+            StateMachineDecisionType::ExternalWorkflowCancellation,
+            cancel_id.clone(),
+        );
+        if self.decisions.contains_key(&id) {
+            return; // Already exists
+        }
+
+        // Create with minimal attributes (not needed for replay)
+        let attrs = RequestCancelExternalWorkflowExecutionDecisionAttributes {
+            domain: String::new(),
+            workflow_execution: None,
+            control: Some(cancel_id.clone()),
+            child_workflow_only: false,
+        };
+        let mut sm = RequestCancelExternalWorkflowDecisionStateMachine::new(cancel_id, attrs);
+
+        // Transition to Initiated state (matching history)
+        sm.base.transition_to(DecisionState::DecisionSent);
+        sm.base.transition_to(DecisionState::Initiated);
+
+        self.ordered_decisions.push(id.clone());
+        self.decisions.insert(id, Box::new(sm));
+    }
+
     /// Record a side effect marker in workflow history
     pub fn record_side_effect_marker(&mut self, side_effect_id: u64, result: Vec<u8>) {
         let marker_id = format!(
