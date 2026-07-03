@@ -223,8 +223,13 @@ where
 {
     #[error("Activity execution failed: {0}")]
     ExecutionFailed(E),
-    #[error("Activity panicked: {0}")]
-    Panic(E),
+    /// The activity panicked (Go's `PanicError`). `error` carries the panic
+    /// message; `stack_trace` carries the backtrace captured at the catch site
+    /// (empty when none could be captured). Both survive to the
+    /// `cadenceInternal:Panic` wire encoding as the two JSON-framed detail
+    /// values, mirroring Go's `newPanicError(value, stackTrace)`.
+    #[error("Activity panicked: {error}")]
+    Panic { error: E, stack_trace: String },
     #[error("Retryable activity error: {0}")]
     Retryable(E),
     #[error("Non-retryable activity error: {0}")]
@@ -305,6 +310,18 @@ impl ActivityError<BoxError> {
     /// Create an application error
     pub fn application(message: impl Into<String>) -> Self {
         Self::Application(boxed_error(message))
+    }
+
+    /// Construct a panic error carrying the panic `message` and a captured
+    /// `stack_trace`. Rust analogue of Go's `newPanicError(value, stackTrace)`:
+    /// the stack trace survives to the `cadenceInternal:Panic` wire encoding as
+    /// the second JSON-framed detail value. Pass an empty `stack_trace` when the
+    /// catch site could not capture one.
+    pub fn panicked(message: impl Into<String>, stack_trace: impl Into<String>) -> Self {
+        Self::Panic {
+            error: boxed_error(message),
+            stack_trace: stack_trace.into(),
+        }
     }
 
     /// Fail the activity with a custom `reason` and a single typed detail value,

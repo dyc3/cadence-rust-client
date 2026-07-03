@@ -50,8 +50,8 @@ pub fn activity_error_to_cadence(err: &ActivityError) -> CadenceError {
         ActivityError::Custom { reason, details } => {
             CadenceError::Custom(CustomError::new(reason.clone(), details.clone()))
         }
-        ActivityError::Panic(e) => {
-            CadenceError::Panic(PanicError::new(e.to_string(), String::new()))
+        ActivityError::Panic { error, stack_trace } => {
+            CadenceError::Panic(PanicError::new(error.to_string(), stack_trace.clone()))
         }
         ActivityError::Timeout(t) => CadenceError::Timeout(TimeoutError::new(
             proto_to_core_timeout(*t),
@@ -90,9 +90,9 @@ pub fn reconstruct_activity_error(reason: &str, details: &[u8]) -> ActivityError
                 details: (!bytes.is_empty()).then(|| bytes.to_vec()),
             }
         }
-        CadenceError::Panic(err) => ActivityError::Panic(crabdance_workflow::future::boxed_error(
-            err.message().to_string(),
-        )),
+        CadenceError::Panic(err) => {
+            ActivityError::panicked(err.message().to_string(), err.stack_trace().to_string())
+        }
         CadenceError::Generic(err) => ActivityError::execution_failed(err.message().to_string()),
         CadenceError::Custom(err) => ActivityError::Custom {
             reason: err.reason().to_string(),
@@ -183,8 +183,10 @@ mod tests {
 
     #[test]
     fn test_activity_panic_encodes_message_and_empty_stack() {
-        let err = ActivityError::Panic(crabdance_workflow::future::boxed_error("kaboom"));
-        let ActivityError::Panic(inner) = &err else {
+        // A panic captured without a stack trace still encodes the message and an
+        // empty second detail value (Go's `newPanicError(value, "")`).
+        let err = ActivityError::panicked("kaboom", "");
+        let ActivityError::Panic { error: inner, .. } = &err else {
             unreachable!()
         };
         let expected_msg = inner.to_string();
@@ -197,6 +199,34 @@ mod tests {
         let (msg, st) = crabdance_core::decode_panic_details(&details);
         assert!(msg.contains("kaboom"));
         assert_eq!(st, "");
+    }
+
+    #[test]
+    fn test_activity_panic_stack_trace_round_trips() {
+        // A panic carrying a captured stack trace must propagate that stack into
+        // the encoded `PanicError` (not the empty string) and survive the
+        // encode -> construct -> reconstruct round-trip. This is the #89 fix:
+        // previously the stack was always dropped at this boundary.
+        let stack = "activity for tasklist [panic]:\n    at frame_one\n    at frame_two";
+        let err = ActivityError::panicked("kaboom", stack);
+
+        // Encode side: the stack reaches the wire details, not an empty string.
+        let cadence = activity_error_to_cadence(&err);
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        assert_eq!(reason, crabdance_core::ERR_REASON_PANIC);
+        let (decoded_msg, decoded_stack) = crabdance_core::decode_panic_details(&details);
+        assert!(decoded_msg.contains("kaboom"));
+        assert_eq!(decoded_stack, stack);
+
+        // Reconstruct side: a history event carrying the panic reconstructs an
+        // `ActivityError::Panic` whose stack_trace matches the original.
+        match reconstruct_activity_error(&reason, &details) {
+            ActivityError::Panic { error, stack_trace } => {
+                assert!(error.to_string().contains("kaboom"));
+                assert_eq!(stack_trace, stack);
+            }
+            other => panic!("expected panic, got {other:?}"),
+        }
     }
 
     #[test]

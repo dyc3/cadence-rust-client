@@ -52,9 +52,9 @@ fn activity_error_to_failure_info(error: &crate::registry::ActivityError) -> Act
             details: None,
             retryable: false,
         },
-        ActivityError::Panic(err) => ActivityFailureInfo {
+        ActivityError::Panic { error, .. } => ActivityFailureInfo {
             failure_type: ActivityFailureType::Panic,
-            message: err.to_string(),
+            message: error.to_string(),
             details: None,
             retryable: false,
         },

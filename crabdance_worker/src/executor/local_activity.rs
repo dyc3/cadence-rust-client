@@ -229,10 +229,12 @@ impl LocalActivityExecutor {
         // Execute with timeout
         match tokio::time::timeout(remaining, async move {
             tokio::spawn(future).await.map_err(|e| {
-                ActivityError::Panic(crabdance_workflow::future::boxed_error(format!(
-                    "Activity panicked: {}",
-                    e
-                )))
+                // Local activities run on a spawned task, so the panic surfaces as a
+                // JoinError on a different thread than the one that panicked; no
+                // backtrace can be correlated here, so the stack trace is empty (the
+                // panic message is still preserved). The main (non-local) activity
+                // path captures a real stack trace — see `panic_capture`.
+                ActivityError::panicked(format!("Activity panicked: {e}"), String::new())
             })?
         })
         .await
@@ -296,7 +298,7 @@ fn should_retry(error: &ActivityError, retry_policy: &Option<RetryPolicy>, attem
             true
         }
         ActivityError::ExecutionFailed(_)
-        | ActivityError::Panic(_)
+        | ActivityError::Panic { .. }
         | ActivityError::Application(_)
         | ActivityError::Custom { .. } => {
             debug!("execution error, will retry");

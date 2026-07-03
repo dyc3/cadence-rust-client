@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use tokio::sync::{broadcast, oneshot, Mutex};
 use tracing::{error, info, warn};
 
@@ -453,8 +454,18 @@ impl ActivityTaskHandler {
         #[cfg(feature = "otel")]
         crate::otel::set_remote_parent(&exec_span, task.header.as_ref());
 
-        // Execute with panic recovery using tokio::spawn
-        let result = tokio::spawn(tracing::Instrument::instrument(future, exec_span)).await;
+        // Execute with panic recovery via `catch_unwind`. A process-wide panic hook
+        // (installed once) records the backtrace of the panicking activity into a
+        // thread-local slot so we can thread it into the encoded `PanicError`,
+        // mirroring Go's `getStackTraceRaw` + `newPanicError(value, stackTrace)` at
+        // the activity recover site. Catching inline (rather than via
+        // `tokio::spawn`) keeps the panic and the capture on the same thread, which
+        // is what lets `take_captured_backtrace` recover the right stack.
+        crate::panic_capture::install_panic_backtrace_hook();
+        let instrumented = tracing::Instrument::instrument(future, exec_span);
+        let result = std::panic::AssertUnwindSafe(instrumented)
+            .catch_unwind()
+            .await;
 
         // Stop heartbeat
         let _ = cancel_heartbeat_tx.send(());
@@ -472,19 +483,26 @@ impl ActivityTaskHandler {
                 );
                 Err(e)
             }
-            Err(join_error) => {
-                let panic_msg = if join_error.is_panic() {
-                    format!("Activity panicked: {}", join_error)
+            Err(panic_payload) => {
+                let panic_msg = if let Some(s) = panic_payload.downcast_ref::<String>() {
+                    s.clone()
+                } else if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                    s.to_string()
                 } else {
-                    format!("Activity task cancelled: {}", join_error)
+                    "Unknown panic".to_string()
                 };
+                // The panic hook stashed the backtrace on this thread during
+                // unwinding; recover it now (empty if unavailable).
+                let stack_trace =
+                    crate::panic_capture::take_captured_backtrace().unwrap_or_default();
                 error!(
                     activity_type = %activity_type,
                     panic_msg = %panic_msg,
                     "activity panicked"
                 );
-                Err(ActivityError::Panic(
-                    crabdance_workflow::future::boxed_error(panic_msg),
+                Err(ActivityError::panicked(
+                    format!("Activity panicked: {panic_msg}"),
+                    stack_trace,
                 ))
             }
         };
@@ -668,13 +686,15 @@ mod tests {
         }
 
         // Panic: reason is cadenceInternal:Panic; details are two JSON values
-        // (message, stack trace).
+        // (message, stack trace). The captured stack trace propagates through the
+        // encoding rather than being replaced with an empty string.
         let (reason, details) =
-            activity_failure_reason(&ActivityError::Panic(boxed_error("kaboom")));
+            activity_failure_reason(&ActivityError::panicked("kaboom", "frame_a\nframe_b"));
         assert_eq!(reason, ERR_REASON_PANIC);
-        let (msg, _stack) =
+        let (msg, stack) =
             crabdance_core::decode_panic_details(&details.expect("panic carries details"));
         assert!(msg.contains("kaboom"));
+        assert_eq!(stack, "frame_a\nframe_b");
 
         // Cancellation: cadenceInternal:Canceled, no details.
         let (reason, details) = activity_failure_reason(&ActivityError::cancelled());
