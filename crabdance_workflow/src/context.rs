@@ -4,7 +4,7 @@
 //! scheduling activities, child workflows, handling signals, and more.
 
 use crate::commands::{
-    RecordMarkerCommand, ScheduleActivityCommand, ScheduleLocalActivityCommand,
+    CancelTimerCommand, RecordMarkerCommand, ScheduleActivityCommand, ScheduleLocalActivityCommand,
     StartChildWorkflowCommand, StartTimerCommand, WorkflowCommand,
 };
 use crate::local_activity::LocalActivityMarkerData;
@@ -1205,14 +1205,36 @@ impl WorkflowContext {
         self.now()
     }
 
-    /// Create a timer
-    pub fn new_timer(&self, duration: Duration) -> TimerFuture {
+    /// Create a cancellable workflow timer that fires after `duration`.
+    ///
+    /// Returns a [`CancellableTimer`], which is a `Future`: awaiting it resolves
+    /// `Ok(())` when the timer fires and `Err(`[`TimerCanceled`]`)` if it is
+    /// cancelled first. To cancel, take a [`TimerCancelHandle`] with
+    /// [`CancellableTimer::cancel_handle`] *before* awaiting (awaiting consumes the
+    /// timer) and call [`TimerCancelHandle::cancel`] from another `select!` branch
+    /// or task. Cancelling a started timer submits a `CancelTimer` decision (Go's
+    /// timer-cancel semantics) and resolves the future as cancelled; cancelling a
+    /// timer that already fired is a no-op.
+    ///
+    /// Like [`sleep`](Self::sleep), the timer id is drawn from the deterministic
+    /// sequence when `new_timer` is *called*, not when the future is first polled,
+    /// so id assignment stays stable under racing combinators during replay.
+    ///
+    /// For a fire-and-forget delay that cannot be cancelled, prefer
+    /// [`sleep`](Self::sleep).
+    pub fn new_timer(&self, duration: Duration) -> CancellableTimer {
         let timer_id = self.next_id();
-        let command = WorkflowCommand::StartTimer(StartTimerCommand { timer_id, duration });
+        let command = WorkflowCommand::StartTimer(StartTimerCommand {
+            timer_id: timer_id.clone(),
+            duration,
+        });
         let future = self.command_sink.submit(command);
-        Box::pin(async move {
-            let _ = future.await;
-        })
+        let handle = TimerCancelHandle {
+            timer_id,
+            sink: self.command_sink.clone(),
+            canceled: Arc::new(AtomicBool::new(false)),
+        };
+        CancellableTimer { future, handle }
     }
 
     /// Enable or disable workflow log emission during replay (Go's
@@ -1594,6 +1616,117 @@ impl CancellationChannel {
             }
         })
         .await
+    }
+}
+
+/// Error returned by awaiting a [`CancellableTimer`] that was cancelled before it fired.
+///
+/// Cancellation is deterministic workflow control flow, not a failure: it is the
+/// Rust analogue of Go's `CanceledError` delivered to a cancelled timer future.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("timer was cancelled before it fired")]
+pub struct TimerCanceled;
+
+/// A cheap, cloneable handle used to cancel a [`CancellableTimer`].
+///
+/// Obtain one with [`CancellableTimer::cancel_handle`] before awaiting the timer,
+/// then hand it to another `select!` branch or spawned task and call
+/// [`cancel`](Self::cancel). Cancelling is idempotent and is a no-op once the timer
+/// has fired or been cancelled.
+#[derive(Clone)]
+pub struct TimerCancelHandle {
+    timer_id: String,
+    sink: Arc<dyn CommandSink>,
+    canceled: Arc<AtomicBool>,
+}
+
+impl TimerCancelHandle {
+    /// The deterministic id of the timer this handle cancels.
+    pub fn timer_id(&self) -> &str {
+        &self.timer_id
+    }
+
+    /// Whether cancellation has already been requested through this timer.
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+
+    /// Request cancellation of the timer.
+    ///
+    /// Submits a `CancelTimer` decision for the timer (driving the timer decision
+    /// state machine's cancel transition) and causes the paired [`CancellableTimer`]
+    /// future to resolve with [`TimerCanceled`]. Idempotent: repeated calls, or a
+    /// call after the timer already fired, do nothing.
+    ///
+    /// The `CancelTimer` command is submitted synchronously and in order (like a
+    /// marker), so it cannot be reordered relative to surrounding workflow decisions
+    /// — a determinism requirement.
+    pub fn cancel(&self) {
+        // Only the first cancellation submits a decision; later calls are no-ops.
+        if self.canceled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.sink
+            .submit_now(WorkflowCommand::CancelTimer(CancelTimerCommand {
+                timer_id: self.timer_id.clone(),
+            }));
+    }
+}
+
+/// A cancellable workflow timer returned by [`WorkflowContext::new_timer`].
+///
+/// This is a `Future`: awaiting it resolves `Ok(())` when the timer fires and
+/// `Err(`[`TimerCanceled`]`)` if it is cancelled first (see
+/// [`cancel_handle`](Self::cancel_handle)).
+pub struct CancellableTimer {
+    future: Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>,
+    handle: TimerCancelHandle,
+}
+
+impl CancellableTimer {
+    /// Obtain a [`TimerCancelHandle`] for this timer.
+    ///
+    /// Call this *before* awaiting the timer — awaiting consumes the
+    /// `CancellableTimer` — then use the returned handle to cancel it from
+    /// elsewhere.
+    pub fn cancel_handle(&self) -> TimerCancelHandle {
+        self.handle.clone()
+    }
+
+    /// The deterministic id assigned to this timer.
+    pub fn timer_id(&self) -> &str {
+        self.handle.timer_id()
+    }
+}
+
+impl Future for CancellableTimer {
+    type Output = Result<(), TimerCanceled>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        // Poll the underlying StartTimer submission first: its first poll is what
+        // registers/claims the timer decision against replay history (and, during
+        // replay, consumes the recorded result). Only when it is still pending do we
+        // let a pending cancellation resolve the future — so a cancelled-but-awaited
+        // timer both resolves as cancelled *and* has its decision claimed during
+        // replay.
+        match self.future.as_mut().poll(cx) {
+            // The timer fired.
+            Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+            // During replay of a cancelled timer, the recorded result is a
+            // cancellation rather than a firing.
+            Poll::Ready(Err(WorkflowError::Cancelled)) => Poll::Ready(Err(TimerCanceled)),
+            // Any other resolution is treated as the timer completing.
+            Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
+            Poll::Pending => {
+                // The StartTimer submission is still in flight; a cancellation
+                // request resolves the timer as cancelled.
+                if self.handle.canceled.load(Ordering::SeqCst) {
+                    Poll::Ready(Err(TimerCanceled))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
     }
 }
 

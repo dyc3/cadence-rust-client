@@ -287,6 +287,12 @@ impl CommandSink for InMemoryCommandSink {
                     key,
                 })
             }
+            // Cancelling a timer is a deterministic acknowledgement in an in-memory run:
+            // the paired `CancellableTimer` future resolves as cancelled from its own
+            // flag, so the pending `TimerEntry` is simply abandoned (harmless — it only
+            // ever advances the mock clock if later fired). Recorded above so
+            // `recorded_commands` reflects the cancellation.
+            WorkflowCommand::CancelTimer(_) => Box::pin(async { Ok(Vec::new()) }),
             // Markers (side effects, mutable side effects, version) and search-attribute
             // upserts are deterministic acknowledgements in an in-memory run.
             WorkflowCommand::RecordMarker(_) | WorkflowCommand::UpsertSearchAttributes(_) => {
@@ -604,7 +610,8 @@ mod tests {
             // Two concurrent timers; the shorter one should resolve first but both fire.
             let short = ctx.new_timer(Duration::from_secs(5));
             let long = ctx.new_timer(Duration::from_secs(10));
-            futures::future::join(short, long).await;
+            let (short_res, long_res) = futures::future::join(short, long).await;
+            assert!(short_res.is_ok() && long_res.is_ok(), "both timers fire");
             Ok(Vec::new())
         });
 
@@ -615,6 +622,57 @@ mod tests {
             .filter(|c| matches!(c, CommandRecord::StartTimer { .. }))
             .collect();
         assert_eq!(timers.len(), 2);
+    }
+
+    #[test]
+    fn cancelled_timer_future_resolves_as_cancelled() {
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let timer = ctx.new_timer(Duration::from_secs(60));
+            let handle = timer.cancel_handle();
+            // Cancel before awaiting: the future must resolve as cancelled rather
+            // than waiting out the (never-firing, since cancelled) 60s timer.
+            handle.cancel();
+            let was_cancelled = timer.await.is_err();
+            Ok(vec![was_cancelled as u8])
+        });
+
+        let result = outcome.into_completed().expect("should complete").unwrap();
+        assert_eq!(result, vec![1], "timer future should resolve as cancelled");
+
+        // Both the StartTimer and the CancelTimer were recorded, in order.
+        let commands = driver.recorded_commands();
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::StartTimer { .. })));
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::CancelTimer { .. })));
+    }
+
+    #[test]
+    fn cancel_handle_is_idempotent() {
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context();
+
+        let _ = driver.run(async move {
+            let timer = ctx.new_timer(Duration::from_secs(60));
+            let handle = timer.cancel_handle();
+            handle.cancel();
+            handle.cancel(); // second cancel is a no-op
+            let _ = timer.await;
+            Ok(Vec::new())
+        });
+
+        // Only a single CancelTimer command is recorded despite two cancel() calls.
+        let cancels = driver
+            .recorded_commands()
+            .into_iter()
+            .filter(|c| matches!(c, CommandRecord::CancelTimer { .. }))
+            .count();
+        assert_eq!(cancels, 1);
     }
 
     #[test]

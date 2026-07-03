@@ -489,18 +489,24 @@ impl CommandSink for ReplayCommandSink {
                     };
 
                     // Claim the pre-initiated state machine (see the activity arm),
-                    // then check if the timer already fired.
-                    let already_fired = {
+                    // then check whether the timer already resolved in history.
+                    let recorded_result = {
                         let mut engine_lock = engine.lock().unwrap();
                         engine_lock.claim_replay_decision(
                             &DecisionId::new(StateMachineDecisionType::Timer, &cmd.timer_id),
                             &decision_proto,
                         );
-                        engine_lock.consume_timer_result(&cmd.timer_id).is_some()
+                        engine_lock.consume_timer_result(&cmd.timer_id)
                     };
 
-                    if already_fired {
-                        return Ok(Vec::new());
+                    if let Some(result) = recorded_result {
+                        // A recorded `TimerFired` resolves the timer as fired; a recorded
+                        // `TimerCanceled` (stored as an error) resolves it as cancelled so
+                        // the `CancellableTimer` future observes the cancellation.
+                        return match result {
+                            Ok(_) => Ok(Vec::new()),
+                            Err(_) => Err(WorkflowError::Cancelled),
+                        };
                     }
 
                     // Try to add decision - if it already exists (from replay), add_decision returns false
@@ -2421,6 +2427,29 @@ mod tests {
         }
     }
 
+    fn timer_canceled(
+        event_id: i64,
+        started_event_id: i64,
+        timer_id: &str,
+        ts: i64,
+    ) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::TimerCanceled,
+            attributes: Some(EventAttributes::TimerCanceledEventAttributes(Box::new(
+                crabdance_proto::shared::TimerCanceledEventAttributes {
+                    timer_id: timer_id.to_string(),
+                    started_event_id,
+                    decision_task_completed_event_id: event_id - 1,
+                    identity: "test-worker".to_string(),
+                },
+            ))),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
     fn activity_scheduled(
         event_id: i64,
         activity_id: &str,
@@ -3014,6 +3043,168 @@ mod tests {
             complete_result(&decisions),
             Some(b"confirmed".to_vec()),
             "the signal branch completes the workflow: {decisions:?}"
+        );
+    }
+
+    fn has_cancel_timer(decisions: &[Decision], timer_id: &str) -> bool {
+        decisions.iter().any(|d| match &d.attributes {
+            Some(crabdance_proto::shared::DecisionAttributes::CancelTimerDecisionAttributes(a)) => {
+                a.timer_id == timer_id
+            }
+            _ => false,
+        })
+    }
+
+    /// Starts a cancellable timer, waits for the `cancel` signal, then cancels the
+    /// timer and reports whether the timer future resolved as cancelled.
+    #[derive(Clone)]
+    struct CancelTimerOnSignalWorkflow;
+
+    impl Workflow for CancelTimerOnSignalWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let timer = ctx.new_timer(Duration::from_secs(30));
+                let handle = timer.cancel_handle();
+                let mut signal = ctx.get_signal_channel("cancel");
+                let _ = signal.recv().await;
+                handle.cancel();
+                let cancelled = timer.await.is_err();
+                Ok(vec![cancelled as u8])
+            })
+        }
+    }
+
+    /// AC #2: cancelling a started timer emits a `CancelTimer` decision and the
+    /// timer future resolves as cancelled (the workflow completes with `[1]`).
+    #[tokio::test]
+    async fn test_cancel_started_timer_emits_cancel_timer_decision() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("CancelTimerOnSignal", Box::new(CancelTimerOnSignalWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Task 1 started the timer (id "0"); the `cancel` signal then arrives, so
+        // task 2 cancels the still-running timer.
+        let events = vec![
+            history_started("CancelTimerOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            HistoryEvent {
+                event_id: 6,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("cancel-wf", "r1", "CancelTimerOnSignal", events, 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "cancelling a started timer must not fail the workflow: {decisions:?}"
+        );
+        assert!(
+            has_cancel_timer(&decisions, "0"),
+            "a CancelTimer decision must be emitted for the started timer: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the timer future must resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    /// AC #3: replaying a history that already contains `TimerCanceled` matches —
+    /// the workflow re-runs, observes the cancellation, and does *not* re-emit a
+    /// `CancelTimer` decision (that decision is already in history).
+    #[tokio::test]
+    async fn test_replay_with_timer_canceled_does_not_reemit_cancel() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("CancelTimerOnSignal", Box::new(CancelTimerOnSignalWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        let t3 = 4_000_000_000_000i64;
+
+        // Full replay of a completed cancellation: the timer was started (evt5),
+        // the signal arrived (evt6), the CancelTimer decision was made and recorded
+        // as TimerCanceled (evt10), and now the final decision task re-runs the
+        // workflow. No new timer decision should be produced.
+        let events = vec![
+            history_started("CancelTimerOnSignal", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            HistoryEvent {
+                event_id: 6,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "cancel".to_string(),
+                            input: Some(Vec::new()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+            decision_completed(9, t2),
+            timer_canceled(10, 5, "0", t2),
+            decision_scheduled(11, t3),
+            decision_started(12, t3),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task(
+            "replay-cancel-wf",
+            "r1",
+            "CancelTimerOnSignal",
+            events,
+            8,
+            12,
+        );
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "replaying a TimerCanceled history must match, not fail: {decisions:?}"
+        );
+        assert!(
+            !has_cancel_timer(&decisions, "0"),
+            "a CancelTimer already in history must not be re-emitted: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![1]),
+            "the replayed timer future must still resolve as cancelled: {decisions:?}"
         );
     }
 

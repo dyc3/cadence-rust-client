@@ -320,8 +320,14 @@ impl ReplayEngine {
                 {
                     let timer_id = &attrs.timer_id;
 
-                    // Pre-create state machine in Initiated state (for replay)
+                    // On a full (cache-miss) replay, pre-create the machine directly in
+                    // Initiated state. On a sticky replay the machine already exists (in
+                    // DecisionSent from the task that emitted StartTimer), so also drive
+                    // the initiated transition to advance DecisionSent -> Initiated; this
+                    // is what lets a subsequent cancel reach CanceledAfterInitiated and
+                    // emit CancelTimer.
                     self.decisions_helper.add_initiated_timer(timer_id.clone());
+                    self.decisions_helper.handle_timer_started(timer_id);
 
                     let decision_id = DecisionId::new(StateMachineDecisionType::Timer, timer_id);
                     self.replay_decision_events

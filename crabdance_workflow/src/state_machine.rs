@@ -287,21 +287,27 @@ impl DecisionStateMachine for TimerDecisionStateMachine {
     }
 
     fn is_done(&self) -> bool {
-        matches!(
-            self.base.state,
-            DecisionState::Completed | DecisionState::CanceledBeforeInitiated
-        )
+        // Mirrors Go's `timerDecisionStateMachine.isDone`: a timer is done once it
+        // completes *or* is cancelled. The `canceled` flag makes the timer future
+        // resolve as soon as cancellation is requested, even though the machine may
+        // still owe a `CancelTimer` decision.
+        self.base.state == DecisionState::Completed || self.canceled
     }
 
     fn get_decision(&self) -> Option<ProtoDecision> {
+        // Mirrors Go's `timerDecisionStateMachine.getDecision`: only two states emit
+        // a decision — `Created` starts the timer, `CanceledAfterInitiated` cancels a
+        // started timer. Cancelling before the `StartTimer` decision is sent moves the
+        // machine to `Completed` (see `cancel`), which emits nothing, so a
+        // created-then-cancelled timer produces no net decisions.
         match self.base.state {
-            DecisionState::Created if !self.canceled => Some(ProtoDecision {
+            DecisionState::Created => Some(ProtoDecision {
                 decision_type: ProtoDecisionType::StartTimer,
                 attributes: Some(DecisionAttributes::StartTimerDecisionAttributes(Box::new(
                     self.attributes.clone(),
                 ))),
             }),
-            DecisionState::Created if self.canceled => Some(ProtoDecision {
+            DecisionState::CanceledAfterInitiated => Some(ProtoDecision {
                 decision_type: ProtoDecisionType::CancelTimer,
                 attributes: Some(DecisionAttributes::CancelTimerDecisionAttributes(Box::new(
                     CancelTimerDecisionAttributes {
@@ -314,56 +320,136 @@ impl DecisionStateMachine for TimerDecisionStateMachine {
     }
 
     fn cancel(&mut self) {
+        // Mirrors Go's `decisionStateMachineBase.cancel` (via the timer override that
+        // sets `canceled`):
+        //   Created                        -> Completed              (no decisions ever sent)
+        //   DecisionSent                   -> CanceledBeforeInitiated (await TimerStarted)
+        //   Initiated                      -> CanceledAfterInitiated  (emits CancelTimer)
+        //   Completed / already-cancelled  -> no-op (cancelling a finished timer is legal)
         self.canceled = true;
-        if self.base.state == DecisionState::Created {
-            self.base
-                .transition_to(DecisionState::CanceledBeforeInitiated);
+        match self.base.state {
+            DecisionState::Created => {
+                self.base.transition_to(DecisionState::Completed);
+            }
+            DecisionState::DecisionSent => {
+                self.base
+                    .transition_to(DecisionState::CanceledBeforeInitiated);
+            }
+            DecisionState::Initiated => {
+                self.base
+                    .transition_to(DecisionState::CanceledAfterInitiated);
+            }
+            // Completed / CompletedAfterCancellationDecisionSent and the intermediate
+            // cancel states are legitimate no-ops (Go treats a repeat cancel as legal).
+            _ => {}
         }
     }
 
     fn handle_started_event(&mut self) {
-        // Timers don't have started events
+        // Timers have no started event (Go's base `handleStartedEvent` only appends
+        // to history and does not change state).
     }
 
     fn handle_cancel_initiated_event(&mut self) {
-        if self.base.state == DecisionState::CanceledBeforeInitiated {
-            self.base
-                .transition_to(DecisionState::CancellationDecisionSent);
-        }
+        // Go's base `handleCancelInitiatedEvent` performs no state change (it is only
+        // valid from `CancellationDecisionSent`); timers never observe a distinct
+        // cancel-initiated history event, so this is a no-op.
     }
 
     fn handle_canceled_event(&mut self) {
-        if self.base.state == DecisionState::CancellationDecisionSent {
-            self.base.transition_to(DecisionState::Completed);
-        }
-    }
-
-    fn handle_cancel_failed_event(&mut self) {}
-
-    fn handle_completion_event(&mut self) {
+        // Go's base `handleCanceledEvent`: CancellationDecisionSent -> Completed.
+        //
+        // Extended for this crate's pre-seed replay model: a full (cache-miss) replay
+        // reconstructs the timer only up to `Initiated` from the `TimerStarted` event,
+        // so a recorded `TimerCanceled` must also drive it to a terminal, no-decision
+        // state. Without this, the re-executing workflow's `cancel()` would move the
+        // machine `Initiated -> CanceledAfterInitiated` and wrongly re-emit a
+        // `CancelTimer` decision that is already in history.
+        self.canceled = true;
         if matches!(
             self.base.state,
-            DecisionState::Initiated | DecisionState::DecisionSent
+            DecisionState::CancellationDecisionSent
+                | DecisionState::Initiated
+                | DecisionState::CanceledAfterInitiated
+                | DecisionState::CanceledBeforeInitiated
         ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
 
+    fn handle_cancel_failed_event(&mut self) {
+        // Mirrors Go's `timerDecisionStateMachine.handleCancelFailedEvent`:
+        //   CancellationDecisionSent               -> Initiated (cancel didn't take; timer lives on)
+        //   CompletedAfterCancellationDecisionSent -> Completed
+        match self.base.state {
+            DecisionState::CancellationDecisionSent => {
+                self.base.transition_to(DecisionState::Initiated);
+            }
+            DecisionState::CompletedAfterCancellationDecisionSent => {
+                self.base.transition_to(DecisionState::Completed);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_completion_event(&mut self) {
+        // Mirrors Go's base `handleCompletionEvent` (timer fired):
+        //   Initiated | CanceledAfterInitiated -> Completed
+        //   CancellationDecisionSent           -> CompletedAfterCancellationDecisionSent
+        match self.base.state {
+            DecisionState::Initiated | DecisionState::CanceledAfterInitiated => {
+                self.base.transition_to(DecisionState::Completed);
+            }
+            DecisionState::CancellationDecisionSent => {
+                self.base
+                    .transition_to(DecisionState::CompletedAfterCancellationDecisionSent);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_initiation_failed_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
+        // Mirrors Go's base `handleInitiationFailedEvent`.
+        if matches!(
+            self.base.state,
+            DecisionState::Initiated
+                | DecisionState::DecisionSent
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
 
     fn handle_initiated_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
-            self.base.transition_to(DecisionState::Initiated);
+        // Mirrors Go's base `handleInitiatedEvent`:
+        //   DecisionSent             -> Initiated
+        //   CanceledBeforeInitiated  -> CanceledAfterInitiated (a timer cancelled while the
+        //                               StartTimer was in flight now owes a CancelTimer)
+        match self.base.state {
+            DecisionState::DecisionSent => {
+                self.base.transition_to(DecisionState::Initiated);
+            }
+            DecisionState::CanceledBeforeInitiated => {
+                self.base
+                    .transition_to(DecisionState::CanceledAfterInitiated);
+            }
+            _ => {}
         }
     }
 
     fn handle_decision_sent(&mut self) {
-        if self.base.state == DecisionState::Created {
-            self.base.transition_to(DecisionState::DecisionSent);
+        // Mirrors Go's `timerDecisionStateMachine.handleDecisionSent`:
+        //   CanceledAfterInitiated -> CancellationDecisionSent (the CancelTimer was sent)
+        //   Created                -> DecisionSent              (the StartTimer was sent)
+        match self.base.state {
+            DecisionState::CanceledAfterInitiated => {
+                self.base
+                    .transition_to(DecisionState::CancellationDecisionSent);
+            }
+            DecisionState::Created => {
+                self.base.transition_to(DecisionState::DecisionSent);
+            }
+            _ => {}
         }
     }
 }
@@ -1448,5 +1534,170 @@ impl DecisionsHelper {
 impl Default for DecisionsHelper {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod timer_state_machine_tests {
+    use super::*;
+
+    fn new_timer() -> TimerDecisionStateMachine {
+        TimerDecisionStateMachine::new(
+            "timer-1".to_string(),
+            StartTimerDecisionAttributes {
+                timer_id: "timer-1".to_string(),
+                start_to_fire_timeout_seconds: 10,
+            },
+        )
+    }
+
+    fn decision_type(sm: &TimerDecisionStateMachine) -> Option<ProtoDecisionType> {
+        sm.get_decision().map(|d| d.decision_type)
+    }
+
+    /// A freshly created timer offers the `StartTimer` decision.
+    #[test]
+    fn test_created_offers_start_timer() {
+        let sm = new_timer();
+        assert_eq!(sm.state(), DecisionState::Created);
+        assert_eq!(decision_type(&sm), Some(ProtoDecisionType::StartTimer));
+        assert!(!sm.is_done());
+    }
+
+    /// AC #1: cancelling before the `StartTimer` decision is sent (`Created`)
+    /// moves straight to `Completed` and emits *no* decision — no net timer
+    /// decisions. Mirrors Go's `Created --cancel--> Completed`.
+    #[test]
+    fn test_cancel_in_created_yields_no_decision() {
+        let mut sm = new_timer();
+        sm.cancel();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert_eq!(decision_type(&sm), None);
+        assert!(sm.is_done());
+    }
+
+    /// AC #2/#4: a started (Initiated) timer that is cancelled reaches
+    /// `CanceledAfterInitiated` and emits a `CancelTimer` decision; once that
+    /// decision is sent it moves to `CancellationDecisionSent`, and the
+    /// `TimerCanceled` history event completes it.
+    #[test]
+    fn test_cancel_after_initiated_emits_cancel_timer() {
+        let mut sm = new_timer();
+        sm.handle_decision_sent(); // Created -> DecisionSent
+        assert_eq!(sm.state(), DecisionState::DecisionSent);
+        sm.handle_initiated_event(); // DecisionSent -> Initiated (TimerStarted)
+        assert_eq!(sm.state(), DecisionState::Initiated);
+        assert_eq!(decision_type(&sm), None); // a started timer emits nothing on its own
+
+        sm.cancel(); // Initiated -> CanceledAfterInitiated
+        assert_eq!(sm.state(), DecisionState::CanceledAfterInitiated);
+        assert_eq!(decision_type(&sm), Some(ProtoDecisionType::CancelTimer));
+        assert!(sm.is_done()); // canceled flag set
+
+        sm.handle_decision_sent(); // CanceledAfterInitiated -> CancellationDecisionSent
+        assert_eq!(sm.state(), DecisionState::CancellationDecisionSent);
+        assert_eq!(decision_type(&sm), None);
+
+        sm.handle_canceled_event(); // TimerCanceled -> Completed
+        assert_eq!(sm.state(), DecisionState::Completed);
+    }
+
+    /// Cancelling after the `StartTimer` is sent but before `TimerStarted`
+    /// (`DecisionSent`) parks in `CanceledBeforeInitiated`; when `TimerStarted`
+    /// later arrives it advances to `CanceledAfterInitiated` and only then emits
+    /// the `CancelTimer` decision. Mirrors Go's base transitions.
+    #[test]
+    fn test_cancel_before_initiated_defers_cancel_timer() {
+        let mut sm = new_timer();
+        sm.handle_decision_sent(); // Created -> DecisionSent
+        sm.cancel(); // DecisionSent -> CanceledBeforeInitiated
+        assert_eq!(sm.state(), DecisionState::CanceledBeforeInitiated);
+        assert_eq!(decision_type(&sm), None);
+
+        sm.handle_initiated_event(); // CanceledBeforeInitiated -> CanceledAfterInitiated
+        assert_eq!(sm.state(), DecisionState::CanceledAfterInitiated);
+        assert_eq!(decision_type(&sm), Some(ProtoDecisionType::CancelTimer));
+    }
+
+    /// A timer that fires normally: Created -> DecisionSent -> Initiated ->
+    /// Completed via the `TimerFired` (completion) event.
+    #[test]
+    fn test_timer_fires_to_completion() {
+        let mut sm = new_timer();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.handle_completion_event(); // TimerFired
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert!(sm.is_done());
+        assert_eq!(decision_type(&sm), None);
+    }
+
+    /// Mirrors Go's `handleCancelFailedEvent`: a failed cancel from
+    /// `CancellationDecisionSent` reverts the timer to `Initiated` (it lives on).
+    #[test]
+    fn test_cancel_failed_reverts_to_initiated() {
+        let mut sm = new_timer();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.cancel(); // -> CanceledAfterInitiated
+        sm.handle_decision_sent(); // -> CancellationDecisionSent
+        sm.handle_cancel_failed_event(); // -> Initiated
+        assert_eq!(sm.state(), DecisionState::Initiated);
+    }
+
+    /// A timer that fires after its cancel decision was sent completes through the
+    /// `CompletedAfterCancellationDecisionSent` state (Go's completion transition).
+    #[test]
+    fn test_completion_after_cancellation_decision_sent() {
+        let mut sm = new_timer();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.cancel();
+        sm.handle_decision_sent(); // -> CancellationDecisionSent
+        sm.handle_completion_event(); // TimerFired race -> CompletedAfterCancellationDecisionSent
+        assert_eq!(
+            sm.state(),
+            DecisionState::CompletedAfterCancellationDecisionSent
+        );
+    }
+
+    /// Full-replay seeding: `add_initiated_timer` reconstructs the machine to
+    /// `Initiated`, and a recorded `TimerCanceled` (`handle_timer_canceled`) drives
+    /// it to a terminal, no-decision state so a re-executing `cancel()` cannot
+    /// re-emit a `CancelTimer` decision already in history.
+    #[test]
+    fn test_replay_seeded_timer_canceled_is_terminal() {
+        let mut helper = DecisionsHelper::new();
+        helper.add_initiated_timer("timer-1".to_string());
+        let id = DecisionId::new(StateMachineDecisionType::Timer, "timer-1");
+        assert_eq!(
+            helper.get_decision(&id).unwrap().state(),
+            DecisionState::Initiated
+        );
+
+        helper.handle_timer_canceled("timer-1");
+        let sm = helper.get_decision(&id).unwrap();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert!(sm.is_done());
+        assert!(sm.get_decision().is_none());
+
+        // A re-executing workflow's cancel() on the seeded machine is a no-op:
+        // it must not resurrect a CancelTimer decision.
+        sm.cancel();
+        assert!(sm.get_decision().is_none());
+        assert!(helper.get_pending_decisions().is_empty());
+    }
+
+    /// Cancelling a fired (Completed) timer is a legal no-op, not a re-cancel.
+    #[test]
+    fn test_cancel_after_completed_is_noop() {
+        let mut sm = new_timer();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.handle_completion_event();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        sm.cancel();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert_eq!(decision_type(&sm), None);
     }
 }
