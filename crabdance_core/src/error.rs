@@ -436,9 +436,6 @@ pub enum CadenceError {
     #[error(transparent)]
     Server(#[from] ServerError),
 
-    #[error("Workflow execution failed: {0}, details: {1:?}")]
-    WorkflowExecutionFailed(String, Vec<u8>),
-
     #[error("Workflow execution timed out")]
     WorkflowExecutionTimedOut,
 
