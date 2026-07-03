@@ -2420,7 +2420,7 @@ mod tests {
             let counter = self.counter.clone();
             Box::pin(async move {
                 let value: u64 = ctx
-                    .side_effect(|| counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+                    .side_effect(move || counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
                     .await;
                 ctx.sleep(Duration::from_secs(10)).await;
                 Ok(value.to_le_bytes().to_vec())
