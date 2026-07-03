@@ -186,12 +186,18 @@ impl From<pb::WorkflowExecutionStartedEventAttributes>
             _ => None,
         };
 
+        let parent_execution_info = pb.parent_execution_info;
+        let parent_workflow_domain = parent_execution_info
+            .as_ref()
+            .map(|info| info.domain_name.clone())
+            .filter(|name| !name.is_empty());
+
         api_types::WorkflowExecutionStartedEventAttributes {
             workflow_type: pb.workflow_type.map(Into::into),
-            parent_workflow_execution: pb
-                .parent_execution_info
+            parent_workflow_execution: parent_execution_info
                 .and_then(|info| info.workflow_execution)
                 .map(Into::into),
+            parent_workflow_domain,
             task_list: pb.task_list.map(Into::into),
             input: payload_to_bytes(pb.input).unwrap_or_default(),
             execution_start_to_close_timeout_seconds: duration_to_seconds(

@@ -279,6 +279,24 @@ fn convert_retry_policy(
     }
 }
 
+/// Map a wire retry policy back onto the authoring-crate representation. Inverse
+/// of [`convert_retry_policy`]; used to surface the started event's retry policy
+/// on `WorkflowInfo` (Go reads `attributes.RetryPolicy` directly).
+fn convert_retry_policy_from_wire(
+    policy: &crabdance_proto::shared::RetryPolicy,
+) -> crabdance_core::RetryPolicy {
+    crabdance_core::RetryPolicy {
+        initial_interval: Duration::from_secs(policy.initial_interval_in_seconds.max(0) as u64),
+        backoff_coefficient: policy.backoff_coefficient,
+        maximum_interval: Duration::from_secs(policy.maximum_interval_in_seconds.max(0) as u64),
+        maximum_attempts: policy.maximum_attempts,
+        non_retryable_error_types: policy.non_retryable_error_types.clone(),
+        expiration_interval: Duration::from_secs(
+            policy.expiration_interval_in_seconds.max(0) as u64
+        ),
+    }
+}
+
 /// Build the wire attributes for a `StartChildWorkflowExecution` decision,
 /// threading every option the authoring API accepts (parent-close and
 /// workflow-ID-reuse policies, memo, search attributes) plus the outbound
@@ -942,6 +960,9 @@ pub struct WorkflowExecutor {
     local_activity_queue: LocalActivityQueue,
     resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
     data_converter: Arc<dyn DataConverter>,
+    /// The domain this worker is registered under. Mirrors Go's `wth.domain`,
+    /// which `createWorkflowContext` copies into `WorkflowInfo.Domain`.
+    domain: String,
 }
 
 /// Workflow execution state
@@ -981,7 +1002,16 @@ impl WorkflowExecutor {
             local_activity_queue,
             resources,
             data_converter: Arc::new(JsonDataConverter),
+            domain: String::new(),
         }
+    }
+
+    /// Set the worker's configured domain. Threaded into every `WorkflowInfo`
+    /// this executor builds so workflow code sees `workflow_info().domain`
+    /// (Go's `wth.domain` copied into `WorkflowInfo.Domain`).
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = domain.into();
+        self
     }
 
     /// Inject the worker's configured payload converter. Threaded into every
@@ -1211,6 +1241,16 @@ impl WorkflowExecutor {
         // `Option<String>`, so a cron workflow reading `workflow_info().cron_schedule`
         // sees the configured schedule instead of a hardcoded `None`.
         let cron_schedule = started_attrs.and_then(|attrs| attrs.cron_schedule.clone());
+        // Mirror Go's `createWorkflowContext`: `OriginalRunId`,
+        // `ParentWorkflowDomain`, and `RetryPolicy` come straight off the started
+        // event, while `Domain` is the worker's configured domain (`wth.domain`).
+        let original_run_id =
+            started_attrs.and_then(|attrs| attrs.original_execution_run_id.clone());
+        let parent_workflow_domain =
+            started_attrs.and_then(|attrs| attrs.parent_workflow_domain.clone());
+        let retry_policy = started_attrs
+            .and_then(|attrs| attrs.retry_policy.as_ref())
+            .map(convert_retry_policy_from_wire);
         let parent_workflow_execution = started_attrs.and_then(|attrs| {
             attrs
                 .parent_workflow_execution
@@ -1239,6 +1279,10 @@ impl WorkflowExecutor {
             cron_schedule,
             memo: started_memo,
             search_attributes: started_search_attributes,
+            domain: self.domain.clone(),
+            original_run_id,
+            parent_workflow_domain,
+            retry_policy,
         };
 
         // Create sink with workflow_info. The propagation context is shared with the
@@ -1635,9 +1679,7 @@ impl WorkflowExecutor {
                 &workflow_id,
                 &run_id,
                 &self.task_list,
-                // Domain is not directly available in task, use empty string as default
-                // In production, this should come from the poll response or worker config
-                "",
+                &self.domain,
             );
 
             // Report the most precise divergence first: a mismatch pins the
@@ -1845,6 +1887,14 @@ mod tests {
                     "continued_run_id": info.continued_execution_run_id,
                     "parent": parent,
                     "cron_schedule": info.cron_schedule,
+                    "domain": info.domain,
+                    "original_run_id": info.original_run_id,
+                    "parent_workflow_domain": info.parent_workflow_domain,
+                    "retry_max_attempts": info.retry_policy.as_ref().map(|p| p.maximum_attempts),
+                    "retry_initial_interval_secs": info
+                        .retry_policy
+                        .as_ref()
+                        .map(|p| p.initial_interval.as_secs()),
                 });
                 Ok(serde_json::to_vec(&snapshot).unwrap())
             })
@@ -1855,13 +1905,15 @@ mod tests {
     async fn test_workflow_info_populated_from_started_event() {
         let registry = Arc::new(WorkflowRegistry::new());
         registry.register_workflow("InfoWorkflow", Box::new(InfoWorkflow));
-        let executor = make_executor(registry, WorkerOptions::default());
+        let executor = make_executor(registry, WorkerOptions::default()).with_domain("info-domain");
 
         let ts = 1_000_000_000_000i64;
         // A started event carrying non-default timeouts, a non-1 attempt, a
-        // continued-execution run id, a parent execution, and a cron schedule —
-        // the exact fields #93 (and #97 for the cron schedule) say must flow into
-        // `WorkflowInfo` instead of being hardcoded.
+        // continued-execution run id, a parent execution, a cron schedule, an
+        // original run id, a parent workflow domain, and a retry policy — the exact
+        // fields #93 (cron via #97, and the last three via #98) say must flow into
+        // `WorkflowInfo` instead of being hardcoded. `domain` comes from the
+        // worker's configured domain (Go's `wth.domain`), set via `with_domain`.
         let started = HistoryEvent {
             event_id: 1,
             event_type: EventType::WorkflowExecutionStarted,
@@ -1886,9 +1938,17 @@ mod tests {
                     initiator: None,
                     continued_failure_details: None,
                     last_completion_result: None,
-                    original_execution_run_id: None,
+                    parent_workflow_domain: Some("parent-domain".to_string()),
+                    original_execution_run_id: Some("orig-run".to_string()),
                     first_execution_run_id: None,
-                    retry_policy: None,
+                    retry_policy: Some(crabdance_proto::shared::RetryPolicy {
+                        initial_interval_in_seconds: 5,
+                        backoff_coefficient: 2.0,
+                        maximum_interval_in_seconds: 60,
+                        maximum_attempts: 9,
+                        non_retryable_error_types: vec![],
+                        expiration_interval_in_seconds: 0,
+                    }),
                     attempt: 3,
                     expiration_timestamp: None,
                     cron_schedule: Some("*/5 * * * *".to_string()),
@@ -1925,6 +1985,11 @@ mod tests {
         assert_eq!(snapshot["parent"][0], "parent-wf");
         assert_eq!(snapshot["parent"][1], "parent-run");
         assert_eq!(snapshot["cron_schedule"], "*/5 * * * *");
+        assert_eq!(snapshot["domain"], "info-domain");
+        assert_eq!(snapshot["original_run_id"], "orig-run");
+        assert_eq!(snapshot["parent_workflow_domain"], "parent-domain");
+        assert_eq!(snapshot["retry_max_attempts"], 9);
+        assert_eq!(snapshot["retry_initial_interval_secs"], 5);
     }
 
     #[tokio::test]
@@ -1972,6 +2037,7 @@ mod tests {
                         initiator: None,
                         continued_failure_details: None,
                         last_completion_result: None,
+                        parent_workflow_domain: None,
                         original_execution_run_id: None,
                         first_execution_run_id: None,
                         retry_policy: None,
@@ -2240,6 +2306,7 @@ mod tests {
                         initiator: None,
                         continued_failure_details: None,
                         last_completion_result: None,
+                        parent_workflow_domain: None,
                         original_execution_run_id: None,
                         first_execution_run_id: None,
                         retry_policy: None,
@@ -2377,6 +2444,7 @@ mod tests {
                         initiator: None,
                         continued_failure_details: None,
                         last_completion_result: None,
+                        parent_workflow_domain: None,
                         original_execution_run_id: None,
                         first_execution_run_id: None,
                         retry_policy: None,
@@ -2617,6 +2685,7 @@ mod tests {
                     initiator: None,
                     continued_failure_details: None,
                     last_completion_result: None,
+                    parent_workflow_domain: None,
                     original_execution_run_id: None,
                     first_execution_run_id: None,
                     retry_policy: None,
@@ -4498,6 +4567,10 @@ mod tests {
             cron_schedule: None,
             memo: None,
             search_attributes: None,
+            domain: String::new(),
+            original_run_id: None,
+            parent_workflow_domain: None,
+            retry_policy: None,
         };
         let execution = super::WorkflowExecution {
             engine: Arc::new(Mutex::new(ReplayEngine::new())),

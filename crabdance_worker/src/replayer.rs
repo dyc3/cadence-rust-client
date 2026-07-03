@@ -392,6 +392,7 @@ mod tests {
                     initiator: None,
                     continued_failure_details: None,
                     last_completion_result: None,
+                    parent_workflow_domain: None,
                     original_execution_run_id: None,
                     first_execution_run_id: None,
                     retry_policy: None,

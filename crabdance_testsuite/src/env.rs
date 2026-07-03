@@ -287,6 +287,10 @@ impl WorkflowTestEnv {
             cron_schedule: None,
             memo: None,
             search_attributes: None,
+            domain: String::new(),
+            original_run_id: None,
+            parent_workflow_domain: None,
+            retry_policy: None,
         }
     }
 

@@ -71,6 +71,10 @@ async fn test_local_activity_queue_and_executor() {
         cron_schedule: None,
         memo: None,
         search_attributes: None,
+        domain: String::new(),
+        original_run_id: None,
+        parent_workflow_domain: None,
+        retry_policy: None,
     };
 
     let task = LocalActivityTask {
@@ -145,6 +149,10 @@ async fn test_local_activity_not_found() {
         cron_schedule: None,
         memo: None,
         search_attributes: None,
+        domain: String::new(),
+        original_run_id: None,
+        parent_workflow_domain: None,
+        retry_policy: None,
     };
 
     let task = LocalActivityTask {
@@ -263,6 +271,10 @@ async fn test_local_activity_execution_count() {
             cron_schedule: None,
             memo: None,
             search_attributes: None,
+            domain: String::new(),
+            original_run_id: None,
+            parent_workflow_domain: None,
+            retry_policy: None,
         };
 
         let task = LocalActivityTask {

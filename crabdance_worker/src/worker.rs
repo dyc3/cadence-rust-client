@@ -316,7 +316,8 @@ impl Worker for CadenceWorker {
                 local_activity_queue,
                 self.resources.clone(),
             )
-            .with_data_converter(self.data_converter.clone()),
+            .with_data_converter(self.data_converter.clone())
+            .with_domain(self.domain.clone()),
         );
 
         // Create decision handler
