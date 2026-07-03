@@ -12,6 +12,9 @@ use crabdance_core::{
     CadenceError, CadenceResult, EncodedValue, QueryConsistencyLevel, RetryPolicy,
     WorkflowExecution, WorkflowIdReusePolicy,
 };
+// Re-export the canonical feature-flags type so existing `client::FeatureFlags`
+// paths (and the crate-root re-export via `pub use client::*`) keep resolving.
+pub use crabdance_core::FeatureFlags;
 use crabdance_proto::shared::*;
 use crabdance_proto::workflow_service::*;
 use crabdance_proto::{
@@ -1816,18 +1819,6 @@ pub trait Logger: Send + Sync {
     fn info(&self, msg: &str);
     fn warn(&self, msg: &str);
     fn error(&self, msg: &str);
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FeatureFlags {
-    pub enable_execution_cache: bool,
-    pub enable_async_workflow_consistency: bool,
-    /// When enabled, informs the server (via the `cadence-client-feature-flags`
-    /// header) that this client understands the typed
-    /// `WorkflowExecutionAlreadyCompletedError`. Mirrors the Go client's
-    /// `FeatureFlags.WorkflowExecutionAlreadyCompletedErrorEnabled`, the only
-    /// flag Go serializes onto the wire.
-    pub workflow_execution_already_completed_error_enabled: bool,
 }
 
 struct WorkflowRunImpl {

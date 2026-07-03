@@ -316,11 +316,21 @@ pub struct ActiveClusterSelectionPolicy {
     pub cluster_attribute: Option<ClusterAttribute>,
 }
 
-/// Feature flags for client behavior
+/// Feature flags for client behavior.
+///
+/// This is the single canonical definition shared across the workspace. The
+/// client crate re-exports this type, and the `cadence-client-feature-flags`
+/// header serialization is derived from it (see the client's `grpc` module).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FeatureFlags {
     pub enable_execution_cache: bool,
     pub enable_async_workflow_consistency: bool,
+    /// When enabled, informs the server (via the `cadence-client-feature-flags`
+    /// header) that this client understands the typed
+    /// `WorkflowExecutionAlreadyCompletedError`. Mirrors the Go client's
+    /// `FeatureFlags.WorkflowExecutionAlreadyCompletedErrorEnabled`, the only
+    /// flag Go serializes onto the wire.
+    pub workflow_execution_already_completed_error_enabled: bool,
 }
 
 /// Shadow mode for workflow shadower
