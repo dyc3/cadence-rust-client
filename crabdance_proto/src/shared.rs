@@ -236,6 +236,8 @@ pub struct WorkflowExecutionStartedEventAttributes {
     pub expiration_timestamp: Option<i64>,
     pub cron_schedule: Option<String>,
     pub first_decision_task_backoff_seconds: i32,
+    pub memo: Option<Memo>,
+    pub search_attributes: Option<SearchAttributes>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

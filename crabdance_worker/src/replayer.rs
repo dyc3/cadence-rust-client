@@ -399,6 +399,8 @@ mod tests {
                     expiration_timestamp: None,
                     cron_schedule: None,
                     first_decision_task_backoff_seconds: 0,
+                    memo: None,
+                    search_attributes: None,
                 }),
             )),
             timestamp: 0,

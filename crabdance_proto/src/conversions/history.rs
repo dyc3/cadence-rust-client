@@ -212,6 +212,8 @@ impl From<pb::WorkflowExecutionStartedEventAttributes>
                 pb.first_decision_task_backoff,
             )
             .unwrap_or(0),
+            memo: pb.memo.map(pb_memo_to_api),
+            search_attributes: pb.search_attributes.map(pb_search_attributes_to_api),
         }
     }
 }
