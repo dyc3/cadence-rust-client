@@ -689,10 +689,11 @@ impl WorkflowClient {
     ) -> Result<Self, ClientError> {
         let domain_str = domain.into();
         let service = Arc::new(
-            crate::grpc::GrpcWorkflowServiceClient::connect(
+            crate::grpc::GrpcWorkflowServiceClient::connect_with_feature_flags(
                 endpoint,
                 domain_str.clone(),
                 options.auth_provider.clone(),
+                options.feature_flags,
             )
             .await?,
         );
@@ -1723,6 +1724,12 @@ pub trait Logger: Send + Sync {
 pub struct FeatureFlags {
     pub enable_execution_cache: bool,
     pub enable_async_workflow_consistency: bool,
+    /// When enabled, informs the server (via the `cadence-client-feature-flags`
+    /// header) that this client understands the typed
+    /// `WorkflowExecutionAlreadyCompletedError`. Mirrors the Go client's
+    /// `FeatureFlags.WorkflowExecutionAlreadyCompletedErrorEnabled`, the only
+    /// flag Go serializes onto the wire.
+    pub workflow_execution_already_completed_error_enabled: bool,
 }
 
 struct WorkflowRunImpl {
