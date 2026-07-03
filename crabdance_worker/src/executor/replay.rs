@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crabdance_core::CadenceResult;
-use crabdance_proto::shared::{EventAttributes, EventType, HistoryEvent};
+use crabdance_proto::shared::{Decision, EventAttributes, EventType, HistoryEvent};
 use crabdance_workflow::local_activity::{decode_local_activity_marker, LocalActivityMarkerData};
 use crabdance_workflow::replay_clock::ReplayClock;
 use crabdance_workflow::side_effect_serialization::{
@@ -49,6 +49,23 @@ pub struct ReplayEngine {
     /// by pre-initiated state machines), so any entry is a divergence from
     /// recorded history. Cleared per task by `prepare_decision_task`.
     pub replay_divergent_decisions: Vec<crabdance_proto::shared::Decision>,
+    /// The recorded scheduling/initiation event behind each pre-initiated state
+    /// machine (activities, timers, child workflows). Grows with history like
+    /// the machines themselves; the ground truth for claim tracking and
+    /// attribute comparison.
+    replay_decision_events: HashMap<DecisionId, HistoryEvent>,
+    /// Pre-initiated machines the current task's re-execution has claimed — a
+    /// suppressed `add_decision` and a `consume_*` cache hit both count.
+    /// Cleared per task by `prepare_decision_task` (every task re-runs the
+    /// workflow code from the start, so each must re-claim all of them); any
+    /// machine left unclaimed at task end is a decision the recorded history
+    /// contains but the current code no longer produces.
+    claimed_replay_decisions: HashSet<DecisionId>,
+    /// `(recorded event, emitted decision)` pairs whose deterministic id
+    /// collided but whose attributes differ (e.g. same sequence-generated
+    /// activity id, different activity type). Cleared per task by
+    /// `prepare_decision_task`.
+    replay_attribute_mismatches: Vec<(HistoryEvent, Decision)>,
     // Version markers cache for workflow versioning
     pub change_versions: HashMap<String, i32>,
     // Local activity results cache for replay (shared with workflow context)
@@ -80,6 +97,63 @@ impl ReplayEngine {
         ));
         self.is_replay = self.clock.is_replay();
         self.replay_divergent_decisions.clear();
+        self.claimed_replay_decisions.clear();
+        self.replay_attribute_mismatches.clear();
+    }
+
+    /// Claim the pre-initiated state machine for `decision_id`, comparing the
+    /// emitted decision's attributes against the recorded event it collides
+    /// with. Call this whenever the workflow re-drives a decision point —
+    /// before consuming a cached result or letting `add_decision` suppress the
+    /// duplicate — so end-of-task verification can flag both unclaimed
+    /// machines (missing decisions) and attribute drift under a stable id.
+    /// No-op for ids history never recorded (genuinely new decisions).
+    pub fn claim_replay_decision(&mut self, decision_id: &DecisionId, decision: &Decision) {
+        let Some(event) = self.replay_decision_events.get(decision_id) else {
+            return;
+        };
+        self.claimed_replay_decisions.insert(decision_id.clone());
+        if !crate::replay_verifier::is_decision_match_event(decision, event) {
+            self.replay_attribute_mismatches
+                .push((event.clone(), decision.clone()));
+        }
+    }
+
+    /// The `(recorded event, emitted decision)` attribute mismatches captured
+    /// at claim points during the current task, draining them.
+    pub fn take_replay_attribute_mismatches(&mut self) -> Vec<(HistoryEvent, Decision)> {
+        std::mem::take(&mut self.replay_attribute_mismatches)
+    }
+
+    /// Recorded scheduling/initiation events whose pre-initiated state machine
+    /// the current task's re-execution never claimed, in history order. Each is
+    /// a decision the replayed history contains but the current workflow code
+    /// no longer emits.
+    ///
+    /// Only machines whose completion event is also part of replayed history
+    /// are reported. Command submission is lazy (the id is drawn at call time,
+    /// the command submitted on first poll — see #71), so a future parked in a
+    /// racing combinator like `tokio::select!` may legitimately never be
+    /// polled during a replay where its rival is already resolved, leaving an
+    /// unresolved machine unclaimed without any code divergence (#65 tracks
+    /// the deterministic-selector fix). A machine that *resolved* in history
+    /// has no such excuse: the recorded execution went on to observe its
+    /// result, so a re-execution that never drives the decision point has
+    /// diverged. A genuinely removed in-flight decision is therefore flagged
+    /// once its completion lands in history; until then, replacing it with a
+    /// different decision is still caught as extra/mismatch.
+    pub fn unclaimed_replay_events(&self) -> Vec<HistoryEvent> {
+        let mut events: Vec<HistoryEvent> = self
+            .replay_decision_events
+            .iter()
+            .filter(|(id, event)| {
+                !self.claimed_replay_decisions.contains(*id)
+                    && self.event_results.contains_key(&event.event_id)
+            })
+            .map(|(_, event)| event.clone())
+            .collect();
+        events.sort_by_key(|event| event.event_id);
+        events
     }
 
     /// The deterministic clock for the current decision task.
@@ -162,10 +236,12 @@ impl ReplayEngine {
                         .add_initiated_activity(activity_id.clone());
 
                     // Also record in scheduled_event_id mapping
-                    self.scheduled_event_id_to_decision_id.insert(
-                        event.event_id,
-                        DecisionId::new(StateMachineDecisionType::Activity, activity_id),
-                    );
+                    let decision_id =
+                        DecisionId::new(StateMachineDecisionType::Activity, activity_id);
+                    self.replay_decision_events
+                        .insert(decision_id.clone(), event.clone());
+                    self.scheduled_event_id_to_decision_id
+                        .insert(event.event_id, decision_id);
                 } else {
                     warn!(
                         event_id = event.event_id,
@@ -247,10 +323,11 @@ impl ReplayEngine {
                     // Pre-create state machine in Initiated state (for replay)
                     self.decisions_helper.add_initiated_timer(timer_id.clone());
 
-                    self.scheduled_event_id_to_decision_id.insert(
-                        event.event_id,
-                        DecisionId::new(StateMachineDecisionType::Timer, timer_id),
-                    );
+                    let decision_id = DecisionId::new(StateMachineDecisionType::Timer, timer_id);
+                    self.replay_decision_events
+                        .insert(decision_id.clone(), event.clone());
+                    self.scheduled_event_id_to_decision_id
+                        .insert(event.event_id, decision_id);
                 }
             }
             EventType::TimerFired => {
@@ -297,10 +374,12 @@ impl ReplayEngine {
                     self.decisions_helper
                         .add_initiated_child_workflow(workflow_id.clone());
 
-                    self.scheduled_event_id_to_decision_id.insert(
-                        event.event_id,
-                        DecisionId::new(StateMachineDecisionType::ChildWorkflow, workflow_id),
-                    );
+                    let decision_id =
+                        DecisionId::new(StateMachineDecisionType::ChildWorkflow, workflow_id);
+                    self.replay_decision_events
+                        .insert(decision_id.clone(), event.clone());
+                    self.scheduled_event_id_to_decision_id
+                        .insert(event.event_id, decision_id);
                 }
             }
             EventType::ChildWorkflowExecutionStarted => {
@@ -1340,6 +1419,175 @@ mod tests {
 
         engine.set_replay_mode(false);
         assert!(!engine.is_replay());
+    }
+
+    fn schedule_activity_decision(activity_id: &str, activity_type: &str) -> Decision {
+        Decision {
+            decision_type: DecisionType::ScheduleActivityTask,
+            attributes: Some(DecisionAttributes::ScheduleActivityTaskDecisionAttributes(
+                Box::new(ScheduleActivityTaskDecisionAttributes {
+                    activity_id: activity_id.to_string(),
+                    activity_type: Some(ActivityType {
+                        name: activity_type.to_string(),
+                    }),
+                    task_list: None,
+                    input: None,
+                    schedule_to_close_timeout_seconds: None,
+                    schedule_to_start_timeout_seconds: None,
+                    start_to_close_timeout_seconds: None,
+                    heartbeat_timeout_seconds: None,
+                    retry_policy: None,
+                    header: None,
+                }),
+            )),
+        }
+    }
+
+    fn activity_scheduled_event(event_id: i64, activity_id: &str) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 1000000000 + event_id * 1000,
+            event_type: EventType::ActivityTaskScheduled,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
+                Box::new(ActivityTaskScheduledEventAttributes {
+                    activity_id: activity_id.to_string(),
+                    activity_type: Some(ActivityType {
+                        name: "TestActivity".to_string(),
+                    }),
+                    task_list: None,
+                    input: None,
+                    schedule_to_close_timeout_seconds: None,
+                    schedule_to_start_timeout_seconds: None,
+                    start_to_close_timeout_seconds: None,
+                    heartbeat_timeout_seconds: None,
+                    retry_policy: None,
+                    decision_task_completed_event_id: event_id - 1,
+                }),
+            )),
+        }
+    }
+
+    fn activity_completed_event(event_id: i64, scheduled_event_id: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 1000000000 + event_id * 1000,
+            event_type: EventType::ActivityTaskCompleted,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskCompletedEventAttributes(
+                Box::new(ActivityTaskCompletedEventAttributes {
+                    result: Some(vec![1]),
+                    scheduled_event_id,
+                    started_event_id: scheduled_event_id + 1,
+                    identity: "worker-1".to_string(),
+                }),
+            )),
+        }
+    }
+
+    #[test]
+    fn test_unclaimed_resolved_decisions_are_reported_in_history_order() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                activity_scheduled_event(10, "0"),
+                activity_scheduled_event(12, "1"),
+                activity_completed_event(14, 10),
+                activity_completed_event(15, 12),
+            ])
+            .unwrap();
+
+        let unclaimed = engine.unclaimed_replay_events();
+        assert_eq!(unclaimed.len(), 2);
+        assert_eq!(unclaimed[0].event_id, 10);
+        assert_eq!(unclaimed[1].event_id, 12);
+    }
+
+    #[test]
+    fn test_unclaimed_unresolved_decision_is_not_reported() {
+        // An in-flight machine (no completion event) may belong to a
+        // lazily-submitted future parked in a racing combinator that this
+        // replay never polled — it must not be reported as missing.
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[activity_scheduled_event(10, "0")])
+            .unwrap();
+
+        assert!(engine.unclaimed_replay_events().is_empty());
+    }
+
+    #[test]
+    fn test_claimed_replay_decision_is_not_reported() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                activity_scheduled_event(10, "0"),
+                activity_completed_event(12, 10),
+            ])
+            .unwrap();
+
+        engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::Activity, "0"),
+            &schedule_activity_decision("0", "TestActivity"),
+        );
+
+        assert!(engine.unclaimed_replay_events().is_empty());
+        assert!(engine.take_replay_attribute_mismatches().is_empty());
+    }
+
+    #[test]
+    fn test_claim_with_changed_attributes_records_mismatch() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[activity_scheduled_event(10, "0")])
+            .unwrap();
+
+        engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::Activity, "0"),
+            &schedule_activity_decision("0", "OtherActivity"),
+        );
+
+        // Claimed (not missing), but the attribute drift is captured.
+        assert!(engine.unclaimed_replay_events().is_empty());
+        let mismatches = engine.take_replay_attribute_mismatches();
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].0.event_id, 10);
+    }
+
+    #[test]
+    fn test_claim_of_unrecorded_decision_is_noop() {
+        let mut engine = ReplayEngine::new();
+        engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::Activity, "0"),
+            &schedule_activity_decision("0", "TestActivity"),
+        );
+        assert!(engine.unclaimed_replay_events().is_empty());
+        assert!(engine.take_replay_attribute_mismatches().is_empty());
+    }
+
+    #[test]
+    fn test_prepare_decision_task_resets_claims_and_mismatches() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                activity_scheduled_event(10, "0"),
+                activity_completed_event(12, 10),
+            ])
+            .unwrap();
+        engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::Activity, "0"),
+            &schedule_activity_decision("0", "OtherActivity"),
+        );
+        assert!(engine.unclaimed_replay_events().is_empty());
+
+        engine.prepare_decision_task(3, 0);
+
+        // The recorded machine persists, but the claim and mismatch do not —
+        // the next task's re-execution must re-claim it.
+        assert_eq!(engine.unclaimed_replay_events().len(), 1);
+        assert!(engine.take_replay_attribute_mismatches().is_empty());
     }
 
     #[test]

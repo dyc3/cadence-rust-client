@@ -221,23 +221,6 @@ impl CommandSink for ReplayCommandSink {
                 WorkflowCommand::ScheduleActivity(cmd) => {
                     debug!(activity_id = %cmd.activity_id, "scheduling activity");
 
-                    // Check 1: Is the activity already completed?
-                    let already_completed = {
-                        let engine_lock = engine.lock().unwrap();
-                        engine_lock.consume_activity_result(&cmd.activity_id)
-                    };
-
-                    if let Some(result) = already_completed {
-                        debug!(activity_id = %cmd.activity_id, "activity completed immediately from history");
-                        return match result {
-                            Ok(data) => Ok(data),
-                            Err(e) => Err(WorkflowError::ActivityFailed(
-                                activity_error_to_failure_info(&e),
-                            )),
-                        };
-                    }
-
-                    // Check 2: Try to add decision - if it already exists (from replay), add_decision returns false
                     let task_list_name = if cmd.options.task_list.is_empty() {
                         default_task_list.clone()
                     } else {
@@ -286,6 +269,38 @@ impl CommandSink for ReplayCommandSink {
                         header: outbound_header.clone(),
                     };
 
+                    let decision_proto = Decision {
+                        decision_type: crabdance_proto::shared::DecisionType::ScheduleActivityTask,
+                        attributes: Some(
+                            crabdance_proto::shared::DecisionAttributes::ScheduleActivityTaskDecisionAttributes(
+                                Box::new(attrs.clone()),
+                            ),
+                        ),
+                    };
+
+                    // Claim the pre-initiated state machine for this id (if history
+                    // recorded one) and compare attributes, whether the result is
+                    // served from the cache below or the duplicate is suppressed.
+                    let already_completed = {
+                        let mut engine_lock = engine.lock().unwrap();
+                        engine_lock.claim_replay_decision(
+                            &DecisionId::new(StateMachineDecisionType::Activity, &cmd.activity_id),
+                            &decision_proto,
+                        );
+                        engine_lock.consume_activity_result(&cmd.activity_id)
+                    };
+
+                    if let Some(result) = already_completed {
+                        debug!(activity_id = %cmd.activity_id, "activity completed immediately from history");
+                        return match result {
+                            Ok(data) => Ok(data),
+                            Err(e) => Err(WorkflowError::ActivityFailed(
+                                activity_error_to_failure_info(&e),
+                            )),
+                        };
+                    }
+
+                    // Try to add decision - if it already exists (from replay), add_decision returns false
                     let decision = Box::new(ActivityDecisionStateMachine::new(
                         cmd.activity_id.clone(),
                         attrs,
@@ -313,9 +328,28 @@ impl CommandSink for ReplayCommandSink {
                     // New activity, will be included in pending decisions
                 }
                 WorkflowCommand::StartTimer(cmd) => {
-                    // Check if timer already fired
+                    let attrs = StartTimerDecisionAttributes {
+                        timer_id: cmd.timer_id.clone(),
+                        start_to_fire_timeout_seconds: cmd.duration.as_secs() as i64,
+                    };
+
+                    let decision_proto = Decision {
+                        decision_type: crabdance_proto::shared::DecisionType::StartTimer,
+                        attributes: Some(
+                            crabdance_proto::shared::DecisionAttributes::StartTimerDecisionAttributes(
+                                Box::new(attrs.clone()),
+                            ),
+                        ),
+                    };
+
+                    // Claim the pre-initiated state machine (see the activity arm),
+                    // then check if the timer already fired.
                     let already_fired = {
-                        let engine_lock = engine.lock().unwrap();
+                        let mut engine_lock = engine.lock().unwrap();
+                        engine_lock.claim_replay_decision(
+                            &DecisionId::new(StateMachineDecisionType::Timer, &cmd.timer_id),
+                            &decision_proto,
+                        );
                         engine_lock.consume_timer_result(&cmd.timer_id).is_some()
                     };
 
@@ -324,11 +358,6 @@ impl CommandSink for ReplayCommandSink {
                     }
 
                     // Try to add decision - if it already exists (from replay), add_decision returns false
-                    let attrs = StartTimerDecisionAttributes {
-                        timer_id: cmd.timer_id.clone(),
-                        start_to_fire_timeout_seconds: cmd.duration.as_secs() as i64,
-                    };
-
                     let decision =
                         Box::new(TimerDecisionStateMachine::new(cmd.timer_id.clone(), attrs));
 
@@ -360,20 +389,6 @@ impl CommandSink for ReplayCommandSink {
                     return Ok(Vec::new());
                 }
                 WorkflowCommand::StartChildWorkflow(cmd) => {
-                    // Check if child workflow already completed
-                    let already_completed = {
-                        let engine_lock = engine.lock().unwrap();
-                        engine_lock.consume_child_workflow_result(&cmd.workflow_id)
-                    };
-
-                    if let Some(result) = already_completed {
-                        return match result {
-                            Ok(data) => Ok(data),
-                            Err(e) => Err(WorkflowError::child_workflow_failed(e.to_string())),
-                        };
-                    }
-
-                    // Try to add decision - if it already exists (from replay), add_decision returns false
                     let attrs = StartChildWorkflowExecutionDecisionAttributes {
                         domain: cmd.options.domain.unwrap_or_default(),
                         workflow_id: cmd.workflow_id.clone(),
@@ -412,6 +427,38 @@ impl CommandSink for ReplayCommandSink {
                         decision_task_completed_event_id: 0,
                     };
 
+                    let decision_proto = Decision {
+                        decision_type:
+                            crabdance_proto::shared::DecisionType::StartChildWorkflowExecution,
+                        attributes: Some(
+                            crabdance_proto::shared::DecisionAttributes::StartChildWorkflowExecutionDecisionAttributes(
+                                Box::new(attrs.clone()),
+                            ),
+                        ),
+                    };
+
+                    // Claim the pre-initiated state machine (see the activity arm),
+                    // then check if the child workflow already completed.
+                    let already_completed = {
+                        let mut engine_lock = engine.lock().unwrap();
+                        engine_lock.claim_replay_decision(
+                            &DecisionId::new(
+                                StateMachineDecisionType::ChildWorkflow,
+                                &cmd.workflow_id,
+                            ),
+                            &decision_proto,
+                        );
+                        engine_lock.consume_child_workflow_result(&cmd.workflow_id)
+                    };
+
+                    if let Some(result) = already_completed {
+                        return match result {
+                            Ok(data) => Ok(data),
+                            Err(e) => Err(WorkflowError::child_workflow_failed(e.to_string())),
+                        };
+                    }
+
+                    // Try to add decision - if it already exists (from replay), add_decision returns false
                     let decision = Box::new(ChildWorkflowDecisionStateMachine::new(
                         cmd.workflow_id.clone(),
                         attrs,
@@ -1266,15 +1313,22 @@ impl WorkflowExecutor {
 
         let mut engine = engine_arc.lock().unwrap();
 
-        // Non-determinism check for the replayed segment: a deterministic
-        // re-execution can only re-emit decisions the history already contains
-        // (those are absorbed by pre-initiated state machines), so any decision
-        // recorded while the clock still said "replaying" diverges from history.
-        // Matching against an empty event list turns each into an
-        // ExtraReplayDecision error with the decision preserved.
+        // Non-determinism checks for the replayed segment, all grounded in the
+        // pre-initiated state machines built from history:
+        // - mismatch: a decision claimed a machine under its deterministic id
+        //   but with different attributes than the recorded event (captured at
+        //   the claim point);
+        // - extra: a decision emitted while the clock still said "replaying"
+        //   with no machine to absorb it;
+        // - missing: a machine from replayed history no code path claimed by
+        //   task end (every task re-runs the workflow from the start, so a
+        //   deterministic re-execution re-claims all of them; in-flight
+        //   decisions are claimed when their duplicate is suppressed).
         let divergent = std::mem::take(&mut engine.replay_divergent_decisions);
+        let mismatches = engine.take_replay_attribute_mismatches();
+        let unclaimed = engine.unclaimed_replay_events();
         let mut failed_as_non_deterministic = false;
-        if !divergent.is_empty() {
+        if !(divergent.is_empty() && mismatches.is_empty() && unclaimed.is_empty()) {
             let replay_context = ReplayContext::new(
                 &workflow_type,
                 &workflow_id,
@@ -1285,9 +1339,23 @@ impl WorkflowExecutor {
                 "",
             );
 
-            if let Err(non_deterministic_error) =
+            // Report the most precise divergence first: a mismatch pins the
+            // exact decision-event pair, an extra decision pins the emit
+            // point, an unclaimed machine only says something recorded never
+            // re-ran.
+            let verification = if let Some((event, decision)) = mismatches.first() {
+                match_replay_with_history(
+                    std::slice::from_ref(decision),
+                    std::slice::from_ref(event),
+                    &replay_context,
+                )
+            } else if !divergent.is_empty() {
                 match_replay_with_history(&divergent, &[], &replay_context)
-            {
+            } else {
+                match_replay_with_history(&[], &unclaimed, &replay_context)
+            };
+
+            if let Err(non_deterministic_error) = verification {
                 error!(
                     workflow_id = %workflow_id,
                     error = %non_deterministic_error,
@@ -2642,6 +2710,423 @@ mod tests {
             reason.contains("Non-deterministic"),
             "failure reason should identify non-determinism, got: {reason}"
         );
+    }
+
+    fn activity_completed(event_id: i64, scheduled_event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskCompleted,
+            attributes: Some(EventAttributes::ActivityTaskCompletedEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskCompletedEventAttributes {
+                        result: Some(vec![1, 2, 3]),
+                        scheduled_event_id,
+                        started_event_id: scheduled_event_id + 1,
+                        identity: "test-worker".to_string(),
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    /// Pulls the reason out of a `FailWorkflowExecution` decision, if present.
+    fn fail_reason(decisions: &[Decision]) -> Option<String> {
+        decisions.iter().find_map(|d| match &d.attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::FailWorkflowExecutionDecisionAttributes(a),
+            ) => a.reason.clone(),
+            _ => None,
+        })
+    }
+
+    /// Completes immediately without scheduling anything — replayed against a
+    /// history whose recorded execution scheduled an activity, the pre-initiated
+    /// machine goes unclaimed.
+    #[derive(Clone)]
+    struct CompletesImmediatelyWorkflow;
+
+    impl Workflow for CompletesImmediatelyWorkflow {
+        fn execute(
+            &self,
+            _ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_replay_decision_is_detected_on_production_path() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("NoActivityWf", Box::new(CompletesImmediatelyWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The recorded execution scheduled an activity and observed its
+        // completion; the code no longer schedules anything on that path.
+        let events = vec![
+            history_started("NoActivityWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            activity_completed(6, 5, t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("miss-wf", "r1", "NoActivityWf", events, 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
+        let reason = fail_reason(&decisions)
+            .expect("an activity dropped from the code path must fail the workflow");
+        assert!(
+            reason.contains("Non-deterministic") && reason.contains("missing replay decision"),
+            "failure reason should identify the missing decision, got: {reason}"
+        );
+    }
+
+    /// Races a signal against a workflow timer, like the payment-confirmation
+    /// integration workflow. `biased` makes the poll order deterministic: when
+    /// the signal is already cached on replay, the parked sleep future is
+    /// never polled, so its lazily-submitted StartTimer never re-registers.
+    #[derive(Clone)]
+    struct SignalOrTimeoutWorkflow;
+
+    impl Workflow for SignalOrTimeoutWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let mut signal = ctx.get_signal_channel("go");
+                let timeout = ctx.sleep(Duration::from_secs(30));
+                tokio::select! {
+                    biased;
+                    data = signal.recv() => Ok(data.unwrap_or_default()),
+                    _ = timeout => Ok(b"timeout".to_vec()),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_timer_parked_in_select_is_not_flagged_as_missing() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("SignalOrTimeout", Box::new(SignalOrTimeoutWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The recorded execution polled the sleep branch (signal not yet
+        // ready) and started the timer; the signal then won the race. On
+        // replay the cached signal resolves the select immediately, so the
+        // sleep is never polled and its in-flight (never-fired) timer machine
+        // stays unclaimed — which must not be reported as missing.
+        let events = vec![
+            history_started("SignalOrTimeout", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            HistoryEvent {
+                event_id: 6,
+                event_type: EventType::WorkflowExecutionSignaled,
+                attributes: Some(EventAttributes::WorkflowExecutionSignaledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
+                            signal_name: "go".to_string(),
+                            input: Some(b"confirmed".to_vec()),
+                            identity: "test-caller".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t2,
+                version: 0,
+                task_id: 0,
+            },
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("select-wf", "r1", "SignalOrTimeout", events, 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "a parked, unresolved timer must not fail the workflow: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(b"confirmed".to_vec()),
+            "the signal branch completes the workflow: {decisions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unresolved_removed_decision_is_exempt_until_it_resolves() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("NoActivityWf", Box::new(CompletesImmediatelyWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The recorded activity is still in flight (no completion event). The
+        // engine cannot tell a removed decision from a lazily-submitted future
+        // this replay never polled, so the unclaimed machine is exempt; the
+        // divergence is reported once the completion lands in history
+        // (test_missing_replay_decision_is_detected_on_production_path).
+        let events = vec![
+            history_started("NoActivityWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("exempt-wf", "r1", "NoActivityWf", events, 3, 7);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "an unresolved machine must not be flagged: {decisions:?}"
+        );
+        assert_eq!(complete_result(&decisions), Some(Vec::new()));
+    }
+
+    /// Schedules `other_activity` — same deterministic sequence id as the
+    /// recorded `test_activity`, different type.
+    #[derive(Clone)]
+    struct RenamedActivityWorkflow;
+
+    impl Workflow for RenamedActivityWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let res = ctx
+                    .execute_activity(
+                        "other_activity",
+                        None,
+                        crabdance_core::ActivityOptions::default(),
+                    )
+                    .await?;
+                Ok(res)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_changed_activity_type_under_same_id_is_detected_in_flight() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("RenamedWf", Box::new(RenamedActivityWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The recorded execution scheduled `test_activity` under sequence id
+        // "0"; the activity is still in flight (no completion). The code now
+        // schedules `other_activity`, which collides with the same id and
+        // would previously be silently absorbed.
+        let events = vec![
+            history_started("RenamedWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("rename-wf", "r1", "RenamedWf", events, 3, 7);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
+        let reason = fail_reason(&decisions)
+            .expect("a changed activity type under the same id must fail the workflow");
+        assert!(
+            reason.contains("Non-deterministic") && reason.contains("mismatch"),
+            "failure reason should identify the attribute mismatch, got: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_changed_activity_type_under_same_id_is_detected_when_completed() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("RenamedWf", Box::new(RenamedActivityWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Same divergence, but the recorded activity already completed — the
+        // cached result would previously be served without ever comparing the
+        // activity type.
+        let events = vec![
+            history_started("RenamedWf", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            activity_completed(6, 5, t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("rename-wf2", "r1", "RenamedWf", events, 3, 8);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
+        let reason = fail_reason(&decisions)
+            .expect("a changed activity type under the same id must fail the workflow");
+        assert!(
+            reason.contains("Non-deterministic") && reason.contains("mismatch"),
+            "failure reason should identify the attribute mismatch, got: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_activity_is_not_flagged_as_missing() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The activity is scheduled but not completed; the code still schedules
+        // it, so the suppressed duplicate claims the machine and the workflow
+        // blocks without failing or re-scheduling.
+        let events = vec![
+            history_started("TestWorkflow", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("inflight-wf", "r1", "TestWorkflow", events, 3, 7);
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            decisions.is_empty(),
+            "an in-flight decision the code still emits must produce no decisions: {decisions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_only_task_is_not_flagged() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        let events = vec![
+            history_started("TestWorkflow", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ];
+
+        let mut task = decision_task("query-wf", "r1", "TestWorkflow", events, 3, 7);
+        task.queries = Some(HashMap::from([(
+            "q1".to_string(),
+            crabdance_proto::WorkflowQuery {
+                query_type: "unknown".to_string(),
+                query_args: None,
+            },
+        )]));
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let (decisions, query_results) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            decisions.is_empty(),
+            "a query task over an in-flight replay must not flag non-determinism: {decisions:?}"
+        );
+        assert_eq!(query_results.len(), 1, "the query must still be answered");
+    }
+
+    #[tokio::test]
+    async fn test_completed_activity_replay_is_not_flagged() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        let task2_events = vec![
+            history_started("TestWorkflow", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            activity_completed(6, 5, t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        // Sticky path: task 1 schedules the activity live, task 2 reuses the
+        // cached engine and consumes the recorded result.
+        let executor = make_executor(registry.clone(), WorkerOptions::default());
+        let task1_events = vec![
+            history_started("TestWorkflow", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let task1 = decision_task("done-wf", "r1", "TestWorkflow", task1_events, 0, 3);
+        let (decisions1, _) = executor.execute_decision_task(task1).await.unwrap();
+        assert!(
+            decisions1
+                .iter()
+                .any(|d| d.decision_type
+                    == crabdance_proto::shared::DecisionType::ScheduleActivityTask),
+            "the first task schedules the activity live"
+        );
+
+        let task2 = decision_task("done-wf", "r1", "TestWorkflow", task2_events.clone(), 3, 8);
+        let (decisions2, _) = executor.execute_decision_task(task2).await.unwrap();
+        assert_eq!(
+            complete_result(&decisions2),
+            Some(vec![1, 2, 3]),
+            "sticky replay must complete with the recorded result, got: {decisions2:?}"
+        );
+        assert!(fail_reason(&decisions2).is_none());
+
+        // Post-eviction full replay: a fresh executor consumes the whole
+        // history; the consume-side claim must cover the completed activity.
+        let executor2 = make_executor(registry, WorkerOptions::default());
+        let task2_again = decision_task("done-wf", "r1", "TestWorkflow", task2_events, 3, 8);
+        let (decisions3, _) = executor2.execute_decision_task(task2_again).await.unwrap();
+        assert_eq!(
+            complete_result(&decisions3),
+            Some(vec![1, 2, 3]),
+            "full replay must complete with the recorded result, got: {decisions3:?}"
+        );
+        assert!(fail_reason(&decisions3).is_none());
     }
 
     /// Records the `is_replaying` flag each interceptor invocation observes.

@@ -101,7 +101,7 @@ pub fn match_replay_with_history(
 }
 
 /// Check if a decision matches a history event
-fn is_decision_match_event(decision: &Decision, event: &HistoryEvent) -> bool {
+pub(crate) fn is_decision_match_event(decision: &Decision, event: &HistoryEvent) -> bool {
     match (decision.decision_type, event.event_type) {
         // ScheduleActivityTask <-> ActivityTaskScheduled
         (DecisionType::ScheduleActivityTask, EventType::ActivityTaskScheduled) => {
