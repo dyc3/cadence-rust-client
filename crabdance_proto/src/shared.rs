@@ -247,7 +247,7 @@ pub enum DecisionTaskFailedCause {
     BadRequestCancelWorkflowExecutionAttributes = 19,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionStartedEventAttributes {
     pub workflow_type: Option<WorkflowType>,
     pub parent_workflow_execution: Option<WorkflowExecution>,
@@ -272,20 +272,20 @@ pub struct WorkflowExecutionStartedEventAttributes {
     pub search_attributes: Option<SearchAttributes>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionCompletedEventAttributes {
     pub result: Option<Vec<u8>>,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionFailedEventAttributes {
     pub reason: Option<String>,
     pub details: Option<Vec<u8>>,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionTimedOutEventAttributes {
     pub timeout_type: Option<TimeoutType>,
 }
@@ -296,26 +296,26 @@ pub struct WorkflowExecutionTimedOutEventAttributes {
 /// result so that continue-as-new / cron / retry chains are transparently
 /// walked to their terminal run. Mirrors Go's
 /// `WorkflowExecutionContinuedAsNewEventAttributes`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionContinuedAsNewEventAttributes {
     pub new_execution_run_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskScheduledEventAttributes {
     pub task_list: Option<TaskList>,
     pub start_to_close_timeout_seconds: i32,
     pub attempt: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskStartedEventAttributes {
     pub scheduled_event_id: i64,
     pub identity: String,
     pub request_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskCompletedEventAttributes {
     pub scheduled_event_id: i64,
     pub started_event_id: i64,
@@ -323,7 +323,7 @@ pub struct DecisionTaskCompletedEventAttributes {
     pub binary_checksum: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskScheduledEventAttributes {
     pub activity_id: String,
     pub activity_type: Option<ActivityType>,
@@ -337,7 +337,7 @@ pub struct ActivityTaskScheduledEventAttributes {
     pub retry_policy: Option<RetryPolicy>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskStartedEventAttributes {
     pub scheduled_event_id: i64,
     pub identity: String,
@@ -346,7 +346,7 @@ pub struct ActivityTaskStartedEventAttributes {
     pub last_failure_details: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskCompletedEventAttributes {
     pub result: Option<Vec<u8>>,
     pub scheduled_event_id: i64,
@@ -354,7 +354,7 @@ pub struct ActivityTaskCompletedEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskFailedEventAttributes {
     pub reason: Option<String>,
     pub details: Option<Vec<u8>>,
@@ -363,7 +363,7 @@ pub struct ActivityTaskFailedEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskTimedOutEventAttributes {
     pub details: Option<Vec<u8>>,
     pub scheduled_event_id: i64,
@@ -371,13 +371,13 @@ pub struct ActivityTaskTimedOutEventAttributes {
     pub timeout_type: TimeoutType,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskCancelRequestedEventAttributes {
     pub activity_id: String,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskCanceledEventAttributes {
     pub details: Option<Vec<u8>>,
     pub latest_cancel_requested_event_id: i64,
@@ -386,14 +386,14 @@ pub struct ActivityTaskCanceledEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimerStartedEventAttributes {
     pub timer_id: String,
     pub start_to_fire_timeout_seconds: i64,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimerFiredEventAttributes {
     pub timer_id: String,
     pub started_event_id: i64,
@@ -404,7 +404,7 @@ pub struct TimerFiredEventAttributes {
 /// Mirrors Thrift's `WorkflowExecutionCancelRequestedEventAttributes`
 /// (`cause`, `externalInitiatedEventId`, `externalWorkflowExecution`,
 /// `identity`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionCancelRequestedEventAttributes {
     pub cause: Option<String>,
     /// Id of the `RequestCancelExternalWorkflowExecutionInitiated` event in
@@ -419,14 +419,14 @@ pub struct WorkflowExecutionCancelRequestedEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionCanceledEventAttributes {
     pub details: Option<Vec<u8>>,
     pub decision_task_completed_event_id: i64,
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MarkerRecordedEventAttributes {
     pub marker_name: String,
     pub details: Option<Vec<u8>>,
@@ -434,14 +434,14 @@ pub struct MarkerRecordedEventAttributes {
     pub header: Option<Header>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionSignaledEventAttributes {
     pub signal_name: String,
     pub input: Option<Vec<u8>>,
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartChildWorkflowExecutionInitiatedEventAttributes {
     pub domain: String,
     pub workflow_id: String,
@@ -464,14 +464,14 @@ pub struct StartChildWorkflowExecutionInitiatedEventAttributes {
     pub control: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionStartedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
     pub initiated_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionCompletedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -480,7 +480,7 @@ pub struct ChildWorkflowExecutionCompletedEventAttributes {
     pub started_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionFailedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -499,9 +499,13 @@ pub enum ContinueAsNewInitiator {
     Workflow = 3,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum TimeoutType {
+    /// The default mirrors the Thrift zero value (`START_TO_CLOSE = 0`); it
+    /// exists so event-attribute mirrors that carry a bare `TimeoutType` can
+    /// derive `Default` for test construction.
+    #[default]
     StartToClose = 0,
     ScheduleToStart = 1,
     ScheduleToClose = 2,
@@ -738,7 +742,7 @@ pub struct UpsertWorkflowSearchAttributesDecisionAttributes {
     pub search_attributes: Option<SearchAttributes>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpsertWorkflowSearchAttributesEventAttributes {
     pub decision_task_completed_event_id: i64,
     pub search_attributes: Option<SearchAttributes>,
@@ -771,7 +775,7 @@ pub enum HistoryEventFilterType {
     CloseEvent = 1,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimerCanceledEventAttributes {
     pub timer_id: String,
     pub started_event_id: i64,
@@ -779,7 +783,7 @@ pub struct TimerCanceledEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignalExternalWorkflowExecutionInitiatedEventAttributes {
     pub workflow_id: String,
     pub run_id: Option<String>,
@@ -796,7 +800,7 @@ pub struct SignalExternalWorkflowExecutionInitiatedEventAttributes {
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignalExternalWorkflowExecutionFailedEventAttributes {
     pub cause: Option<String>, // SignalExternalWorkflowExecutionFailedCause
     pub decision_task_completed_event_id: i64,
@@ -810,7 +814,7 @@ pub struct SignalExternalWorkflowExecutionFailedEventAttributes {
     pub control: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExternalWorkflowExecutionSignaledEventAttributes {
     pub initiated_event_id: i64,
     pub domain: Option<String>,
@@ -823,7 +827,7 @@ pub struct ExternalWorkflowExecutionSignaledEventAttributes {
     pub control: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
     pub decision_task_completed_event_id: i64,
     pub domain: Option<String>,
@@ -837,7 +841,7 @@ pub struct RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
     pub child_workflow_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestCancelExternalWorkflowExecutionFailedEventAttributes {
     pub cause: Option<String>, // CancelExternalWorkflowExecutionFailedCause
     pub decision_task_completed_event_id: i64,
@@ -851,14 +855,14 @@ pub struct RequestCancelExternalWorkflowExecutionFailedEventAttributes {
     pub control: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExternalWorkflowExecutionCancelRequestedEventAttributes {
     pub initiated_event_id: i64,
     pub domain: Option<String>,
     pub workflow_execution: Option<WorkflowExecution>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionTimedOutEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -868,7 +872,7 @@ pub struct ChildWorkflowExecutionTimedOutEventAttributes {
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionCanceledEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -878,7 +882,7 @@ pub struct ChildWorkflowExecutionCanceledEventAttributes {
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionTerminatedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -887,7 +891,7 @@ pub struct ChildWorkflowExecutionTerminatedEventAttributes {
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskTimedOutEventAttributes {
     pub scheduled_event_id: i64,
     pub started_event_id: i64,
@@ -900,7 +904,7 @@ pub struct DecisionTaskTimedOutEventAttributes {
     pub request_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskFailedEventAttributes {
     pub scheduled_event_id: i64,
     pub started_event_id: i64,
@@ -915,14 +919,14 @@ pub struct DecisionTaskFailedEventAttributes {
     pub request_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestCancelActivityTaskFailedEventAttributes {
     pub activity_id: String,
     pub cause: Option<String>,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CancelTimerFailedEventAttributes {
     pub timer_id: String,
     pub cause: Option<String>,
@@ -930,14 +934,14 @@ pub struct CancelTimerFailedEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionTerminatedEventAttributes {
     pub reason: Option<String>,
     pub details: Option<Vec<u8>>,
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartChildWorkflowExecutionFailedEventAttributes {
     pub domain: String,
     pub workflow_id: String,
