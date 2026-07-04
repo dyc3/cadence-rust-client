@@ -415,8 +415,19 @@ impl ActivityTaskHandler {
                     .unwrap_or_default(),
             },
             attempt: task.attempt,
-            scheduled_time: chrono::Utc::now(), // TODO: Extract correctly from task metadata if available
-            started_time: chrono::Utc::now(),
+            // Populate the schedule/start times from the poll response's
+            // nanosecond timestamps, matching Go's `WithActivityTask`
+            // (internal/activity.go): scheduledTimestamp is derived from the
+            // task's ScheduledTimestampOfThisAttempt, and startedTimestamp from
+            // StartedTimestamp. Activities reading `get_info().scheduled_time`
+            // (e.g. for schedule-to-close budgeting) rely on these being the
+            // task's real timestamps rather than the local wall clock.
+            scheduled_time: chrono::DateTime::from_timestamp_nanos(
+                task.scheduled_timestamp_of_this_attempt.unwrap_or(0),
+            ),
+            started_time: chrono::DateTime::from_timestamp_nanos(
+                task.started_timestamp.unwrap_or(0),
+            ),
             deadline: self.calculate_deadline(task),
             heartbeat_timeout: Duration::from_secs(
                 task.heartbeat_timeout_seconds.unwrap_or(0) as u64
@@ -1140,6 +1151,83 @@ mod tests {
                 result: Some(b"wound-down".to_vec())
             }),
             "the wound-down result must be reported through the transport"
+        );
+    }
+
+    /// The activity context's `scheduled_time`/`started_time` are populated from
+    /// the poll response's nanosecond timestamps (Go's `WithActivityTask`), not
+    /// the local wall clock — so activities budgeting against
+    /// `get_info().scheduled_time` see the task's real schedule time.
+    #[tokio::test]
+    async fn activity_info_carries_task_scheduled_and_started_timestamps() {
+        type Captured = Arc<
+            std::sync::Mutex<
+                Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+            >,
+        >;
+
+        #[derive(Clone)]
+        struct CapturingActivity {
+            captured: Captured,
+        }
+
+        impl crate::registry::Activity for CapturingActivity {
+            fn execute(
+                &self,
+                ctx: &crabdance_activity::ActivityContext,
+                _input: Option<Vec<u8>>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<u8>, crate::registry::ActivityErrorDefault>,
+                        > + Send,
+                >,
+            > {
+                let info = ctx.get_info();
+                *self.captured.lock().unwrap() = Some((info.scheduled_time, info.started_time));
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        // Distinct, non-zero nanosecond timestamps so the assertion cannot pass
+        // by coincidence with the wall clock or the epoch.
+        let scheduled_nanos: i64 = 1_700_000_000_123_456_789;
+        let started_nanos: i64 = 1_700_000_005_987_654_321;
+
+        let captured: Captured = Arc::new(std::sync::Mutex::new(None));
+        let registry = crate::registry::WorkflowRegistry::new();
+        registry.register_activity(
+            "TestActivity",
+            Box::new(CapturingActivity {
+                captured: captured.clone(),
+            }),
+        );
+        let service = Arc::new(RecordingService::default());
+        let handler = ActivityTaskHandler::new(
+            service,
+            Arc::new(registry),
+            "test-identity".to_string(),
+            None,
+        );
+
+        let mut task = task_with_token(b"tok-timestamps");
+        task.scheduled_timestamp_of_this_attempt = Some(scheduled_nanos);
+        task.started_timestamp = Some(started_nanos);
+
+        let disposition = handler.run_activity(&task, "TestActivity", None).await;
+        assert!(
+            matches!(disposition, ActivityDisposition::Completed(_)),
+            "expected Completed disposition, got {disposition:?}"
+        );
+
+        let (scheduled, started) = captured.lock().unwrap().expect("activity ran and captured");
+        assert_eq!(
+            scheduled,
+            chrono::DateTime::from_timestamp_nanos(scheduled_nanos)
+        );
+        assert_eq!(
+            started,
+            chrono::DateTime::from_timestamp_nanos(started_nanos)
         );
     }
 }
