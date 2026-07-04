@@ -363,12 +363,15 @@ impl Worker for CadenceWorker {
         }
         let activity_handler = Arc::new(activity_handler_builder);
 
-        // Publish the configured concurrent decision-task quota as a gauge.
-        crate::metrics::set_gauge(
-            crate::metrics::CONCURRENT_TASK_QUOTA,
-            crate::metrics::TAG_TASK_LIST,
+        // Size the bounded execution pools so decision and activity tasks execute
+        // up to their configured `max_concurrent_*_execution_size` ceilings —
+        // decoupled from the poller count — rather than inline in the poll loop
+        // (issue #57). This also publishes the concurrent-task quota gauge and
+        // keeps the in-flight gauge accurate.
+        poller_manager.with_concurrency_limits(
+            self.options.max_concurrent_decision_task_execution_size,
+            self.options.max_concurrent_activity_execution_size,
             &self.task_list,
-            self.options.max_concurrent_decision_task_execution_size as f64,
         );
 
         // Pace polling to the configured per-second limits (Go's

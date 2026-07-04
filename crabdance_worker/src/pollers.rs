@@ -9,8 +9,10 @@ use crate::handlers::decision::DecisionTaskHandler;
 use async_trait::async_trait;
 use crabdance_core::{CadenceError, TransportError};
 use crabdance_proto::workflow_service::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::interval;
 use tracing::{debug, error, info};
 
@@ -238,6 +240,99 @@ impl TaskPoller for ActivityTaskPoller {
 
 use tokio::task::JoinHandle;
 
+/// A bounded execution pool for one task category (decision or activity).
+///
+/// Decouples task *execution* from *polling*: a poller must acquire an execution
+/// slot **before** it polls, so it never fetches a task the worker has no room to
+/// run — that pre-poll acquisition is the back-pressure. The slot is held across
+/// execution and released when the task finishes, so at most `capacity` tasks of
+/// this category execute concurrently regardless of how many pollers are running.
+/// One limiter is shared by all pollers of a category (cloning shares the
+/// underlying semaphore), mirroring Go's `baseWorker` single `concurrency.TaskPermit`.
+///
+/// Without this, tasks executed inline in the poll loop and effective concurrency
+/// was capped at the poller count (default 2) rather than the configured
+/// `max_concurrent_*_execution_size` (default 1000) (issue #57).
+#[derive(Clone)]
+pub struct ConcurrencyLimiter {
+    semaphore: Arc<Semaphore>,
+    /// Live count of occupied slots, mirrored onto the in-flight gauge.
+    in_flight: Arc<AtomicUsize>,
+    task_list: Arc<str>,
+    /// Worker category tag (`"decision"` / `"activity"`) for the gauges.
+    worker_type: &'static str,
+}
+
+impl ConcurrencyLimiter {
+    /// Build a limiter admitting `capacity` concurrent executions. A capacity of
+    /// zero is clamped to one, since a permit-less semaphore would deadlock every
+    /// poller. Publishes the quota gauge immediately.
+    pub fn new(capacity: usize, task_list: impl Into<Arc<str>>, worker_type: &'static str) -> Self {
+        let capacity = capacity.max(1);
+        let task_list = task_list.into();
+        crate::metrics::set_gauge_2(
+            crate::metrics::CONCURRENT_TASK_QUOTA,
+            crate::metrics::TAG_TASK_LIST,
+            &task_list,
+            crate::metrics::TAG_WORKER_TYPE,
+            worker_type,
+            capacity as f64,
+        );
+        Self {
+            semaphore: Arc::new(Semaphore::new(capacity)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            task_list,
+            worker_type,
+        }
+    }
+
+    /// Acquire an execution slot, awaiting one when the pool is saturated. The
+    /// returned guard holds the slot until dropped and keeps the in-flight gauge
+    /// accurate on both acquire and release. Returns `None` only if the semaphore
+    /// has been closed (never in normal operation), signalling the caller to stop.
+    async fn acquire(&self) -> Option<ExecutionSlot> {
+        let permit = Arc::clone(&self.semaphore).acquire_owned().await.ok()?;
+        let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.emit_in_flight(in_flight);
+        Some(ExecutionSlot {
+            _permit: permit,
+            limiter: self.clone(),
+        })
+    }
+
+    /// Current number of occupied execution slots (true in-flight count).
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    fn emit_in_flight(&self, value: usize) {
+        crate::metrics::set_gauge_2(
+            crate::metrics::CONCURRENT_TASK_IN_FLIGHT,
+            crate::metrics::TAG_TASK_LIST,
+            &self.task_list,
+            crate::metrics::TAG_WORKER_TYPE,
+            self.worker_type,
+            value as f64,
+        );
+    }
+}
+
+/// RAII guard for one occupied execution slot. Holds the semaphore permit and, on
+/// drop, decrements the in-flight count and re-emits the gauge, freeing the slot
+/// so a parked poller may fetch its next task.
+struct ExecutionSlot {
+    _permit: OwnedSemaphorePermit,
+    limiter: ConcurrencyLimiter,
+}
+
+impl Drop for ExecutionSlot {
+    fn drop(&mut self) {
+        let in_flight = self.limiter.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
+        self.limiter.emit_in_flight(in_flight);
+    }
+}
+
 /// Poller manager that runs multiple pollers.
 ///
 /// Each poll loop paces itself through a [`RateLimiter`] (per-second poll limit)
@@ -249,6 +344,8 @@ pub struct PollerManager {
     activity_pollers: Vec<Arc<ActivityTaskPoller>>,
     decision_rate_limiter: Arc<RateLimiter>,
     activity_rate_limiter: Arc<RateLimiter>,
+    decision_concurrency: ConcurrencyLimiter,
+    activity_concurrency: ConcurrencyLimiter,
     decision_scaler: Option<Arc<PollerAutoScaler>>,
     activity_scaler: Option<Arc<PollerAutoScaler>>,
     join_handles: Vec<JoinHandle<()>>,
@@ -261,6 +358,8 @@ impl PollerManager {
             activity_pollers: Vec::new(),
             decision_rate_limiter: Arc::new(RateLimiter::new(crate::autoscaler::UNLIMITED_RPS)),
             activity_rate_limiter: Arc::new(RateLimiter::new(crate::autoscaler::UNLIMITED_RPS)),
+            decision_concurrency: ConcurrencyLimiter::new(1000, "", "decision"),
+            activity_concurrency: ConcurrencyLimiter::new(1000, "", "activity"),
             decision_scaler: None,
             activity_scaler: None,
             join_handles: Vec::new(),
@@ -273,6 +372,22 @@ impl PollerManager {
     pub fn with_rate_limits(&mut self, decision_per_second: f64, activity_per_second: f64) {
         self.decision_rate_limiter = Arc::new(RateLimiter::new(decision_per_second));
         self.activity_rate_limiter = Arc::new(RateLimiter::new(activity_per_second));
+    }
+
+    /// Size the bounded execution pools from `max_concurrent_decision_task_execution_size`
+    /// and `max_concurrent_activity_execution_size`. Each category shares one pool
+    /// across all of its pollers, so these are the true ceilings on concurrent
+    /// decision-task / activity execution (Go's `MaxConcurrent*ExecutionSize`).
+    pub fn with_concurrency_limits(
+        &mut self,
+        decision_execution_size: usize,
+        activity_execution_size: usize,
+        task_list: &str,
+    ) {
+        self.decision_concurrency =
+            ConcurrencyLimiter::new(decision_execution_size, task_list, "decision");
+        self.activity_concurrency =
+            ConcurrencyLimiter::new(activity_execution_size, task_list, "activity");
     }
 
     /// Attach a decision-poller auto-scaler. Its control loop is started in [`Self::start`].
@@ -306,6 +421,7 @@ impl PollerManager {
         for poller in &self.decision_pollers {
             let handle = spawn_poll_loop(
                 Arc::clone(poller),
+                self.decision_concurrency.clone(),
                 Arc::clone(&self.decision_rate_limiter),
                 self.decision_scaler.clone(),
                 "decision",
@@ -317,6 +433,7 @@ impl PollerManager {
         for poller in &self.activity_pollers {
             let handle = spawn_poll_loop(
                 Arc::clone(poller),
+                self.activity_concurrency.clone(),
                 Arc::clone(&self.activity_rate_limiter),
                 self.activity_scaler.clone(),
                 "activity",
@@ -353,12 +470,45 @@ impl Default for PollerManager {
     }
 }
 
-/// Spawn one poller's loop. Each iteration: (optionally) acquire an auto-scaler
-/// gate permit, pace through the rate limiter, poll, record the poll latency for
-/// scaling, and process any task. The gate permit is held across processing so
-/// the active count reflects busy pollers.
+/// Spawn one poller's loop, with task execution decoupled from polling.
+///
+/// Each iteration:
+/// 1. **Acquire an execution slot** from the shared [`ConcurrencyLimiter`]
+///    *before* polling. When the bounded pool is saturated the poller parks here
+///    and stops fetching — this is the back-pressure, so a poll never returns a
+///    task the worker cannot run (Go's `runPoller` waiting on
+///    `concurrency.TaskPermit`).
+/// 2. (Optionally) acquire an auto-scaler gate permit, then pace through the rate
+///    limiter, then poll and record the poll latency for scaling.
+/// 3. On a task, **spawn** execution onto a detached task holding the slot, and
+///    immediately loop to fetch the next one (bounded only by free slots). On no
+///    task or a poll error, the slot is released at the end of the iteration,
+///    freeing capacity right away.
+///
+/// So the number of tasks executing concurrently is bounded by the pool capacity
+/// (`max_concurrent_*_execution_size`), *not* by the poller count — several
+/// pollers share one pool. The gate permit covers only the poll (mirroring Go's
+/// `PollerPermit`, released right after the poll), so polling continues while
+/// execution proceeds in the background.
+///
+/// # Ordering safety (decision tasks)
+///
+/// Spawning decision-task execution cannot interleave two decision tasks for the
+/// same workflow execution: the server keeps at most one decision task
+/// outstanding per execution and does not schedule the next until this worker
+/// calls `RespondDecisionTaskCompleted` — which happens at the end of
+/// `process` — so a subsequent poll cannot even return the next task until the
+/// current one has finished responding. This mirrors Go's `baseWorker`, which
+/// likewise spawns `go processTask` for the decision worker without a client-side
+/// per-execution lock. (The sticky cache's per-entry mutex is not relied on for
+/// this; it only guards the cache map.)
+///
+/// Spawned execution tasks are detached (like the local-activity executor,
+/// issue #55); on worker stop the poll-loop handle is aborted but in-flight
+/// executions run to completion. Full graceful drain is issue #59.
 fn spawn_poll_loop<P>(
     poller: Arc<P>,
+    concurrency: ConcurrencyLimiter,
     rate_limiter: Arc<RateLimiter>,
     scaler: Option<Arc<PollerAutoScaler>>,
     kind: &'static str,
@@ -372,7 +522,19 @@ where
         loop {
             poll_interval.tick().await;
 
-            let _permit = match &gate {
+            // Back-pressure: take an execution slot before polling. Parks here
+            // when the pool is saturated, throttling the poller. The slot is held
+            // until the task it fetches finishes executing (moved into the spawn
+            // below); on no task / error it is dropped at the end of this
+            // iteration, immediately freeing capacity.
+            let slot = match concurrency.acquire().await {
+                Some(slot) => slot,
+                // The semaphore is never closed in normal operation; bail out of
+                // the loop defensively if it ever is.
+                None => break,
+            };
+
+            let _gate_permit = match &gate {
                 Some(g) => Some(g.acquire().await),
                 None => None,
             };
@@ -386,15 +548,248 @@ where
 
             match result {
                 Ok(Some(task)) => {
-                    if let Err(e) = poller.process(task).await {
-                        error!(kind, error = %e, "error processing task");
-                    }
+                    // Decouple execution from polling: run the task on its own
+                    // spawned task, holding the execution slot for its whole
+                    // lifetime and releasing it (slot drop) when it finishes. The
+                    // poll loop is then free to fetch the next task as soon as
+                    // another slot is available.
+                    let poller = Arc::clone(&poller);
+                    tokio::spawn(async move {
+                        if let Err(e) = poller.process(task).await {
+                            error!(kind, error = %e, "error processing task");
+                        }
+                        drop(slot);
+                    });
                 }
-                Ok(None) => {} // No task available
+                Ok(None) => {} // No task available; `slot` released at iteration end.
                 Err(e) => {
                     error!(kind, error = %e, "error polling task");
+                    // `slot` released at iteration end.
                 }
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autoscaler::UNLIMITED_RPS;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A [`TaskPoller`] test double that hands out a fixed number of tasks and,
+    /// for each one, tracks how many `process` calls are running concurrently
+    /// (live count + high-water mark) while holding for `hold`. This lets a test
+    /// observe the effective execution concurrency the poll loop achieves.
+    struct CountingPoller {
+        /// Tasks still to hand out; each successful poll consumes one.
+        remaining: AtomicUsize,
+        /// Tasks whose `process` has finished.
+        completed: AtomicUsize,
+        /// Executions currently inside `process`. Shared across pollers that pass a
+        /// common counter, so it measures *aggregate* live concurrency.
+        live: Arc<AtomicUsize>,
+        /// Maximum observed value of `live` (peak concurrency), also shareable.
+        high_water: Arc<AtomicUsize>,
+        hold: Duration,
+    }
+
+    impl CountingPoller {
+        fn new(total: usize, hold: Duration) -> Arc<Self> {
+            Self::with_probe(
+                total,
+                hold,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+            )
+        }
+
+        fn with_probe(
+            total: usize,
+            hold: Duration,
+            live: Arc<AtomicUsize>,
+            high_water: Arc<AtomicUsize>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                remaining: AtomicUsize::new(total),
+                completed: AtomicUsize::new(0),
+                live,
+                high_water,
+                hold,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl TaskPoller for CountingPoller {
+        type Task = ();
+        type Response = ();
+
+        async fn poll(&self) -> Result<Option<()>, TransportError> {
+            // Hand out one task if any remain; otherwise report "no task" after a
+            // short pause so the loop does not busy-spin virtual time.
+            loop {
+                let cur = self.remaining.load(Ordering::SeqCst);
+                if cur == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    return Ok(None);
+                }
+                if self
+                    .remaining
+                    .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return Ok(Some(()));
+                }
+            }
+        }
+
+        async fn process(&self, _task: ()) -> Result<(), CadenceError> {
+            let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.high_water.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(self.hold).await;
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Spin (yielding to the virtual clock) until `f` holds or a generous virtual
+    /// deadline elapses, so a hang fails the test instead of blocking forever.
+    async fn wait_until(mut f: impl FnMut() -> bool) {
+        for _ in 0..100_000 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not met before deadline");
+    }
+
+    // A single poll loop with a pool capacity of M > 1 must run up to M tasks
+    // concurrently even though there is only ONE poller: execution is decoupled
+    // from polling, so concurrency tracks the pool size, not the poller count.
+    // Under the old inline model one poller executed one task at a time (peak 1).
+    #[tokio::test(start_paused = true)]
+    async fn test_execution_decoupled_from_poller_count() {
+        const LIMIT: usize = 3;
+        const TOTAL: usize = 10;
+
+        let poller = CountingPoller::new(TOTAL, Duration::from_secs(1));
+        let concurrency = ConcurrencyLimiter::new(LIMIT, "tl", "activity");
+        let rate_limiter = Arc::new(RateLimiter::new(UNLIMITED_RPS));
+
+        let handle = spawn_poll_loop(
+            Arc::clone(&poller),
+            concurrency.clone(),
+            rate_limiter,
+            None,
+            "activity",
+        );
+
+        wait_until(|| poller.completed.load(Ordering::SeqCst) >= TOTAL).await;
+
+        assert_eq!(
+            poller.high_water.load(Ordering::SeqCst),
+            LIMIT,
+            "peak concurrency must reach the pool capacity (not the poller count)"
+        );
+        assert_eq!(
+            poller.completed.load(Ordering::SeqCst),
+            TOTAL,
+            "every task must eventually execute"
+        );
+        // The slot drops just after `process` records completion; wait for the
+        // pool to drain before asserting the gauge returns to zero.
+        wait_until(|| concurrency.in_flight() == 0).await;
+
+        handle.abort();
+    }
+
+    // Many pollers sharing ONE bounded pool must never exceed the pool capacity:
+    // at most M tasks execute concurrently across all pollers, and all tasks
+    // still complete. This is the decision/activity worker shape (several pollers,
+    // one shared `max_concurrent_*_execution_size`).
+    #[tokio::test(start_paused = true)]
+    async fn test_shared_pool_bounds_concurrency_across_pollers() {
+        const LIMIT: usize = 3;
+        const POLLERS: usize = 5;
+        const PER_POLLER: usize = 4;
+
+        let concurrency = ConcurrencyLimiter::new(LIMIT, "tl", "decision");
+        // One shared probe across all pollers so `high_water` is the *aggregate*
+        // peak concurrency, which the shared pool must bound to LIMIT.
+        let live = Arc::new(AtomicUsize::new(0));
+        let high_water = Arc::new(AtomicUsize::new(0));
+        let pollers: Vec<Arc<CountingPoller>> = (0..POLLERS)
+            .map(|_| {
+                CountingPoller::with_probe(
+                    PER_POLLER,
+                    Duration::from_secs(1),
+                    Arc::clone(&live),
+                    Arc::clone(&high_water),
+                )
+            })
+            .collect();
+
+        let mut handles = Vec::new();
+        for poller in &pollers {
+            handles.push(spawn_poll_loop(
+                Arc::clone(poller),
+                concurrency.clone(),
+                Arc::new(RateLimiter::new(UNLIMITED_RPS)),
+                None,
+                "decision",
+            ));
+        }
+
+        wait_until(|| {
+            pollers
+                .iter()
+                .all(|p| p.completed.load(Ordering::SeqCst) >= PER_POLLER)
+        })
+        .await;
+
+        // The shared pool caps simultaneous executions across all pollers at
+        // exactly LIMIT: peak aggregate concurrency reaches, but never exceeds, it.
+        assert_eq!(
+            high_water.load(Ordering::SeqCst),
+            LIMIT,
+            "aggregate peak concurrency must equal the shared pool capacity"
+        );
+        for p in &pollers {
+            assert_eq!(p.completed.load(Ordering::SeqCst), PER_POLLER);
+        }
+        // Wait for the shared pool to drain before asserting the gauge is zero.
+        wait_until(|| concurrency.in_flight() == 0).await;
+
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    // A capacity of zero must be clamped to one so pollers never deadlock on a
+    // permit-less semaphore, and tasks still make progress serially.
+    #[tokio::test(start_paused = true)]
+    async fn test_zero_capacity_clamped_to_one() {
+        let poller = CountingPoller::new(3, Duration::from_millis(100));
+        let concurrency = ConcurrencyLimiter::new(0, "tl", "activity");
+
+        let handle = spawn_poll_loop(
+            Arc::clone(&poller),
+            concurrency.clone(),
+            Arc::new(RateLimiter::new(UNLIMITED_RPS)),
+            None,
+            "activity",
+        );
+
+        wait_until(|| poller.completed.load(Ordering::SeqCst) >= 3).await;
+        assert_eq!(
+            poller.high_water.load(Ordering::SeqCst),
+            1,
+            "clamped pool runs one task at a time"
+        );
+
+        handle.abort();
+    }
 }

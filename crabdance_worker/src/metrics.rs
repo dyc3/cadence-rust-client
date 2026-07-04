@@ -40,6 +40,11 @@ pub const ACTIVITY_TASK_LATENCY: &str = "cadence_activity_task_execution_latency
 
 // Gauge metric names.
 pub const CONCURRENT_TASK_QUOTA: &str = "cadence_concurrent_task_quota";
+/// Number of tasks currently occupying an execution slot in a worker's bounded
+/// execution pool (a permit held from just-before-poll until execution finishes).
+/// The analogue of Go's `PollerRequestBufferUsage` (`TaskPermit.Count()`): it
+/// reflects true in-flight concurrency, bounded by [`CONCURRENT_TASK_QUOTA`].
+pub const CONCURRENT_TASK_IN_FLIGHT: &str = "cadence_concurrent_task_in_flight";
 
 /// Increment a named counter by one, with a single `(key, value)` tag.
 pub fn incr(name: &'static str, tag_key: &'static str, tag_value: &str) {
@@ -61,6 +66,23 @@ pub fn set_gauge(name: &'static str, tag_key: &'static str, tag_value: &str, val
     metrics::gauge!(name, tag_key => tag_value.to_string()).set(value);
 }
 
+/// Set a named gauge, tagged with two `(key, value)` pairs (e.g. task list plus
+/// worker type), so a single metric can distinguish decision from activity pools.
+pub fn set_gauge_2(
+    name: &'static str,
+    tag_key1: &'static str,
+    tag_value1: &str,
+    tag_key2: &'static str,
+    tag_value2: &str,
+    value: f64,
+) {
+    metrics::gauge!(name, tag_key1 => tag_value1.to_string(), tag_key2 => tag_value2.to_string())
+        .set(value);
+}
+
 /// Conventional tag keys.
 pub const TAG_TASK_LIST: &str = "task_list";
 pub const TAG_ACTIVITY_TYPE: &str = "activity_type";
+/// Distinguishes worker categories that share a metric (e.g. `"decision"` vs
+/// `"activity"` execution pools). Mirrors Go's `WorkerType` tag.
+pub const TAG_WORKER_TYPE: &str = "worker_type";
