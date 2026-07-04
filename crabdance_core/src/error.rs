@@ -485,6 +485,14 @@ pub enum CadenceError {
     #[error("Workflow execution terminated")]
     WorkflowExecutionTerminated,
 
+    /// A workflow task did not reach an all-blocked (or completed) state within
+    /// the configured deadlock-detection timeout — it busy-looped or blocked the
+    /// executor on a non-workflow operation. Mirrors Go's `PotentialDeadlock`
+    /// panic raised by the `deadlockDetector`. Surfaced as a decision-task
+    /// failure so the workflow survives and the task is retried.
+    #[error("{0}")]
+    PotentialDeadlock(String),
+
     /// Generic catch-all for other error types
     /// This is used for compatibility and should be avoided in new code
     #[error("Other error: {0}")]

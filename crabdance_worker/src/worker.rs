@@ -69,7 +69,12 @@ pub struct WorkerOptions {
     pub disable_sticky_execution: bool,
     /// Sticky schedule to start timeout
     pub sticky_schedule_to_start_timeout: Duration,
-    /// Worker stop timeout
+    /// Graceful-shutdown drain window (Go's `WorkerStopTimeout`). On stop the
+    /// worker halts its pollers, then waits up to this long for in-flight decision
+    /// tasks and activities to finish before aborting whatever remains. Activities
+    /// can observe the stop early via `ActivityContext::worker_stopping()`.
+    /// `Duration::ZERO` (the default, matching Go) drains nothing — in-flight work
+    /// is aborted immediately.
     pub worker_stop_timeout: Duration,
     /// Enable session worker
     pub enable_session_worker: bool,
@@ -79,7 +84,13 @@ pub struct WorkerOptions {
     pub non_deterministic_workflow_policy: NonDeterministicWorkflowPolicy,
     /// Identity
     pub identity: String,
-    /// Deadlock detection timeout
+    /// Deadlock-detection timeout for workflow-task execution. If the workflow
+    /// dispatcher does not reach an all-blocked (or completed) state within this
+    /// budget — because workflow code busy-loops or blocks the executor on a
+    /// non-workflow operation — the decision task is failed with a
+    /// [`CadenceError::PotentialDeadlock`], mirroring Go's `deadlockDetector`.
+    /// `Duration::ZERO` disables detection. default: 1s (Go's
+    /// `defaultDeadlockDetectionTimeout`).
     pub deadlock_detection_timeout: Duration,
     /// Max cached workflows
     pub max_cached_workflows: usize,
@@ -129,7 +140,7 @@ impl Default for WorkerOptions {
             max_concurrent_activity_task_pollers: 2,
             disable_sticky_execution: false,
             sticky_schedule_to_start_timeout: Duration::from_secs(5),
-            worker_stop_timeout: Duration::from_secs(10),
+            worker_stop_timeout: Duration::ZERO, // Go's WorkerStopTimeout default (hard stop)
             enable_session_worker: false,
             max_concurrent_session_execution_size: 1000,
             non_deterministic_workflow_policy: NonDeterministicWorkflowPolicy::BlockWorkflow,
@@ -138,7 +149,7 @@ impl Default for WorkerOptions {
                 std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string()),
                 std::process::id()
             ),
-            deadlock_detection_timeout: Duration::from_secs(0), // Disabled by default
+            deadlock_detection_timeout: Duration::from_secs(1), // Go's defaultDeadlockDetectionTimeout
             max_cached_workflows: 1000,
             sticky_cache_idle_ttl: Duration::ZERO, // Idle expiration disabled by default
             enable_logging_in_replay: false,
@@ -291,6 +302,12 @@ impl Worker for CadenceWorker {
 
         let mut poller_manager = PollerManager::new();
 
+        // Worker-stop signal (Go's `WorkerStopChannel`): flipped to `true` on stop
+        // so in-flight activities can wind down early, and the tracker used to
+        // drain in-flight executions within `worker_stop_timeout` (issue #59).
+        let (worker_stop_tx, worker_stop_rx) = tokio::sync::watch::channel(false);
+        let task_tracker = poller_manager.task_tracker();
+
         // Create cache, bounded by LRU capacity and (optionally) idle expiration.
         let cache = Arc::new(
             WorkflowCache::new(self.options.max_cached_workflows)
@@ -304,7 +321,11 @@ impl Worker for CadenceWorker {
             local_activity_queue.clone(),
             self.resources.clone(),
         )
-        .with_data_converter(self.data_converter.clone());
+        .with_data_converter(self.data_converter.clone())
+        .with_concurrency_limit(self.options.max_concurrent_local_activity_execution_size)
+        .with_rate_limit(self.options.worker_local_activities_per_second)
+        .with_task_tracker(task_tracker.clone())
+        .with_worker_stop_channel(worker_stop_rx.clone());
 
         // Create executor
         let executor = Arc::new(
@@ -316,7 +337,8 @@ impl Worker for CadenceWorker {
                 local_activity_queue,
                 self.resources.clone(),
             )
-            .with_data_converter(self.data_converter.clone()),
+            .with_data_converter(self.data_converter.clone())
+            .with_domain(self.domain.clone()),
         );
 
         // Create decision handler
@@ -347,20 +369,29 @@ impl Worker for CadenceWorker {
         )
         .with_data_converter(self.data_converter.clone())
         .with_interceptors(self.options.interceptors.clone())
-        .with_context_propagators(self.options.context_propagators.clone());
+        .with_context_propagators(self.options.context_propagators.clone())
+        .with_worker_stop_channel(worker_stop_rx.clone());
         if let Some(env) = &session_environment {
             activity_handler_builder =
                 activity_handler_builder.with_session_environment(env.clone());
         }
         let activity_handler = Arc::new(activity_handler_builder);
 
-        // Publish the configured concurrent decision-task quota as a gauge.
-        crate::metrics::set_gauge(
-            crate::metrics::CONCURRENT_TASK_QUOTA,
-            crate::metrics::TAG_TASK_LIST,
+        // Size the bounded execution pools so decision and activity tasks execute
+        // up to their configured `max_concurrent_*_execution_size` ceilings —
+        // decoupled from the poller count — rather than inline in the poll loop
+        // (issue #57). This also publishes the concurrent-task quota gauge and
+        // keeps the in-flight gauge accurate.
+        poller_manager.with_concurrency_limits(
+            self.options.max_concurrent_decision_task_execution_size,
+            self.options.max_concurrent_activity_execution_size,
             &self.task_list,
-            self.options.max_concurrent_decision_task_execution_size as f64,
         );
+
+        // Wire graceful shutdown: fire the worker-stop signal on stop and bound the
+        // drain of in-flight executions to `worker_stop_timeout` (issue #59).
+        poller_manager.set_worker_stop_signal(worker_stop_tx);
+        poller_manager.set_worker_stop_timeout(self.options.worker_stop_timeout);
 
         // Pace polling to the configured per-second limits (Go's
         // WorkerDecisionTasksPerSecond / WorkerActivitiesPerSecond). Unlimited by default.
@@ -551,11 +582,31 @@ impl Worker for CadenceWorker {
     }
 
     fn stop(&self) {
-        let mut manager_lock = self.poller_manager.lock().unwrap();
-        if let Some(manager) = manager_lock.as_mut() {
-            futures::executor::block_on(manager.stop());
+        // Take the manager out under the lock, then release it before draining so
+        // the (potentially `worker_stop_timeout`-long) shutdown does not hold the
+        // mutex.
+        let manager = self.poller_manager.lock().unwrap().take();
+        let Some(mut manager) = manager else {
+            return;
+        };
+
+        // The graceful drain awaits a timer (`worker_stop_timeout`) and a
+        // notification, so it needs a Tokio runtime with time enabled. `stop()` is
+        // a synchronous call that may be invoked from anywhere (e.g. the blocking
+        // `run()` signal thread, or user code inside another runtime), so run the
+        // drain on a dedicated current-thread runtime to avoid reentrant `block_on`
+        // panics. The tracked tasks and abort handles it touches live on the
+        // worker's original runtime and are runtime-agnostic.
+        let drain = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build worker shutdown runtime");
+            runtime.block_on(manager.stop());
+        });
+        if drain.join().is_err() {
+            error!("worker shutdown drain thread panicked");
         }
-        *manager_lock = None;
     }
 }
 

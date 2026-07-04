@@ -31,6 +31,12 @@ use crate::registry::Registry;
 use crate::replay_verifier::match_replay_with_history;
 use crate::worker::WorkerOptions;
 
+/// The fixed domain name replay runs under, matching Go's
+/// `replayDomainName` (`internal/workflow_replayer.go`). Workflow code that
+/// branches on `workflow_info().domain` sees this value during offline replay,
+/// so it must match Go's for parity.
+pub const REPLAY_DOMAIN_NAME: &str = "ReplayDomain";
+
 /// Why a history failed to replay deterministically. Preserves the underlying
 /// typed errors so callers can inspect the cause without parsing strings.
 #[derive(Debug, thiserror::Error)]
@@ -82,7 +88,7 @@ impl WorkflowReplayer {
             options: WorkerOptions::default(),
             data_converter: Arc::new(JsonDataConverter),
             task_list: "replayer".to_string(),
-            domain: "replayer".to_string(),
+            domain: REPLAY_DOMAIN_NAME.to_string(),
         }
     }
 
@@ -137,6 +143,7 @@ impl WorkflowReplayer {
             LocalActivityQueue::new(),
             None,
         )
+        .with_domain(self.domain.clone())
         .with_data_converter(self.data_converter.clone());
 
         let started_event_id = last_decision_started_event_id(&history);
@@ -392,6 +399,7 @@ mod tests {
                     initiator: None,
                     continued_failure_details: None,
                     last_completion_result: None,
+                    parent_workflow_domain: None,
                     original_execution_run_id: None,
                     first_execution_run_id: None,
                     retry_policy: None,
@@ -466,6 +474,51 @@ mod tests {
         let registry = Arc::new(WorkflowRegistry::new());
         registry.register_workflow(workflow_type, Box::new(NoopWorkflow));
         WorkflowReplayer::new(registry)
+    }
+
+    /// Records the domain from `workflow_info()` into a shared slot so a test can
+    /// assert what the workflow saw during replay. Completes with an empty result
+    /// so `minimal_history` still replays deterministically.
+    #[derive(Clone)]
+    struct DomainCapturingWorkflow {
+        seen_domain: Arc<std::sync::Mutex<Option<String>>>,
+    }
+    impl Workflow for DomainCapturingWorkflow {
+        fn execute(
+            &self,
+            ctx: crabdance_workflow::context::WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            let slot = self.seen_domain.clone();
+            Box::pin(async move {
+                *slot.lock().unwrap() = Some(ctx.workflow_info().domain.clone());
+                Ok(vec![])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn replays_under_go_replay_domain() {
+        let seen_domain = Arc::new(std::sync::Mutex::new(None));
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "DomainCapturing",
+            Box::new(DomainCapturingWorkflow {
+                seen_domain: seen_domain.clone(),
+            }),
+        );
+        let replayer = WorkflowReplayer::new(registry);
+
+        let report = replayer
+            .replay_history("wf", "run", minimal_history("DomainCapturing"))
+            .await;
+        assert!(report.is_deterministic(), "outcome: {:?}", report.outcome);
+        assert_eq!(
+            seen_domain.lock().unwrap().as_deref(),
+            Some(REPLAY_DOMAIN_NAME)
+        );
+        assert_eq!(seen_domain.lock().unwrap().as_deref(), Some("ReplayDomain"));
     }
 
     #[tokio::test]

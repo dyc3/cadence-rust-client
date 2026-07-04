@@ -46,3 +46,6 @@ otel = [
 # `test-util` enables tokio's paused-clock test runtime (`start_paused`), used to
 # assert rate-limiter pacing deterministically without real sleeps.
 tokio = { workspace = true, features = ["full", "test-util"] }
+# Used by replay tests to build a custom `DataConverter` (whose trait methods are
+# expressed in terms of `erased_serde`) and prove marker decode routes through it.
+erased-serde = { workspace = true }

@@ -258,6 +258,20 @@ pub struct WorkflowInfo {
     pub cron_schedule: Option<String>,
     pub memo: Option<HashMap<String, Vec<u8>>>,
     pub search_attributes: Option<HashMap<String, Vec<u8>>>,
+    /// The domain this workflow runs in (Go's `WorkflowInfo.Domain`, sourced from
+    /// the worker's configured domain, i.e. `wth.domain`).
+    pub domain: String,
+    /// The original runID before a reset. Using it instead of the current runID
+    /// keeps workflow decisions deterministic after a reset (Go's
+    /// `WorkflowInfo.OriginalRunId`, from the started event's
+    /// `original_execution_run_id`).
+    pub original_run_id: Option<String>,
+    /// The domain of the parent workflow, when this execution was started as a
+    /// child workflow (Go's `WorkflowInfo.ParentWorkflowDomain`).
+    pub parent_workflow_domain: Option<String>,
+    /// The retry policy configured for this workflow, if any (Go's
+    /// `WorkflowInfo.RetryPolicy`, from the started event's `retry_policy`).
+    pub retry_policy: Option<RetryPolicy>,
 }
 
 /// Header for passing context information

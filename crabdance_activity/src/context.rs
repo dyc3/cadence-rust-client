@@ -177,6 +177,37 @@ impl ActivityContext {
         self.worker_stop_channel.as_ref()
     }
 
+    /// Whether the worker has begun shutting down.
+    ///
+    /// A long-running activity can poll this to wind down early. Returns `false`
+    /// when no worker-stop channel is wired (e.g. under the test suite).
+    pub fn is_worker_stopping(&self) -> bool {
+        self.worker_stop_channel
+            .as_ref()
+            .map(|rx| *rx.borrow())
+            .unwrap_or(false)
+    }
+
+    /// Resolve once the worker begins shutting down — the ergonomic analogue of
+    /// Go's `GetWorkerStopChannel(ctx)` closure (`internal/activity.go`).
+    ///
+    /// A long-running activity can `select!` on this to abandon its work and
+    /// return before the worker's `worker_stop_timeout` elapses and forcibly
+    /// aborts it. If no worker-stop channel is wired (e.g. a local activity or a
+    /// test-suite context) this never resolves, matching Go's nil-channel receive
+    /// (which blocks forever).
+    pub async fn worker_stopping(&self) {
+        match &self.worker_stop_channel {
+            Some(rx) => {
+                // `wait_for` returns immediately when the predicate already holds,
+                // and resolves when it next holds. A dropped sender (the worker is
+                // gone) is itself a shutdown signal, so treat the error as "stopping".
+                let _ = rx.clone().wait_for(|stopping| *stopping).await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
     /// Check if the activity has been cancelled
     pub fn is_cancelled(&self) -> bool {
         if let Some(runtime) = &self.runtime {
@@ -438,4 +469,56 @@ pub fn get_worker_stop_channel(
     ctx: &ActivityContext,
 ) -> Option<&tokio::sync::watch::Receiver<bool>> {
     ctx.get_worker_stop_channel()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_context() -> ActivityContext {
+        let info = ActivityInfo {
+            activity_id: "a".to_string(),
+            activity_type: "T".to_string(),
+            task_token: Vec::new(),
+            workflow_execution: WorkflowExecution::new("wf", "run"),
+            attempt: 1,
+            scheduled_time: chrono::Utc::now(),
+            started_time: chrono::Utc::now(),
+            deadline: None,
+            heartbeat_timeout: Duration::from_secs(0),
+            heartbeat_details: None,
+        };
+        ActivityContext::new(info, None)
+    }
+
+    #[tokio::test]
+    async fn worker_stopping_reflects_the_signal() {
+        let mut ctx = test_context();
+        assert!(!ctx.is_worker_stopping());
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        ctx.set_worker_stop_channel(rx);
+        assert!(!ctx.is_worker_stopping());
+
+        tx.send(true).expect("send worker-stop signal");
+        assert!(ctx.is_worker_stopping());
+        // Once signalled, `worker_stopping()` resolves promptly.
+        tokio::time::timeout(Duration::from_secs(1), ctx.worker_stopping())
+            .await
+            .expect("worker_stopping resolves after the signal");
+    }
+
+    #[tokio::test]
+    async fn worker_stopping_without_channel_never_resolves() {
+        let ctx = test_context();
+        assert!(!ctx.is_worker_stopping());
+        // With no worker-stop channel wired, the future never resolves — matching
+        // Go's receive on a nil channel (blocks forever).
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), ctx.worker_stopping())
+                .await
+                .is_err(),
+            "worker_stopping must not resolve when no channel is wired"
+        );
+    }
 }

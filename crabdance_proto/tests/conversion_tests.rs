@@ -119,6 +119,10 @@ fn test_workflow_execution_started_conversion() {
             .run_id,
         "parent-run-id"
     );
+    assert_eq!(
+        api_attributes.parent_workflow_domain,
+        Some("parent-domain-name".to_string())
+    );
     assert_eq!(api_attributes.task_list.unwrap().name, "test-task-list");
     assert_eq!(api_attributes.input, b"test-input");
     assert_eq!(api_attributes.execution_start_to_close_timeout_seconds, 100);

@@ -279,6 +279,24 @@ fn convert_retry_policy(
     }
 }
 
+/// Map a wire retry policy back onto the authoring-crate representation. Inverse
+/// of [`convert_retry_policy`]; used to surface the started event's retry policy
+/// on `WorkflowInfo` (Go reads `attributes.RetryPolicy` directly).
+fn convert_retry_policy_from_wire(
+    policy: &crabdance_proto::shared::RetryPolicy,
+) -> crabdance_core::RetryPolicy {
+    crabdance_core::RetryPolicy {
+        initial_interval: Duration::from_secs(policy.initial_interval_in_seconds.max(0) as u64),
+        backoff_coefficient: policy.backoff_coefficient,
+        maximum_interval: Duration::from_secs(policy.maximum_interval_in_seconds.max(0) as u64),
+        maximum_attempts: policy.maximum_attempts,
+        non_retryable_error_types: policy.non_retryable_error_types.clone(),
+        expiration_interval: Duration::from_secs(
+            policy.expiration_interval_in_seconds.max(0) as u64
+        ),
+    }
+}
+
 /// Build the wire attributes for a `StartChildWorkflowExecution` decision,
 /// threading every option the authoring API accepts (parent-close and
 /// workflow-ID-reuse policies, memo, search attributes) plus the outbound
@@ -942,6 +960,9 @@ pub struct WorkflowExecutor {
     local_activity_queue: LocalActivityQueue,
     resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
     data_converter: Arc<dyn DataConverter>,
+    /// The domain this worker is registered under. Mirrors Go's `wth.domain`,
+    /// which `createWorkflowContext` copies into `WorkflowInfo.Domain`.
+    domain: String,
 }
 
 /// Workflow execution state
@@ -981,7 +1002,16 @@ impl WorkflowExecutor {
             local_activity_queue,
             resources,
             data_converter: Arc::new(JsonDataConverter),
+            domain: String::new(),
         }
+    }
+
+    /// Set the worker's configured domain. Threaded into every `WorkflowInfo`
+    /// this executor builds so workflow code sees `workflow_info().domain`
+    /// (Go's `wth.domain` copied into `WorkflowInfo.Domain`).
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = domain.into();
+        self
     }
 
     /// Inject the worker's configured payload converter. Threaded into every
@@ -990,6 +1020,90 @@ impl WorkflowExecutor {
     pub fn with_data_converter(mut self, converter: Arc<dyn DataConverter>) -> Self {
         self.data_converter = converter;
         self
+    }
+
+    /// Drive the workflow dispatcher to its all-blocked (or completed) state,
+    /// enforcing the configured deadlock-detection timeout (Go's
+    /// `deadlockDetector` raising `PotentialDeadlock`).
+    ///
+    /// The dispatcher pump is synchronous: it polls the workflow coroutines with
+    /// a no-op waker and only returns once every task has either completed or
+    /// yielded `Pending` on a workflow primitive (activity, timer, signal, …).
+    /// Workflow code that busy-loops, or that blocks the pump thread on a
+    /// non-workflow operation (a real blocking call / parked thread), never lets
+    /// the pump return, so a same-task `tokio::time::timeout` around the poll
+    /// loop could never fire. Running the pump on a dedicated detached OS thread
+    /// lets the timeout observe the stall; on expiry the stuck thread is
+    /// abandoned (it cannot be aborted, mirroring Go leaking the deadlocked
+    /// goroutine) and the decision task is failed with
+    /// [`CadenceError::PotentialDeadlock`]. A detached `std::thread` — not
+    /// `tokio::task::spawn_blocking` — is essential: an abandoned blocking-pool
+    /// task parked forever would block tokio runtime shutdown.
+    ///
+    /// Normally-blocking workflows are unaffected: yielding `Pending` on a
+    /// workflow primitive settles the pump well within the budget.
+    async fn drive_until_blocked(
+        &self,
+        dispatcher: &Arc<Mutex<WorkflowDispatcher>>,
+        workflow_type: &str,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> Result<bool, CadenceError> {
+        let timeout = self.options.deadlock_detection_timeout;
+
+        // Detection disabled: drive the pump inline on the current task,
+        // preserving the original behavior with no thread hop.
+        if timeout.is_zero() {
+            let mut disp = dispatcher.lock().unwrap();
+            return disp
+                .execute_until_all_blocked()
+                .map_err(|e| CadenceError::Other(format!("Dispatcher error: {}", e)));
+        }
+
+        // Run the synchronous pump on a detached OS thread so the timeout below
+        // can fire even when the pump never returns. Enter the current runtime
+        // on that thread so any tokio primitive polled by workflow code still
+        // finds its reactor. Panics are captured and re-raised on the caller so
+        // the decision-task handler's catch_unwind sees them exactly as it did
+        // when the pump ran inline.
+        let disp = dispatcher.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name(format!("wf-pump-{}", workflow_id))
+            .spawn(move || {
+                let _guard = handle.enter();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut disp = disp.lock().unwrap();
+                    disp.execute_until_all_blocked()
+                }));
+                // Receiver dropped (deadlock already reported): discard.
+                let _ = tx.send(outcome);
+            })
+            .map_err(|e| {
+                CadenceError::Other(format!("failed to spawn workflow pump thread: {}", e))
+            })?;
+
+        match tokio::time::timeout(timeout, rx).await {
+            // Pump finished within the budget (completed or all-blocked).
+            Ok(Ok(Ok(pump_result))) => {
+                pump_result.map_err(|e| CadenceError::Other(format!("Dispatcher error: {}", e)))
+            }
+            // Pump panicked: re-raise on this task so the handler's
+            // catch_unwind converts it exactly as before.
+            Ok(Ok(Err(panic_payload))) => std::panic::resume_unwind(panic_payload),
+            // Sender dropped without sending — should be unreachable.
+            Ok(Err(_recv_error)) => Err(CadenceError::Other(
+                "workflow pump thread terminated without reporting a result".to_string(),
+            )),
+            // Budget elapsed: the pump is stuck. Abandon the detached thread and
+            // fail the decision task with a Go-style deadlock error.
+            Err(_elapsed) => Err(CadenceError::PotentialDeadlock(format!(
+                "potential deadlock detected: workflow task did not reach an all-blocked \
+                 state within {:?} (workflow_type={}, workflow_id={}, run_id={})",
+                timeout, workflow_type, workflow_id, run_id
+            ))),
+        }
     }
 
     pub async fn execute_decision_task(
@@ -1107,7 +1221,11 @@ impl WorkflowExecutor {
             let execution = cached.execution.lock().unwrap();
             (execution.engine.clone(), true)
         } else {
-            let engine = ReplayEngine::new();
+            let mut engine = ReplayEngine::new();
+            // Decode marker details through the same converter that encoded them
+            // (#99), keeping replay decode symmetric for custom converters (#105).
+            // The cached engine keeps this converter across sticky decision tasks.
+            engine.set_converter(self.data_converter.clone());
             (Arc::new(Mutex::new(engine)), false)
         };
 
@@ -1206,6 +1324,21 @@ impl WorkflowExecutor {
         let attempt = started_attrs.map(|attrs| attrs.attempt).unwrap_or(1);
         let continued_execution_run_id =
             started_attrs.and_then(|attrs| attrs.continued_execution_run_id.clone());
+        // Mirror Go's `createWorkflowContext`, which sets `CronSchedule` from
+        // `attributes.CronSchedule`. The started-event mirror already exposes it as
+        // `Option<String>`, so a cron workflow reading `workflow_info().cron_schedule`
+        // sees the configured schedule instead of a hardcoded `None`.
+        let cron_schedule = started_attrs.and_then(|attrs| attrs.cron_schedule.clone());
+        // Mirror Go's `createWorkflowContext`: `OriginalRunId`,
+        // `ParentWorkflowDomain`, and `RetryPolicy` come straight off the started
+        // event, while `Domain` is the worker's configured domain (`wth.domain`).
+        let original_run_id =
+            started_attrs.and_then(|attrs| attrs.original_execution_run_id.clone());
+        let parent_workflow_domain =
+            started_attrs.and_then(|attrs| attrs.parent_workflow_domain.clone());
+        let retry_policy = started_attrs
+            .and_then(|attrs| attrs.retry_policy.as_ref())
+            .map(convert_retry_policy_from_wire);
         let parent_workflow_execution = started_attrs.and_then(|attrs| {
             attrs
                 .parent_workflow_execution
@@ -1231,9 +1364,13 @@ impl WorkflowExecutor {
             attempt,
             continued_execution_run_id,
             parent_workflow_execution,
-            cron_schedule: None,
+            cron_schedule,
             memo: started_memo,
             search_attributes: started_search_attributes,
+            domain: self.domain.clone(),
+            original_run_id,
+            parent_workflow_domain,
+            retry_policy,
         };
 
         // Create sink with workflow_info. The propagation context is shared with the
@@ -1337,11 +1474,20 @@ impl WorkflowExecutor {
 
         // Main execution loop - execute dispatcher and process local activities
         loop {
-            // Execute dispatcher until all tasks blocked
-            let all_done = {
-                let mut disp = dispatcher.lock().unwrap();
-                disp.execute_until_all_blocked()
-                    .map_err(|e| CadenceError::Other(format!("Dispatcher error: {}", e)))?
+            // Execute dispatcher until all tasks blocked, enforcing the
+            // deadlock-detection timeout (Go's deadlockDetector). A workflow
+            // that busy-loops or blocks the executor on a non-workflow
+            // operation never reaches the all-blocked state; on timeout this
+            // evicts the corrupted sticky entry and fails the decision task.
+            let all_done = match self
+                .drive_until_blocked(&dispatcher, &workflow_type, &workflow_id, &run_id)
+                .await
+            {
+                Ok(all_done) => all_done,
+                Err(e) => {
+                    self.cache.remove(&key);
+                    return Err(e);
+                }
             };
 
             // Check if root task (workflow) completed
@@ -1486,8 +1632,17 @@ impl WorkflowExecutor {
                                 ),
                             };
 
-                            // Encode and record marker
-                            let marker_details = encode_local_activity_marker(&marker_data);
+                            // Encode and record marker through the configured
+                            // data converter (Go-compatible framing from #51).
+                            let marker_details = encode_local_activity_marker(
+                                self.data_converter.as_ref(),
+                                &marker_data,
+                            )
+                            .map_err(|e| {
+                                CadenceError::Other(format!(
+                                    "failed to encode local activity marker: {e}"
+                                ))
+                            })?;
                             let attrs = crabdance_proto::shared::RecordMarkerDecisionAttributes {
                                 marker_name:
                                     crabdance_workflow::local_activity::LOCAL_ACTIVITY_MARKER_NAME
@@ -1630,9 +1785,7 @@ impl WorkflowExecutor {
                 &workflow_id,
                 &run_id,
                 &self.task_list,
-                // Domain is not directly available in task, use empty string as default
-                // In production, this should come from the poll response or worker config
-                "",
+                &self.domain,
             );
 
             // Report the most precise divergence first: a mismatch pins the
@@ -1839,6 +1992,15 @@ mod tests {
                     "attempt": info.attempt,
                     "continued_run_id": info.continued_execution_run_id,
                     "parent": parent,
+                    "cron_schedule": info.cron_schedule,
+                    "domain": info.domain,
+                    "original_run_id": info.original_run_id,
+                    "parent_workflow_domain": info.parent_workflow_domain,
+                    "retry_max_attempts": info.retry_policy.as_ref().map(|p| p.maximum_attempts),
+                    "retry_initial_interval_secs": info
+                        .retry_policy
+                        .as_ref()
+                        .map(|p| p.initial_interval.as_secs()),
                 });
                 Ok(serde_json::to_vec(&snapshot).unwrap())
             })
@@ -1849,12 +2011,15 @@ mod tests {
     async fn test_workflow_info_populated_from_started_event() {
         let registry = Arc::new(WorkflowRegistry::new());
         registry.register_workflow("InfoWorkflow", Box::new(InfoWorkflow));
-        let executor = make_executor(registry, WorkerOptions::default());
+        let executor = make_executor(registry, WorkerOptions::default()).with_domain("info-domain");
 
         let ts = 1_000_000_000_000i64;
         // A started event carrying non-default timeouts, a non-1 attempt, a
-        // continued-execution run id, and a parent execution — the exact fields
-        // #93 says must flow into `WorkflowInfo` instead of being hardcoded.
+        // continued-execution run id, a parent execution, a cron schedule, an
+        // original run id, a parent workflow domain, and a retry policy — the exact
+        // fields #93 (cron via #97, and the last three via #98) say must flow into
+        // `WorkflowInfo` instead of being hardcoded. `domain` comes from the
+        // worker's configured domain (Go's `wth.domain`), set via `with_domain`.
         let started = HistoryEvent {
             event_id: 1,
             event_type: EventType::WorkflowExecutionStarted,
@@ -1879,12 +2044,20 @@ mod tests {
                     initiator: None,
                     continued_failure_details: None,
                     last_completion_result: None,
-                    original_execution_run_id: None,
+                    parent_workflow_domain: Some("parent-domain".to_string()),
+                    original_execution_run_id: Some("orig-run".to_string()),
                     first_execution_run_id: None,
-                    retry_policy: None,
+                    retry_policy: Some(crabdance_proto::shared::RetryPolicy {
+                        initial_interval_in_seconds: 5,
+                        backoff_coefficient: 2.0,
+                        maximum_interval_in_seconds: 60,
+                        maximum_attempts: 9,
+                        non_retryable_error_types: vec![],
+                        expiration_interval_in_seconds: 0,
+                    }),
                     attempt: 3,
                     expiration_timestamp: None,
-                    cron_schedule: None,
+                    cron_schedule: Some("*/5 * * * *".to_string()),
                     first_decision_task_backoff_seconds: 0,
                     memo: None,
                     search_attributes: None,
@@ -1917,6 +2090,12 @@ mod tests {
         assert_eq!(snapshot["continued_run_id"], "prev-run");
         assert_eq!(snapshot["parent"][0], "parent-wf");
         assert_eq!(snapshot["parent"][1], "parent-run");
+        assert_eq!(snapshot["cron_schedule"], "*/5 * * * *");
+        assert_eq!(snapshot["domain"], "info-domain");
+        assert_eq!(snapshot["original_run_id"], "orig-run");
+        assert_eq!(snapshot["parent_workflow_domain"], "parent-domain");
+        assert_eq!(snapshot["retry_max_attempts"], 9);
+        assert_eq!(snapshot["retry_initial_interval_secs"], 5);
     }
 
     #[tokio::test]
@@ -1964,6 +2143,7 @@ mod tests {
                         initiator: None,
                         continued_failure_details: None,
                         last_completion_result: None,
+                        parent_workflow_domain: None,
                         original_execution_run_id: None,
                         first_execution_run_id: None,
                         retry_policy: None,
@@ -2232,6 +2412,7 @@ mod tests {
                         initiator: None,
                         continued_failure_details: None,
                         last_completion_result: None,
+                        parent_workflow_domain: None,
                         original_execution_run_id: None,
                         first_execution_run_id: None,
                         retry_policy: None,
@@ -2369,6 +2550,7 @@ mod tests {
                         initiator: None,
                         continued_failure_details: None,
                         last_completion_result: None,
+                        parent_workflow_domain: None,
                         original_execution_run_id: None,
                         first_execution_run_id: None,
                         retry_policy: None,
@@ -2609,6 +2791,7 @@ mod tests {
                     initiator: None,
                     continued_failure_details: None,
                     last_completion_result: None,
+                    parent_workflow_domain: None,
                     original_execution_run_id: None,
                     first_execution_run_id: None,
                     retry_policy: None,
@@ -4490,6 +4673,10 @@ mod tests {
             cron_schedule: None,
             memo: None,
             search_attributes: None,
+            domain: String::new(),
+            original_run_id: None,
+            parent_workflow_domain: None,
+            retry_policy: None,
         };
         let execution = super::WorkflowExecution {
             engine: Arc::new(Mutex::new(ReplayEngine::new())),
@@ -4650,6 +4837,179 @@ mod tests {
         assert!(
             cache.get(&key).is_none(),
             "a terminal fail decision must evict the sticky entry"
+        );
+    }
+
+    // ---- Deadlock detection (issue #61) --------------------------------------
+
+    /// Blocks the pump thread on a non-workflow operation that never completes
+    /// and never busy-spins: a std channel receive with a live-but-silent sender
+    /// parks the thread indefinitely. The dispatcher's synchronous poll can never
+    /// return, so the workflow task never reaches an all-blocked state.
+    #[derive(Clone)]
+    struct ParkedOnNonWorkflowFutureWorkflow;
+
+    impl Workflow for ParkedOnNonWorkflowFutureWorkflow {
+        fn execute(
+            &self,
+            _ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                // Keep the sender alive so the receive never disconnects; it just
+                // parks the polling thread forever without consuming CPU.
+                let (_tx, rx) = std::sync::mpsc::channel::<()>();
+                let _ = rx.recv();
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// Busy-loops without ever yielding to the dispatcher. The bound keeps the
+    /// abandoned pump thread from spinning indefinitely once the watchdog fires;
+    /// it comfortably outlasts the short detection timeout used by the test.
+    #[derive(Clone)]
+    struct BusyLoopWorkflow;
+
+    impl Workflow for BusyLoopWorkflow {
+        fn execute(
+            &self,
+            _ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    std::hint::spin_loop();
+                }
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    fn short_deadlock_options() -> WorkerOptions {
+        WorkerOptions {
+            deadlock_detection_timeout: Duration::from_millis(200),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_deadlock_detected_when_awaiting_non_workflow_future() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("ParkedWf", Box::new(ParkedOnNonWorkflowFutureWorkflow));
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, short_deadlock_options(), cache.clone());
+
+        let ts = 1_000_000_000_000i64;
+        let events = vec![
+            history_started("ParkedWf", ts),
+            decision_scheduled(2, ts),
+            decision_started(3, ts),
+        ];
+        let task = decision_task("parked-wf", "r1", "ParkedWf", events, 0, 3);
+
+        let started = std::time::Instant::now();
+        let result = executor.execute_decision_task(task).await;
+        let elapsed = started.elapsed();
+
+        match result {
+            Err(CadenceError::PotentialDeadlock(msg)) => {
+                assert!(
+                    msg.contains("potential deadlock detected"),
+                    "message must identify a deadlock, got: {msg}"
+                );
+                assert!(
+                    msg.contains("parked-wf"),
+                    "message must identify the stuck workflow, got: {msg}"
+                );
+            }
+            other => panic!("expected PotentialDeadlock, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "detection must fire near the 200ms budget, took {elapsed:?}"
+        );
+        assert!(
+            cache
+                .get(&WorkflowExecutionKey {
+                    workflow_id: "parked-wf".to_string(),
+                    run_id: "r1".to_string(),
+                })
+                .is_none(),
+            "a deadlocked task must evict the sticky entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deadlock_detected_when_busy_looping() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("BusyLoopWf", Box::new(BusyLoopWorkflow));
+        let executor = make_executor(registry, short_deadlock_options());
+
+        let ts = 1_000_000_000_000i64;
+        let events = vec![
+            history_started("BusyLoopWf", ts),
+            decision_scheduled(2, ts),
+            decision_started(3, ts),
+        ];
+        let task = decision_task("busy-wf", "r1", "BusyLoopWf", events, 0, 3);
+
+        let started = std::time::Instant::now();
+        let result = executor.execute_decision_task(task).await;
+        let elapsed = started.elapsed();
+
+        match result {
+            Err(CadenceError::PotentialDeadlock(msg)) => {
+                assert!(
+                    msg.contains("potential deadlock detected"),
+                    "message must identify a deadlock, got: {msg}"
+                );
+            }
+            other => panic!("expected PotentialDeadlock, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "detection must fire near the 200ms budget, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_normal_blocking_workflow_unaffected_by_deadlock_detection() {
+        // Uses the default options, whose deadlock_detection_timeout is 1s. A
+        // workflow that blocks on a workflow primitive (here an activity) reaches
+        // the all-blocked state immediately, so detection never fires and the
+        // decision task completes normally with a ScheduleActivityTask decision.
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+        let executor = make_executor(registry, WorkerOptions::default());
+
+        let ts = 1_000_000_000_000i64;
+        let events = vec![
+            history_started("TestWorkflow", ts),
+            decision_scheduled(2, ts),
+            decision_started(3, ts),
+        ];
+        let task = decision_task("normal-wf", "r1", "TestWorkflow", events, 0, 3);
+
+        let started = std::time::Instant::now();
+        let (decisions, _) = executor
+            .execute_decision_task(task)
+            .await
+            .expect("a normally-blocking workflow must not be flagged as deadlocked");
+        let elapsed = started.elapsed();
+
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
+        assert_eq!(
+            decisions[0].decision_type,
+            crabdance_proto::shared::DecisionType::ScheduleActivityTask,
+            "a workflow blocked on an activity emits ScheduleActivityTask"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a normal decision task settles well within the 1s budget, took {elapsed:?}"
         );
     }
 }

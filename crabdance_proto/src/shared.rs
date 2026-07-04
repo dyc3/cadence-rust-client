@@ -247,6 +247,7 @@ pub struct WorkflowExecutionStartedEventAttributes {
     pub initiator: Option<ContinueAsNewInitiator>,
     pub continued_failure_details: Option<Vec<u8>>,
     pub last_completion_result: Option<Vec<u8>>,
+    pub parent_workflow_domain: Option<String>,
     pub original_execution_run_id: Option<String>,
     pub first_execution_run_id: Option<String>,
     pub retry_policy: Option<RetryPolicy>,

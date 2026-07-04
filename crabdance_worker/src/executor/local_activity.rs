@@ -4,24 +4,60 @@
 //! activities synchronously in the workflow worker process without
 //! scheduling through the Cadence server.
 
-use crate::local_activity_queue::{LocalActivityQueue, LocalActivityTask};
-use crate::registry::{ActivityError, Registry};
-use crabdance_activity::ActivityContext;
-use crabdance_core::{DataConverter, JsonDataConverter, RetryPolicy};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use futures::FutureExt;
+use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
+
+use crabdance_activity::ActivityContext;
+use crabdance_core::{DataConverter, JsonDataConverter, RetryPolicy};
+
+use crate::autoscaler::{RateLimiter, UNLIMITED_RPS};
+use crate::local_activity_queue::{LocalActivityQueue, LocalActivityTask};
+use crate::registry::{ActivityError, Registry};
+use crate::shutdown::TaskTracker;
+
+/// Default ceiling on concurrently-executing local activities, matching the
+/// worker option default (`max_concurrent_local_activity_execution_size`).
+const DEFAULT_MAX_CONCURRENT_LOCAL_ACTIVITIES: usize = 1000;
+
+/// Shared, `'static` execution state cloned into every spawned local-activity
+/// task. Splitting this out of [`LocalActivityExecutor`] lets each task run
+/// independently (and concurrently) without borrowing the executor.
+struct ExecutionContext {
+    registry: Arc<dyn Registry>,
+    resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    data_converter: Arc<dyn DataConverter>,
+    /// Worker-stop signal threaded into each local `ActivityContext` so a
+    /// long-running local activity can observe shutdown (Go's `WorkerStopChannel`).
+    worker_stop_channel: Option<tokio::sync::watch::Receiver<bool>>,
+}
 
 /// Local activity executor
 ///
 /// Polls local activity tasks from the queue and executes them using
 /// the activity registry. Results are sent back to the workflow via
 /// the task's result channel.
+///
+/// Tasks execute concurrently, bounded by a semaphore sized to
+/// `max_concurrent_local_activity_execution_size`, and paced by a rate limiter
+/// wired to `worker_local_activities_per_second`. Each task — including its
+/// retry backoff — runs on its own spawned tokio task, so a slow activity or a
+/// task sitting in retry backoff never stalls unrelated local activities.
+/// Mirrors Go's `LocalActivityWorker` `baseWorker` (task permit + `taskLimiter`,
+/// one goroutine per `processTask`).
 pub struct LocalActivityExecutor {
-    registry: Arc<dyn Registry>,
+    ctx: Arc<ExecutionContext>,
     queue: LocalActivityQueue,
-    resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    data_converter: Arc<dyn DataConverter>,
+    /// Bounds the number of concurrently-executing local activities.
+    concurrency: Arc<Semaphore>,
+    /// Paces task dispatch to `worker_local_activities_per_second`.
+    rate_limiter: Arc<RateLimiter>,
+    /// When set, spawned local-activity executions are registered here so worker
+    /// stop can drain them alongside the decision/activity executions (issue #59).
+    task_tracker: Option<TaskTracker>,
 }
 
 impl LocalActivityExecutor {
@@ -32,24 +68,72 @@ impl LocalActivityExecutor {
         resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Self {
         Self {
-            registry,
+            ctx: Arc::new(ExecutionContext {
+                registry,
+                resources,
+                data_converter: Arc::new(JsonDataConverter),
+                worker_stop_channel: None,
+            }),
             queue,
-            resources,
-            data_converter: Arc::new(JsonDataConverter),
+            concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_LOCAL_ACTIVITIES)),
+            rate_limiter: Arc::new(RateLimiter::new(UNLIMITED_RPS)),
+            task_tracker: None,
         }
+    }
+
+    /// Register spawned local-activity executions on the shared [`TaskTracker`] so
+    /// worker stop drains them within `worker_stop_timeout` (issue #59). Without a
+    /// tracker set, executions are spawned detached (unchanged behaviour).
+    pub fn with_task_tracker(mut self, tracker: TaskTracker) -> Self {
+        self.task_tracker = Some(tracker);
+        self
+    }
+
+    /// Thread the worker-stop signal into every local `ActivityContext` this
+    /// executor builds, so a long-running local activity can observe shutdown.
+    pub fn with_worker_stop_channel(mut self, channel: tokio::sync::watch::Receiver<bool>) -> Self {
+        Arc::get_mut(&mut self.ctx)
+            .expect("worker stop channel must be set before the executor is shared")
+            .worker_stop_channel = Some(channel);
+        self
     }
 
     /// Inject the worker's configured payload converter, threaded into every
     /// local `ActivityContext` this executor builds.
     pub fn with_data_converter(mut self, converter: Arc<dyn DataConverter>) -> Self {
-        self.data_converter = converter;
+        Arc::get_mut(&mut self.ctx)
+            .expect("data converter must be set before the executor is shared")
+            .data_converter = converter;
+        self
+    }
+
+    /// Cap the number of local activities that may execute concurrently
+    /// (`max_concurrent_local_activity_execution_size`). A value of zero is
+    /// treated as one, since a semaphore with no permits would deadlock.
+    pub fn with_concurrency_limit(mut self, max_concurrent: usize) -> Self {
+        self.concurrency = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        self
+    }
+
+    /// Pace local-activity dispatch to `worker_local_activities_per_second`.
+    /// Rates at or above [`UNLIMITED_RPS`] disable pacing.
+    pub fn with_rate_limit(mut self, per_second: f64) -> Self {
+        self.rate_limiter = Arc::new(RateLimiter::new(per_second));
         self
     }
 
     /// Run the executor loop
     ///
-    /// This method continuously polls for local activity tasks and executes them.
-    /// It runs until the queue is closed (all senders dropped).
+    /// This method continuously polls for local activity tasks and dispatches
+    /// them onto spawned tasks that execute concurrently up to the configured
+    /// ceiling. It runs until the queue is closed (all senders dropped).
+    ///
+    /// Dispatch acquires a concurrency permit (bounding parallelism) and then
+    /// waits on the rate limiter before spawning, mirroring Go's baseWorker
+    /// (task permit held across the `taskLimiter.Wait`). The permit is held for
+    /// the whole task lifetime — including retry backoff — and released when the
+    /// spawned task finishes, so at most `max_concurrent_...` activities run at
+    /// once.
     pub async fn run(&self) {
         info!("starting local activity executor loop");
 
@@ -61,13 +145,47 @@ impl LocalActivityExecutor {
                 "received local activity task"
             );
 
-            // Execute with retry - result is sent directly to the workflow via task.result_sender
-            let _ = self.execute_with_retry(task).await;
+            // Acquire a concurrency permit before dispatching. This blocks the
+            // loop only when the ceiling is saturated, bounding parallelism.
+            // The permit is moved into the spawned task and released on drop.
+            let permit = match Arc::clone(&self.concurrency).acquire_owned().await {
+                Ok(permit) => permit,
+                // The semaphore is never closed, so this is unreachable in
+                // practice; bail out of the loop defensively if it ever is.
+                Err(_) => break,
+            };
+
+            // Pace dispatch to the configured per-second limit (no-op when
+            // unlimited). Held permit during the wait matches Go's ordering.
+            self.rate_limiter.acquire().await;
+
+            let ctx = Arc::clone(&self.ctx);
+            // Each task — including its retry backoff — runs independently, so a
+            // task sitting in backoff cannot delay unrelated local activities. A
+            // panic is isolated to its own attempt: `execute_once` wraps the
+            // activity in `catch_unwind` (capturing its backtrace, issue #100), so a
+            // panicking activity never takes down the executor or its peers.
+            let execution = async move {
+                // Result is sent directly to the workflow via task.result_sender.
+                let _ = ctx.execute_with_retry(task).await;
+                // Permit released here, freeing a concurrency slot.
+                drop(permit);
+            };
+            // Register on the shared tracker (if any) so worker stop can drain the
+            // in-flight local activity; otherwise spawn detached (issue #59).
+            match &self.task_tracker {
+                Some(tracker) => tracker.spawn(execution),
+                None => {
+                    tokio::spawn(execution);
+                }
+            }
         }
 
         info!("local activity executor loop ended");
     }
+}
 
+impl ExecutionContext {
     /// Execute a local activity with retry logic
     async fn execute_with_retry(
         &self,
@@ -188,7 +306,7 @@ impl LocalActivityExecutor {
             })?;
 
         // Create activity context for local activity
-        let ctx = match &self.resources {
+        let mut ctx = match &self.resources {
             Some(resources) => ActivityContext::new_for_local_activity_with_resources(
                 task.workflow_info.clone(),
                 task.activity_type.clone(),
@@ -206,6 +324,12 @@ impl LocalActivityExecutor {
             ),
         }
         .with_converter(self.data_converter.clone());
+
+        // Thread the worker-stop signal so a long-running local activity can
+        // observe shutdown (Go's `WorkerStopChannel`).
+        if let Some(channel) = &self.worker_stop_channel {
+            ctx.set_worker_stop_channel(channel.clone());
+        }
 
         info!(
             activity_type = %task.activity_type,
@@ -226,16 +350,44 @@ impl LocalActivityExecutor {
         let ctx_ref = &ctx;
         let future = activity.execute(ctx_ref, args);
 
-        // Execute with timeout
+        // Install the process-wide panic backtrace hook so a panic inside the
+        // activity records its stack into a thread-local slot on the *task's*
+        // thread. Idempotent — the regular-activity path installs the same hook.
+        crate::panic_capture::install_panic_backtrace_hook();
+
+        // Execute with timeout. The activity runs on its own spawned task, and the
+        // `catch_unwind` is applied *inside* that task: this keeps the panic and the
+        // `take_captured_backtrace` on the same thread, so the captured stack can be
+        // threaded into the encoded `PanicError` — matching the regular-activity path
+        // (see `panic_capture`). Previously the panic surfaced as a `JoinError` on the
+        // awaiting thread, which could not be correlated with the capture, leaving the
+        // stack empty (issue #100).
         match tokio::time::timeout(remaining, async move {
-            tokio::spawn(future).await.map_err(|e| {
-                // Local activities run on a spawned task, so the panic surfaces as a
-                // JoinError on a different thread than the one that panicked; no
-                // backtrace can be correlated here, so the stack trace is empty (the
-                // panic message is still preserved). The main (non-local) activity
-                // path captures a real stack trace — see `panic_capture`.
-                ActivityError::panicked(format!("Activity panicked: {e}"), String::new())
-            })?
+            let handle = tokio::spawn(async move {
+                match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+                    Ok(activity_result) => activity_result,
+                    Err(panic_payload) => {
+                        let panic_msg = crate::panic_capture::panic_message(panic_payload.as_ref());
+                        // The hook stashed the backtrace on this task's thread during
+                        // unwinding; recover it now (empty only if unavailable).
+                        let stack_trace =
+                            crate::panic_capture::take_captured_backtrace().unwrap_or_default();
+                        Err(ActivityError::panicked(
+                            format!("Activity panicked: {panic_msg}"),
+                            stack_trace,
+                        ))
+                    }
+                }
+            });
+            // A `JoinError` here is not a panic (those are caught above) but a task
+            // abort/cancel; surface it as a panic error with no stack.
+            match handle.await {
+                Ok(result) => result,
+                Err(join_err) => Err(ActivityError::panicked(
+                    format!("Activity task failed: {join_err}"),
+                    String::new(),
+                )),
+            }
         })
         .await
         {
@@ -457,6 +609,10 @@ mod tests {
             cron_schedule: None,
             memo: None,
             search_attributes: None,
+            domain: String::new(),
+            original_run_id: None,
+            parent_workflow_domain: None,
+            retry_policy: None,
         }
     }
 
@@ -995,5 +1151,421 @@ mod tests {
 
         drop(queue);
         let _ = tokio::time::timeout(Duration::from_secs(1), executor_handle).await;
+    }
+
+    /// Build a local-activity task for the given activity type with a generous
+    /// schedule-to-close deadline and no retries, returning the result receiver.
+    fn make_task(
+        activity_id: &str,
+        activity_type: &str,
+        retry_policy: Option<RetryPolicy>,
+    ) -> (
+        LocalActivityTask,
+        oneshot::Receiver<Result<Vec<u8>, ActivityError>>,
+    ) {
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = LocalActivityTask {
+            activity_id: activity_id.to_string(),
+            activity_type: activity_type.to_string(),
+            args: None,
+            options: LocalActivityOptions {
+                schedule_to_close_timeout: Duration::from_secs(3600),
+                retry_policy,
+            },
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            result_sender: result_tx,
+        };
+        (task, result_rx)
+    }
+
+    /// Activity that tracks how many instances run concurrently (via a live
+    /// counter and a high-water mark) while holding for a fixed duration.
+    #[derive(Clone)]
+    struct ConcurrencyProbeActivity {
+        live: Arc<AtomicI32>,
+        high_water: Arc<AtomicI32>,
+        hold: Duration,
+    }
+    impl Activity for ConcurrencyProbeActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let live = self.live.clone();
+            let high_water = self.high_water.clone();
+            let hold = self.hold;
+            Box::pin(async move {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                high_water.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(hold).await;
+                live.fetch_sub(1, Ordering::SeqCst);
+                Ok(b"ok".to_vec())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_local_activities_run_concurrently_up_to_ceiling() {
+        // N slow local activities with a concurrency ceiling of M must run M at a
+        // time: the high-water mark of concurrently-live activities reaches M and
+        // (bounded by the semaphore) never exceeds it. Under the old sequential
+        // loop the high-water mark would be 1.
+        const LIMIT: usize = 3;
+        const TOTAL: usize = 9;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        let live = Arc::new(AtomicI32::new(0));
+        let high_water = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "Probe",
+            Box::new(ConcurrencyProbeActivity {
+                live: live.clone(),
+                high_water: high_water.clone(),
+                hold: Duration::from_secs(1),
+            }),
+        );
+
+        let queue = LocalActivityQueue::new();
+        let executor =
+            LocalActivityExecutor::new(registry, queue.clone(), None).with_concurrency_limit(LIMIT);
+
+        let mut receivers = Vec::new();
+        for i in 0..TOTAL {
+            let (task, rx) = make_task(&format!("probe-{i}"), "Probe", None);
+            queue.send(task).expect("send task");
+            receivers.push(rx);
+        }
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        for rx in receivers {
+            let result = rx.await.expect("receive result");
+            assert!(result.is_ok());
+        }
+
+        assert_eq!(
+            high_water.load(Ordering::SeqCst),
+            LIMIT as i32,
+            "concurrency high-water mark must equal the configured ceiling"
+        );
+        assert_eq!(live.load(Ordering::SeqCst), 0, "all activities completed");
+
+        handle.abort();
+    }
+
+    // Activity that fails retryably a fixed number of times, counting attempts.
+    #[derive(Clone)]
+    struct CountingRetryableActivity {
+        attempts: Arc<AtomicI32>,
+    }
+    impl Activity for CountingRetryableActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let attempts = self.attempts.clone();
+            Box::pin(async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ActivityError::retryable("transient"))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_backoff_of_one_task_does_not_stall_another() {
+        // A local activity sitting in retry backoff must not delay an unrelated
+        // local activity. The retrying task uses a long initial backoff; the fast
+        // task must complete before any virtual time advances (i.e. before the
+        // retrying task ever gets a second attempt).
+        let registry = Arc::new(WorkflowRegistry::new());
+        let retry_attempts = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "Retrying",
+            Box::new(CountingRetryableActivity {
+                attempts: retry_attempts.clone(),
+            }),
+        );
+        registry.register_activity("Fast", Box::new(SuccessActivity));
+
+        let queue = LocalActivityQueue::new();
+        let executor =
+            LocalActivityExecutor::new(registry, queue.clone(), None).with_concurrency_limit(4);
+
+        // Retrying task: fails then sleeps on a 100s backoff between attempts.
+        let (retry_task, _retry_rx) = make_task(
+            "retrying",
+            "Retrying",
+            Some(RetryPolicy {
+                initial_interval: Duration::from_secs(100),
+                backoff_coefficient: 2.0,
+                maximum_interval: Duration::from_secs(1000),
+                maximum_attempts: 5,
+                non_retryable_error_types: vec![],
+                expiration_interval: Duration::from_secs(0),
+            }),
+        );
+        let (fast_task, fast_rx) = make_task("fast", "Fast", None);
+
+        queue.send(retry_task).expect("send retry task");
+        queue.send(fast_task).expect("send fast task");
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        // The fast task returns without waiting for the retrying task's backoff.
+        let result = fast_rx.await.expect("receive fast result");
+        assert!(result.is_ok(), "fast task must not be blocked by backoff");
+
+        // No virtual time elapsed, so the retrying task is still in its first
+        // backoff and has attempted at most once. If the fast task had been
+        // serialized behind the backoff, this would be >= 2.
+        assert!(
+            retry_attempts.load(Ordering::SeqCst) <= 1,
+            "fast task must not wait through the other task's retry backoff"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_local_activity_rate_limit_is_enforced() {
+        // With a 10/s rate limit and a burst of 10, dispatching 20 fast local
+        // activities must take ~1s of (virtual) time: the first 10 go through on
+        // the initial burst, the remaining 10 are paced at one per 100ms. Without
+        // the limiter this completes in ~0.
+        const RATE: f64 = 10.0;
+        const TOTAL: usize = 20;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity("Fast", Box::new(SuccessActivity));
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None)
+            .with_concurrency_limit(1000)
+            .with_rate_limit(RATE);
+
+        let mut receivers = Vec::new();
+        for i in 0..TOTAL {
+            let (task, rx) = make_task(&format!("fast-{i}"), "Fast", None);
+            queue.send(task).expect("send task");
+            receivers.push(rx);
+        }
+
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(async move { executor.run().await });
+        for rx in receivers {
+            rx.await.expect("receive result").expect("activity ok");
+        }
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "rate limiting must pace dispatch (elapsed {elapsed:?}), expected ~1s"
+        );
+
+        handle.abort();
+    }
+
+    // Activity that panics with a distinctive message, counting invocations.
+    #[derive(Clone)]
+    struct PanicActivity {
+        attempts: Arc<AtomicI32>,
+    }
+    impl Activity for PanicActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let attempts = self.attempts.clone();
+            Box::pin(async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                panic!("boom in local activity");
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_activity_panic_captures_backtrace() {
+        // A panicking local activity must surface an `ActivityError::Panic` whose
+        // stack trace is non-empty and carries a recognizable frame, and that stack
+        // must survive the `cadenceInternal:Panic` wire encoding — matching the
+        // regular-activity path (issue #100). Previously the panic surfaced as a
+        // `JoinError` on the awaiting thread and the stack was always empty.
+        let registry = Arc::new(WorkflowRegistry::new());
+        let attempts = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "Panic",
+            Box::new(PanicActivity {
+                attempts: attempts.clone(),
+            }),
+        );
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        // No retry policy: the panic fails the attempt exactly once.
+        let (task, result_rx) = make_task("panic-1", "Panic", None);
+        queue.send(task).expect("send task");
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        let result = result_rx.await.expect("receive result");
+        let ActivityError::Panic { error, stack_trace } = result.expect_err("panic must fail")
+        else {
+            panic!("expected ActivityError::Panic");
+        };
+        assert!(
+            error.to_string().contains("boom in local activity"),
+            "panic message must be preserved, got {error}"
+        );
+        assert!(
+            !stack_trace.is_empty(),
+            "local-activity panic must carry a non-empty backtrace"
+        );
+        assert!(
+            stack_trace.contains("local_activity"),
+            "backtrace must contain a recognizable frame, got:\n{stack_trace}"
+        );
+
+        // The stack survives to the `cadenceInternal:Panic` wire encoding.
+        let cadence = crate::error_encoding_bridge::activity_error_to_cadence(
+            &ActivityError::panicked(error.to_string(), stack_trace.clone()),
+        );
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        assert_eq!(reason, crabdance_core::ERR_REASON_PANIC);
+        let (_msg, decoded_stack) = crabdance_core::decode_panic_details(&details);
+        assert!(
+            !decoded_stack.is_empty(),
+            "encoded PanicError must carry the captured stack"
+        );
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "panic with no retry policy runs exactly once"
+        );
+
+        handle.abort();
+    }
+
+    // Activity that sleeps far longer than any reasonable timeout.
+    #[derive(Clone)]
+    struct SlowActivity;
+    impl Activity for SlowActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(b"never".to_vec())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_local_activity_timeout_fires_at_configured_duration() {
+        // Regression for the restructured spawn/timeout path: an activity that runs
+        // longer than its schedule-to-close deadline must be timed out at the
+        // configured duration, not run forever.
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity("Slow", Box::new(SlowActivity));
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = LocalActivityTask {
+            activity_id: "slow-1".to_string(),
+            activity_type: "Slow".to_string(),
+            args: None,
+            options: LocalActivityOptions {
+                schedule_to_close_timeout: TIMEOUT,
+                retry_policy: None,
+            },
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            result_sender: result_tx,
+        };
+        queue.send(task).expect("send task");
+
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        let result = result_rx.await.expect("receive result");
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(result, Err(ActivityError::Timeout(_))),
+            "slow activity must time out, got {result:?}"
+        );
+        assert!(
+            elapsed >= TIMEOUT && elapsed < TIMEOUT + Duration::from_secs(1),
+            "timeout must fire at the configured duration (elapsed {elapsed:?})"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_local_activity_panic_does_not_affect_concurrent_tasks() {
+        // A panicking local activity must not take down the executor or its
+        // concurrently-running peers: the panic task fails while every concurrent
+        // success task still completes normally.
+        const SUCCESS_TASKS: usize = 5;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity(
+            "Panic",
+            Box::new(PanicActivity {
+                attempts: Arc::new(AtomicI32::new(0)),
+            }),
+        );
+        registry.register_activity("Fast", Box::new(SuccessActivity));
+
+        let queue = LocalActivityQueue::new();
+        let executor =
+            LocalActivityExecutor::new(registry, queue.clone(), None).with_concurrency_limit(8);
+
+        let (panic_task, panic_rx) = make_task("panic", "Panic", None);
+        queue.send(panic_task).expect("send panic task");
+
+        let mut success_receivers = Vec::new();
+        for i in 0..SUCCESS_TASKS {
+            let (task, rx) = make_task(&format!("fast-{i}"), "Fast", None);
+            queue.send(task).expect("send success task");
+            success_receivers.push(rx);
+        }
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        // The panic task fails...
+        assert!(
+            matches!(
+                panic_rx.await.expect("receive panic result"),
+                Err(ActivityError::Panic { .. })
+            ),
+            "panic task must surface a panic error"
+        );
+        // ...and every concurrent success task still completes.
+        for rx in success_receivers {
+            let result = rx.await.expect("receive success result");
+            assert!(
+                result.is_ok(),
+                "concurrent task must be unaffected by panic"
+            );
+        }
+
+        handle.abort();
     }
 }

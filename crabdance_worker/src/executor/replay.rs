@@ -1,12 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use crabdance_core::CadenceResult;
+use crabdance_core::{CadenceResult, DataConverter, JsonDataConverter};
 use crabdance_proto::shared::{Decision, EventAttributes, EventType, HistoryEvent};
-use crabdance_workflow::local_activity::{decode_local_activity_marker, LocalActivityMarkerData};
+use crabdance_workflow::local_activity::{
+    decode_local_activity_marker_with, LocalActivityMarkerData,
+};
 use crabdance_workflow::replay_clock::ReplayClock;
 use crabdance_workflow::side_effect_serialization::{
-    decode_mutable_side_effect_details, decode_side_effect_details, decode_version_details,
+    decode_mutable_side_effect_details_with, decode_side_effect_details_with,
+    decode_version_details_with,
 };
 use crabdance_workflow::state_machine::{DecisionId, DecisionsHelper, StateMachineDecisionType};
 use tracing::{debug, warn};
@@ -14,6 +17,19 @@ use tracing::{debug, warn};
 use crate::registry::ActivityError;
 
 pub type EventResult = Result<Vec<u8>, ActivityError>;
+
+/// Wrapper so [`ReplayEngine`] can keep deriving [`Default`]: an
+/// `Arc<dyn DataConverter>` has no natural default, so it defaults to the
+/// Go-compatible [`JsonDataConverter`]. Replaced by the worker's configured
+/// converter via [`ReplayEngine::set_converter`].
+#[derive(Clone)]
+struct ReplayConverter(Arc<dyn DataConverter>);
+
+impl Default for ReplayConverter {
+    fn default() -> Self {
+        Self(Arc::new(JsonDataConverter))
+    }
+}
 
 #[derive(Default)]
 pub struct ReplayEngine {
@@ -70,6 +86,13 @@ pub struct ReplayEngine {
     pub change_versions: HashMap<String, i32>,
     // Local activity results cache for replay (shared with workflow context)
     pub local_activity_results: Arc<Mutex<HashMap<String, LocalActivityMarkerData>>>,
+    /// The worker's configured payload converter. Marker details recorded through
+    /// it (since #99) are decoded back through it here, keeping encode/decode
+    /// symmetric for custom (non-JSON) converters. Defaults to
+    /// [`JsonDataConverter`]; the worker overrides it via [`set_converter`].
+    ///
+    /// [`set_converter`]: ReplayEngine::set_converter
+    converter: ReplayConverter,
 }
 
 impl ReplayEngine {
@@ -78,6 +101,17 @@ impl ReplayEngine {
             local_activity_results: Arc::new(Mutex::new(HashMap::new())),
             ..Default::default()
         }
+    }
+
+    /// Inject the worker's configured payload converter, used to decode marker
+    /// details during replay symmetrically with how they were encoded (#99).
+    pub fn set_converter(&mut self, converter: Arc<dyn DataConverter>) {
+        self.converter = ReplayConverter(converter);
+    }
+
+    /// The configured payload converter (defaults to [`JsonDataConverter`]).
+    fn converter(&self) -> &dyn DataConverter {
+        self.converter.0.as_ref()
     }
 
     /// Position this engine at the start of a decision task: build the
@@ -673,19 +707,23 @@ impl ReplayEngine {
                     if let Some(details) = &attrs.details {
                         match marker_name {
                             crabdance_workflow::context::SIDE_EFFECT_MARKER_NAME => {
-                                // Decode side effect marker details
-                                if let Ok((side_effect_id, result)) =
-                                    decode_side_effect_details(details)
-                                {
+                                // Decode side effect marker details through the
+                                // configured converter (symmetric with #99).
+                                let decoded =
+                                    decode_side_effect_details_with(self.converter(), details);
+                                if let Ok((side_effect_id, result)) = decoded {
                                     debug!(side_effect_id, "processing side effect marker");
                                     self.side_effect_results.insert(side_effect_id, result);
                                 }
                             }
                             crabdance_workflow::context::MUTABLE_SIDE_EFFECT_MARKER_NAME => {
-                                // Decode mutable side effect marker details
-                                if let Ok((id, result)) =
-                                    decode_mutable_side_effect_details(details)
-                                {
+                                // Decode mutable side effect marker details through
+                                // the configured converter (symmetric with #99).
+                                let decoded = decode_mutable_side_effect_details_with(
+                                    self.converter(),
+                                    details,
+                                );
+                                if let Ok((id, result)) = decoded {
                                     debug!(
                                         id = %id,
                                         "processing mutable side effect marker"
@@ -694,8 +732,11 @@ impl ReplayEngine {
                                 }
                             }
                             crabdance_workflow::context::VERSION_MARKER_NAME => {
-                                // Decode version marker details
-                                if let Ok((change_id, version)) = decode_version_details(details) {
+                                // Decode version marker details through the
+                                // configured converter (symmetric with #99).
+                                let decoded =
+                                    decode_version_details_with(self.converter(), details);
+                                if let Ok((change_id, version)) = decoded {
                                     debug!(
                                         change_id = %change_id,
                                         version,
@@ -707,8 +748,11 @@ impl ReplayEngine {
                                 }
                             }
                             crabdance_workflow::local_activity::LOCAL_ACTIVITY_MARKER_NAME => {
-                                // Decode local activity marker details
-                                if let Ok(marker_data) = decode_local_activity_marker(details) {
+                                // Decode local activity marker details through the
+                                // configured converter (symmetric with #99).
+                                let decoded =
+                                    decode_local_activity_marker_with(self.converter(), details);
+                                if let Ok(marker_data) = decoded {
                                     debug!(
                                         activity_id = %marker_data.activity_id,
                                         activity_type = %marker_data.activity_type,
@@ -1199,6 +1243,188 @@ mod tests {
 
         let versions = engine.get_change_versions();
         assert_eq!(versions.get("feature-flag-1"), Some(&3));
+    }
+
+    /// A converter that frames JSON behind a sentinel prefix byte — a fully
+    /// custom (non-plain-JSON) converter, so a test can prove replay decode
+    /// routes marker details through the configured converter (#105).
+    struct FramedConverter;
+
+    impl DataConverter for FramedConverter {
+        fn to_payload(
+            &self,
+            value: &dyn erased_serde::Serialize,
+        ) -> Result<Vec<u8>, crabdance_core::EncodingError> {
+            let mut out = vec![0xFEu8];
+            out.extend(JsonDataConverter.to_payload(value)?);
+            Ok(out)
+        }
+
+        fn deserialize_payload<'de>(
+            &self,
+            data: &'de [u8],
+            f: &mut dyn FnMut(&mut dyn erased_serde::Deserializer<'de>) -> erased_serde::Result<()>,
+        ) -> Result<(), crabdance_core::EncodingError> {
+            let inner = data.strip_prefix(&[0xFEu8]).ok_or_else(|| {
+                crabdance_core::EncodingError::Deserialization("missing frame".to_string())
+            })?;
+            JsonDataConverter.deserialize_payload(inner, f)
+        }
+    }
+
+    fn marker_event(event_id: i64, marker_name: &str, details: Vec<u8>) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            timestamp: 1_000_000_000 + event_id * 1000,
+            event_type: EventType::MarkerRecorded,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::MarkerRecordedEventAttributes(Box::new(
+                MarkerRecordedEventAttributes {
+                    marker_name: marker_name.to_string(),
+                    details: Some(details),
+                    decision_task_completed_event_id: event_id - 1,
+                    header: None,
+                },
+            ))),
+        }
+    }
+
+    #[test]
+    fn test_markers_round_trip_through_custom_converter() {
+        use crabdance_core::DataConverterExt;
+        use crabdance_workflow::local_activity::{
+            encode_local_activity_marker, LocalActivityMarkerData, LOCAL_ACTIVITY_MARKER_NAME,
+        };
+        use crabdance_workflow::side_effect_serialization::{
+            MutableSideEffectDetails, SideEffectDetails, VersionDetails,
+        };
+
+        let converter: Arc<dyn DataConverter> = Arc::new(FramedConverter);
+
+        // Record all four marker kinds through the custom converter, exactly as
+        // the encode side now does (#99): sentinel-framed, not plain JSON.
+        let side_effect = converter
+            .encode(&SideEffectDetails {
+                side_effect_id: 5,
+                result: vec![9, 9],
+            })
+            .unwrap();
+        let mutable = converter
+            .encode(&MutableSideEffectDetails {
+                id: "mut".to_string(),
+                result: vec![7],
+            })
+            .unwrap();
+        let version = converter
+            .encode(&VersionDetails {
+                change_id: "flag".to_string(),
+                version: 2,
+            })
+            .unwrap();
+        let la_marker = LocalActivityMarkerData::success(
+            "la-1".to_string(),
+            "LA".to_string(),
+            b"ok".to_vec(),
+            4,
+            1,
+        );
+        let local_activity = encode_local_activity_marker(converter.as_ref(), &la_marker).unwrap();
+
+        // Every recorded marker is sentinel-framed (i.e. genuinely non-JSON).
+        for bytes in [&side_effect, &mutable, &version, &local_activity] {
+            assert_eq!(bytes.first(), Some(&0xFEu8));
+        }
+
+        let mut engine = ReplayEngine::new();
+        engine.set_converter(converter.clone());
+        engine
+            .replay_history(&[
+                marker_event(
+                    60,
+                    crabdance_workflow::context::SIDE_EFFECT_MARKER_NAME,
+                    side_effect,
+                ),
+                marker_event(
+                    61,
+                    crabdance_workflow::context::MUTABLE_SIDE_EFFECT_MARKER_NAME,
+                    mutable,
+                ),
+                marker_event(
+                    62,
+                    crabdance_workflow::context::VERSION_MARKER_NAME,
+                    version,
+                ),
+                marker_event(63, LOCAL_ACTIVITY_MARKER_NAME, local_activity),
+            ])
+            .unwrap();
+
+        // Values decoded correctly through the same converter.
+        assert_eq!(engine.get_side_effect_result(5), Some(&vec![9, 9]));
+        assert_eq!(engine.get_mutable_side_effect_result("mut"), Some(&vec![7]));
+        assert_eq!(engine.get_change_versions().get("flag"), Some(&2));
+        let la = engine.get_local_activity_result("la-1").expect("la marker");
+        assert_eq!(la.activity_type, "LA");
+        assert_eq!(la.result_json, Some(b"ok".to_vec()));
+    }
+
+    #[test]
+    fn test_default_converter_histories_still_replay_without_newline_framing() {
+        // Bytes recorded before #99 (plain compact JSON, no trailing newline)
+        // must still replay under the default converter (back-compat leniency).
+        let side_effect = encode_side_effect_details(123, &[11, 22, 33]);
+        let mutable = encode_mutable_side_effect_details("mut-id", &[44, 55]);
+        let version = encode_version_details("flag", 3);
+        // Local activity marker as an older single-value client wrote it: compact
+        // JSON with no trailing Go newline.
+        let la_marker = crabdance_workflow::local_activity::LocalActivityMarkerData::success(
+            "la-old".to_string(),
+            "LA".to_string(),
+            b"r".to_vec(),
+            0,
+            0,
+        );
+        let local_activity = serde_json::to_vec(&la_marker).unwrap();
+        assert_ne!(side_effect.last(), Some(&b'\n'));
+        assert_ne!(local_activity.last(), Some(&b'\n'));
+
+        // Default engine (no custom converter injected).
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                marker_event(
+                    60,
+                    crabdance_workflow::context::SIDE_EFFECT_MARKER_NAME,
+                    side_effect,
+                ),
+                marker_event(
+                    61,
+                    crabdance_workflow::context::MUTABLE_SIDE_EFFECT_MARKER_NAME,
+                    mutable,
+                ),
+                marker_event(
+                    62,
+                    crabdance_workflow::context::VERSION_MARKER_NAME,
+                    version,
+                ),
+                marker_event(
+                    63,
+                    crabdance_workflow::local_activity::LOCAL_ACTIVITY_MARKER_NAME,
+                    local_activity,
+                ),
+            ])
+            .unwrap();
+
+        assert_eq!(engine.get_side_effect_result(123), Some(&vec![11, 22, 33]));
+        assert_eq!(
+            engine.get_mutable_side_effect_result("mut-id"),
+            Some(&vec![44, 55])
+        );
+        assert_eq!(engine.get_change_versions().get("flag"), Some(&3));
+        let la = engine
+            .get_local_activity_result("la-old")
+            .expect("la marker");
+        assert_eq!(la.result_json, Some(b"r".to_vec()));
     }
 
     #[test]

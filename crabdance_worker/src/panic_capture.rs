@@ -17,6 +17,7 @@
 //! the worker performs: each worker thread records only its own most-recent
 //! panic, and the catch site reads (and clears) that same thread's slot.
 
+use std::any::Any;
 use std::backtrace::Backtrace;
 use std::cell::RefCell;
 use std::panic;
@@ -62,6 +63,22 @@ pub fn install_panic_backtrace_hook() {
 /// happen on the same thread within the same poll.
 pub fn take_captured_backtrace() -> Option<String> {
     LAST_PANIC_BACKTRACE.with(|slot| slot.borrow_mut().take())
+}
+
+/// Extract a human-readable message from a [`catch_unwind`](std::panic::catch_unwind)
+/// panic payload, handling the common `String` and `&str` payload types (the value
+/// passed to `panic!`). Falls back to `"Unknown panic"` for other payload types.
+///
+/// Shared by the regular- and local-activity recover sites so both encode the same
+/// panic message alongside the captured backtrace.
+pub fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else {
+        "Unknown panic".to_string()
+    }
 }
 
 #[cfg(test)]

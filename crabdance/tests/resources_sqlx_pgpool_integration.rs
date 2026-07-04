@@ -131,6 +131,10 @@ async fn test_sqlx_pgpool_resources_for_activity_and_workflow() {
         cron_schedule: None,
         memo: None,
         search_attributes: None,
+        domain: String::new(),
+        original_run_id: None,
+        parent_workflow_domain: None,
+        retry_policy: None,
     })
     .with_resources(Some(Arc::new(resources)));
 

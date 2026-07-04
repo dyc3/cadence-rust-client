@@ -22,6 +22,7 @@ pub mod replayer;
 #[cfg(test)]
 mod resource_tests;
 pub mod session;
+pub mod shutdown;
 pub mod worker;
 
 pub use interceptor::TimingInterceptor;
