@@ -2792,7 +2792,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -2807,8 +2807,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 2,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-1".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -2891,8 +2890,8 @@ mod tests {
                         crabdance_proto::shared::DecisionTaskCompletedEventAttributes {
                             scheduled_event_id: 2,
                             started_event_id: 3,
-                            identity: "test-worker".to_string(),
                             binary_checksum: "checksum".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -2911,7 +2910,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -2926,8 +2925,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 5,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-2".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3050,7 +3048,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3065,8 +3063,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 2,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-1".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3197,7 +3194,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3212,8 +3209,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 2,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-1".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3325,7 +3321,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3340,8 +3336,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 2,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-1".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3357,8 +3352,8 @@ mod tests {
                         crabdance_proto::shared::DecisionTaskCompletedEventAttributes {
                             scheduled_event_id: 2,
                             started_event_id: 3,
-                            identity: "test-worker".to_string(),
                             binary_checksum: "checksum".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3372,8 +3367,8 @@ mod tests {
                 attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                     Box::new(
                         crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
-                            header: None,
-                            activity_id: "0".to_string(), // ID generated by sequence is 0
+                            activity_id: "0".to_string(),
+                            // ID generated by sequence is 0
                             activity_type: Some(ActivityType {
                                 name: "test_activity".to_string(),
                             }),
@@ -3381,13 +3376,8 @@ mod tests {
                                 name: "test-list".to_string(),
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
-                            input: None,
-                            schedule_to_close_timeout_seconds: None,
-                            schedule_to_start_timeout_seconds: None,
-                            start_to_close_timeout_seconds: None,
-                            heartbeat_timeout_seconds: None,
                             decision_task_completed_event_id: 4,
-                            retry_policy: None,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3404,8 +3394,7 @@ mod tests {
                             scheduled_event_id: 5,
                             identity: "test-worker".to_string(),
                             request_id: "req-2".to_string(),
-                            attempt: 0,
-                            last_failure_details: None,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3422,7 +3411,7 @@ mod tests {
                             scheduled_event_id: 5,
                             started_event_id: 6,
                             result: Some(vec![4, 5, 6]),
-                            identity: "test-worker".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3441,7 +3430,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3456,8 +3445,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 8,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-3".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3557,7 +3545,7 @@ mod tests {
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
                         start_to_close_timeout_seconds: 10,
-                        attempt: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -3575,8 +3563,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                         scheduled_event_id: event_id - 1,
-                        identity: "test-worker".to_string(),
-                        request_id: format!("req-{event_id}"),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -3595,8 +3582,8 @@ mod tests {
                     crabdance_proto::shared::DecisionTaskCompletedEventAttributes {
                         scheduled_event_id: event_id - 2,
                         started_event_id: event_id - 1,
-                        identity: "test-worker".to_string(),
                         binary_checksum: "checksum".to_string(),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -3653,7 +3640,7 @@ mod tests {
                     timer_id: timer_id.to_string(),
                     started_event_id,
                     decision_task_completed_event_id: event_id - 1,
-                    identity: "test-worker".to_string(),
+                    ..Default::default()
                 },
             ))),
             timestamp: ts,
@@ -3674,7 +3661,6 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
-                        header: None,
                         activity_id: activity_id.to_string(),
                         activity_type: Some(ActivityType {
                             name: activity_type.to_string(),
@@ -3683,13 +3669,8 @@ mod tests {
                             name: "test-list".to_string(),
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
-                        input: None,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
                         decision_task_completed_event_id: event_id - 1,
-                        retry_policy: None,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -3719,7 +3700,7 @@ mod tests {
                     marker_name: crabdance_workflow::context::SIDE_EFFECT_MARKER_NAME.to_string(),
                     details: Some(details),
                     decision_task_completed_event_id: event_id - 1,
-                    header: None,
+                    ..Default::default()
                 },
             ))),
             timestamp: ts,
@@ -4142,7 +4123,7 @@ mod tests {
                         result: Some(vec![1, 2, 3]),
                         scheduled_event_id,
                         started_event_id: scheduled_event_id + 1,
-                        identity: "test-worker".to_string(),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -4161,10 +4142,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::ActivityTaskStartedEventAttributes {
                         scheduled_event_id,
-                        identity: "test-worker".to_string(),
-                        request_id: "req-1".to_string(),
-                        attempt: 0,
-                        last_failure_details: None,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -4199,11 +4177,10 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskCanceledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskCanceledEventAttributes {
-                        details: None,
                         latest_cancel_requested_event_id: event_id - 1,
                         scheduled_event_id,
                         started_event_id: scheduled_event_id + 1,
-                        identity: "test-worker".to_string(),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -4326,7 +4303,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "go".to_string(),
                             input: Some(b"confirmed".to_vec()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4412,7 +4389,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4473,7 +4450,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4599,7 +4576,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4671,7 +4648,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4749,7 +4726,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),

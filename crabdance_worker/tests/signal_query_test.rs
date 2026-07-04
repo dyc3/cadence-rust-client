@@ -73,7 +73,7 @@ fn default_signaled_attrs(name: &str, input: &[u8]) -> WorkflowExecutionSignaled
     WorkflowExecutionSignaledEventAttributes {
         signal_name: name.to_string(),
         input: Some(input.to_vec()),
-        identity: "test".to_string(),
+        ..Default::default()
     }
 }
 

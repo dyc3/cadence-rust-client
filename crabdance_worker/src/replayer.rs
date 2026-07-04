@@ -549,7 +549,7 @@ mod tests {
                             kind: TaskListKind::Normal,
                         }),
                         start_to_close_timeout_seconds: 10,
-                        attempt: 0,
+                        ..Default::default()
                     }),
                 )),
                 timestamp: 0,
@@ -562,8 +562,7 @@ mod tests {
                 attributes: Some(EventAttributes::DecisionTaskStartedEventAttributes(
                     Box::new(DecisionTaskStartedEventAttributes {
                         scheduled_event_id: 2,
-                        identity: "worker".to_string(),
-                        request_id: "req".to_string(),
+                        ..Default::default()
                     }),
                 )),
                 timestamp: 0,
@@ -617,7 +616,7 @@ mod tests {
                         kind: TaskListKind::Normal,
                     }),
                     start_to_close_timeout_seconds: 10,
-                    attempt: 0,
+                    ..Default::default()
                 },
             )),
         )
@@ -630,8 +629,7 @@ mod tests {
             EventAttributes::DecisionTaskStartedEventAttributes(Box::new(
                 DecisionTaskStartedEventAttributes {
                     scheduled_event_id,
-                    identity: "worker".to_string(),
-                    request_id: "req".to_string(),
+                    ..Default::default()
                 },
             )),
         )
@@ -649,8 +647,7 @@ mod tests {
                 DecisionTaskCompletedEventAttributes {
                     scheduled_event_id,
                     started_event_id,
-                    identity: "worker".to_string(),
-                    binary_checksum: String::new(),
+                    ..Default::default()
                 },
             )),
         )
@@ -667,19 +664,12 @@ mod tests {
             EventType::ActivityTaskScheduled,
             EventAttributes::ActivityTaskScheduledEventAttributes(Box::new(
                 ActivityTaskScheduledEventAttributes {
-                    header: None,
                     activity_id: activity_id.to_string(),
                     activity_type: Some(ActivityType {
                         name: activity_type.to_string(),
                     }),
-                    task_list: None,
-                    input: None,
-                    schedule_to_close_timeout_seconds: None,
-                    schedule_to_start_timeout_seconds: None,
-                    start_to_close_timeout_seconds: None,
-                    heartbeat_timeout_seconds: None,
-                    retry_policy: None,
                     decision_task_completed_event_id,
+                    ..Default::default()
                 },
             )),
         )
@@ -694,7 +684,7 @@ mod tests {
                     result: Some(result),
                     scheduled_event_id,
                     started_event_id: scheduled_event_id,
-                    identity: "worker".to_string(),
+                    ..Default::default()
                 },
             )),
         )
@@ -734,9 +724,8 @@ mod tests {
             EventAttributes::MarkerRecordedEventAttributes(Box::new(
                 MarkerRecordedEventAttributes {
                     marker_name: "Version".to_string(),
-                    details: None,
                     decision_task_completed_event_id,
-                    header: None,
+                    ..Default::default()
                 },
             )),
         )
