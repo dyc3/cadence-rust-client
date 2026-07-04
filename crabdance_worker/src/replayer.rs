@@ -667,6 +667,7 @@ mod tests {
             EventType::ActivityTaskScheduled,
             EventAttributes::ActivityTaskScheduledEventAttributes(Box::new(
                 ActivityTaskScheduledEventAttributes {
+                    header: None,
                     activity_id: activity_id.to_string(),
                     activity_type: Some(ActivityType {
                         name: activity_type.to_string(),

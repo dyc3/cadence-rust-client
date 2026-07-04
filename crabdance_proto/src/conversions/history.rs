@@ -252,6 +252,7 @@ impl From<pb::WorkflowExecutionStartedEventAttributes>
             .unwrap_or(0),
             memo: pb.memo.map(pb_memo_to_api),
             search_attributes: pb.search_attributes.map(pb_search_attributes_to_api),
+            header: pb.header.map(pb_header_to_api),
         }
     }
 }
@@ -271,6 +272,7 @@ impl From<pb::ActivityTaskScheduledEventAttributes>
             heartbeat_timeout_seconds: duration_to_seconds(pb.heartbeat_timeout),
             decision_task_completed_event_id: pb.decision_task_completed_event_id,
             retry_policy: pb.retry_policy.map(Into::into),
+            header: pb.header.map(pb_header_to_api),
         }
     }
 }
@@ -1156,6 +1158,43 @@ mod tests {
 
         let header = api.header.unwrap();
         assert_eq!(header.fields.get("key1").unwrap(), &b"val1".to_vec());
+    }
+
+    /// The propagation `header` on the started / activity-scheduled events maps
+    /// pb → api (issue #39): the worker reads it to seed the workflow's
+    /// propagation context and to mirror the scheduling decision's header.
+    #[test]
+    fn test_started_and_activity_scheduled_header_conversion() {
+        let mut header_fields = HashMap::new();
+        header_fields.insert(
+            "traceparent".to_string(),
+            pb::Payload {
+                data: b"00-abc-def-01".to_vec(),
+            },
+        );
+        let pb_header = pb::Header {
+            fields: header_fields,
+        };
+
+        let started = pb::WorkflowExecutionStartedEventAttributes {
+            header: Some(pb_header.clone()),
+            ..Default::default()
+        };
+        let api: api_types::WorkflowExecutionStartedEventAttributes = started.into();
+        assert_eq!(
+            api.header.unwrap().fields.get("traceparent"),
+            Some(&b"00-abc-def-01".to_vec())
+        );
+
+        let scheduled = pb::ActivityTaskScheduledEventAttributes {
+            header: Some(pb_header),
+            ..Default::default()
+        };
+        let api: api_types::ActivityTaskScheduledEventAttributes = scheduled.into();
+        assert_eq!(
+            api.header.unwrap().fields.get("traceparent"),
+            Some(&b"00-abc-def-01".to_vec())
+        );
     }
 
     #[test]

@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use crabdance_core::{
-    CadenceError, CadenceResult, EncodedValue, QueryConsistencyLevel, RetryPolicy,
-    WorkflowExecution, WorkflowIdReusePolicy,
+    CadenceError, CadenceResult, ContextPropagator, EncodedValue, PropagationCarrier,
+    PropagationContext, QueryConsistencyLevel, RetryPolicy, WorkflowExecution,
+    WorkflowIdReusePolicy,
 };
 // Re-export the canonical feature-flags type so existing `client::FeatureFlags`
 // paths (and the crate-root re-export via `pub use client::*`) keep resolving.
@@ -294,6 +295,15 @@ pub struct StartWorkflowOptions {
     /// active-active domains. Mirrors Go's
     /// `StartWorkflowOptions.ActiveClusterSelectionPolicy`.
     pub active_cluster_selection_policy: Option<ActiveClusterSelectionPolicy>,
+    /// The caller's trace context / baggage to inject into the request `header`
+    /// through the client's configured `ClientOptions::context_propagators`.
+    ///
+    /// Rust has no ambient `context.Context`, so this is the explicit analogue
+    /// of Go's `StartWorkflow(ctx, ...)`: Go runs the client's
+    /// `contextPropagators` over `ctx` to build the request header
+    /// (`getWorkflowHeader`). Injected values are merged over any explicit
+    /// [`header`](Self::header) entries (injection wins on key conflicts).
+    pub propagation_context: Option<PropagationContext>,
 }
 
 /// Resolve the wire `delay_start_seconds` / `jitter_start_seconds` pair from
@@ -308,6 +318,30 @@ fn resolve_delay_jitter(options: &StartWorkflowOptions) -> (Option<i32>, Option<
             options.delay_start.map(|d| d.as_secs() as i32),
             options.jitter_start.map(|d| d.as_secs() as i32),
         )
+    }
+}
+
+/// Build the wire `header` for a start / signal-with-start request: begin with
+/// the options' explicit `header` entries, then inject the options'
+/// `propagation_context` through the client's configured propagators (injected
+/// values win on key conflicts). Mirrors Go's `getWorkflowHeader`, which builds
+/// the request header by running the client's `contextPropagators` over the
+/// caller's `ctx`. Returns `None` when nothing would be carried, leaving the
+/// header unset on the wire.
+fn build_start_header(
+    options: &StartWorkflowOptions,
+    propagators: &[Arc<dyn ContextPropagator>],
+) -> Option<Header> {
+    let mut carrier: PropagationCarrier = options.header.clone().unwrap_or_default();
+    if let Some(context) = &options.propagation_context {
+        for propagator in propagators {
+            propagator.inject(context, &mut carrier);
+        }
+    }
+    if carrier.is_empty() {
+        None
+    } else {
+        Some(Header { fields: carrier })
     }
 }
 
@@ -330,6 +364,7 @@ impl Default for StartWorkflowOptions {
             first_run_at: None,
             cron_overlap_policy: CronOverlapPolicy::default(),
             active_cluster_selection_policy: None,
+            propagation_context: None,
         }
     }
 }
@@ -794,6 +829,10 @@ pub struct ClientOptions {
     pub logger: Option<Arc<dyn Logger>>,
     /// Feature flags for experimental features
     pub feature_flags: FeatureFlags,
+    /// Context propagators run at StartWorkflow / SignalWithStartWorkflow to
+    /// inject the caller's [`StartWorkflowOptions::propagation_context`] into
+    /// the request `header`, mirroring Go's `ClientOptions.ContextPropagators`.
+    pub context_propagators: Vec<Arc<dyn ContextPropagator>>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -803,6 +842,7 @@ impl std::fmt::Debug for ClientOptions {
             .field("metrics_scope", &self.metrics_scope.is_some())
             .field("logger", &self.logger.is_some())
             .field("feature_flags", &self.feature_flags)
+            .field("context_propagators", &self.context_propagators.len())
             .finish()
     }
 }
@@ -819,6 +859,7 @@ impl Default for ClientOptions {
             metrics_scope: None,
             logger: None,
             feature_flags: FeatureFlags::default(),
+            context_propagators: Vec::new(),
         }
     }
 }
@@ -851,6 +892,7 @@ impl Client for WorkflowClient {
         let workflow_id = options.id.clone();
         let extensions = build_start_extensions(&options);
         let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
+        let header = build_start_header(&options, &self.options.context_propagators);
         let request = StartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.clone(),
@@ -879,7 +921,7 @@ impl Client for WorkflowClient {
             search_attributes: options
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
-            header: options.header.map(|h| Header { fields: h }),
+            header,
             delay_start_seconds,
             jitter_start_seconds,
             first_execution_run_id: None,
@@ -907,6 +949,7 @@ impl Client for WorkflowClient {
         let extensions = build_start_extensions(&options);
 
         let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
+        let header = build_start_header(&options, &self.options.context_propagators);
         let request = StartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.clone(),
@@ -935,7 +978,7 @@ impl Client for WorkflowClient {
             search_attributes: options
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
-            header: options.header.map(|h| Header { fields: h }),
+            header,
             delay_start_seconds,
             jitter_start_seconds,
             first_execution_run_id: None,
@@ -1010,6 +1053,7 @@ impl Client for WorkflowClient {
     ) -> CadenceResult<WorkflowExecution> {
         let extensions = build_start_extensions(&options);
         let (delay_start_seconds, jitter_start_seconds) = resolve_delay_jitter(&options);
+        let header = build_start_header(&options, &self.options.context_propagators);
         let request = SignalWithStartWorkflowExecutionRequest {
             domain: self.domain.clone(),
             workflow_id: workflow_id.to_string(),
@@ -1040,7 +1084,7 @@ impl Client for WorkflowClient {
             search_attributes: options
                 .search_attributes
                 .map(|s| SearchAttributes { indexed_fields: s }),
-            header: options.header.map(|h| Header { fields: h }),
+            header,
             delay_start_seconds,
             jitter_start_seconds,
         };
@@ -2143,6 +2187,64 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    // ---- StartWorkflow header injection (#39) ----------------------------
+
+    /// Client-side header injection at StartWorkflow (issue #39): the caller's
+    /// propagation context is injected through the client's configured
+    /// propagators into the request header, merged over explicit header
+    /// entries (injection wins on key conflicts), mirroring Go's
+    /// `getWorkflowHeader`.
+    #[test]
+    fn test_build_start_header_injects_propagation_context() {
+        use crabdance_core::{W3CTraceContextPropagator, TRACEPARENT_HEADER};
+
+        let mut context = PropagationContext::new();
+        context.set(TRACEPARENT_HEADER, b"00-client-trace-01".to_vec());
+
+        let mut explicit = HashMap::new();
+        explicit.insert("x-custom".to_string(), b"kept".to_vec());
+        explicit.insert(TRACEPARENT_HEADER.to_string(), b"stale".to_vec());
+
+        let options = StartWorkflowOptions {
+            header: Some(explicit),
+            propagation_context: Some(context),
+            ..Default::default()
+        };
+        let propagators: Vec<Arc<dyn ContextPropagator>> =
+            vec![Arc::new(W3CTraceContextPropagator)];
+
+        let header = build_start_header(&options, &propagators).expect("header should be built");
+        assert_eq!(
+            header.fields.get(TRACEPARENT_HEADER),
+            Some(&b"00-client-trace-01".to_vec()),
+            "injected propagation value wins over a stale explicit entry"
+        );
+        assert_eq!(
+            header.fields.get("x-custom"),
+            Some(&b"kept".to_vec()),
+            "explicit header entries survive injection"
+        );
+    }
+
+    /// Without propagators (or a propagation context) the explicit header map
+    /// passes through unchanged, and no header at all yields `None` so the
+    /// request field stays unset on the wire.
+    #[test]
+    fn test_build_start_header_without_propagators_passes_explicit_header() {
+        let mut explicit = HashMap::new();
+        explicit.insert("x-custom".to_string(), b"v".to_vec());
+        let options = StartWorkflowOptions {
+            header: Some(explicit),
+            ..Default::default()
+        };
+
+        let header = build_start_header(&options, &[]).expect("explicit header passes through");
+        assert_eq!(header.fields.get("x-custom"), Some(&b"v".to_vec()));
+
+        let empty = StartWorkflowOptions::default();
+        assert!(build_start_header(&empty, &[]).is_none());
+    }
 
     // ---- complete_activity outcome routing (#58) ------------------------
 

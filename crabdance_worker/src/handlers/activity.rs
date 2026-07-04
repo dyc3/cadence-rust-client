@@ -610,6 +610,16 @@ impl ActivityTaskHandler {
             context.set_worker_stop_channel(channel.clone());
         }
 
+        // Expose the propagated trace context / baggage from the task header to
+        // activity code (Go extracts the header into the activity's
+        // `context.Context` through the worker's contextPropagators).
+        if !self.context_propagators.is_empty() {
+            context.set_propagation_context(extract_propagation(
+                &task.header,
+                &self.context_propagators,
+            ));
+        }
+
         // Start heartbeat if needed
         let heartbeat_timeout =
             Duration::from_secs(task.heartbeat_timeout_seconds.unwrap_or(0) as u64);
@@ -1127,6 +1137,66 @@ mod tests {
             matches!(disposition, ActivityDisposition::Canceled { .. }),
             "expected Canceled disposition, got {disposition:?}"
         );
+    }
+
+    /// The propagated trace context carried on the activity task's `header` is
+    /// exposed to activity code via `ActivityContext::propagation_context()`
+    /// when the worker has context propagators configured (issue #39). This is
+    /// the receiving end of the start → workflow → activity header chain.
+    #[tokio::test]
+    async fn activity_context_exposes_propagated_header_value() {
+        #[derive(Clone)]
+        struct EchoTraceparentActivity;
+
+        impl crate::registry::Activity for EchoTraceparentActivity {
+            fn execute(
+                &self,
+                ctx: &crabdance_activity::ActivityContext,
+                _input: Option<Vec<u8>>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<u8>, crate::registry::ActivityErrorDefault>,
+                        > + Send,
+                >,
+            > {
+                let traceparent = ctx
+                    .propagation_context()
+                    .get(crabdance_core::TRACEPARENT_HEADER)
+                    .map(|v| v.to_vec())
+                    .unwrap_or_default();
+                Box::pin(async move { Ok(traceparent) })
+            }
+        }
+
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        let registry = crate::registry::WorkflowRegistry::new();
+        registry.register_activity("TestActivity", Box::new(EchoTraceparentActivity));
+        let handler = ActivityTaskHandler::new(
+            service,
+            Arc::new(registry),
+            "test-identity".to_string(),
+            None,
+        )
+        .with_context_propagators(vec![Arc::new(crabdance_core::W3CTraceContextPropagator)]);
+
+        let mut task = task_with_token(b"tok-propagation");
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(
+            crabdance_core::TRACEPARENT_HEADER.to_string(),
+            b"00-activity-trace-01".to_vec(),
+        );
+        task.header = Some(crabdance_proto::shared::Header { fields });
+
+        let disposition = handler.run_activity(&task, "TestActivity", None).await;
+        match disposition {
+            ActivityDisposition::Completed(result) => assert_eq!(
+                result,
+                b"00-activity-trace-01".to_vec(),
+                "the activity must observe the propagated traceparent"
+            ),
+            other => panic!("expected Completed disposition, got {other:?}"),
+        }
     }
 
     /// A long-running activity can observe the worker-stop signal through its

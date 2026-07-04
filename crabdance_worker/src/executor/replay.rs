@@ -1641,6 +1641,7 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
+                    header: None,
                     activity_id: "activity-1".to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
@@ -1704,6 +1705,7 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
+                    header: None,
                     activity_id: "activity-1".to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
@@ -1759,6 +1761,7 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
+                    header: None,
                     activity_id: "activity-fail".to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
@@ -1924,6 +1927,7 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
+                    header: None,
                     activity_id: "activity-cancel".to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
@@ -2128,6 +2132,7 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
+                    header: None,
                     activity_id: activity_id.to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),

@@ -270,6 +270,11 @@ pub struct WorkflowExecutionStartedEventAttributes {
     pub first_decision_task_backoff_seconds: i32,
     pub memo: Option<Memo>,
     pub search_attributes: Option<SearchAttributes>,
+    /// Propagation header carried from `StartWorkflowExecutionRequest.header`
+    /// (Thrift `WorkflowExecutionStartedEventAttributes.header`). The worker
+    /// extracts it through the configured `ContextPropagator`s to seed the
+    /// workflow's propagation context.
+    pub header: Option<Header>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -335,6 +340,10 @@ pub struct ActivityTaskScheduledEventAttributes {
     pub heartbeat_timeout_seconds: Option<i32>,
     pub decision_task_completed_event_id: i64,
     pub retry_policy: Option<RetryPolicy>,
+    /// Propagation header recorded from the scheduling decision's `header`
+    /// (Thrift `ActivityTaskScheduledEventAttributes.header`); the server copies
+    /// it onto `PollForActivityTaskResponse.header` for the activity worker.
+    pub header: Option<Header>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -653,6 +653,7 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
+                        header: None,
                         activity_id: "activity-1".to_string(),
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "TestActivity".to_string(),
@@ -709,6 +710,7 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
+                        header: None,
                         activity_id: "activity-1".to_string(),
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "ActivityB".to_string(),
@@ -745,6 +747,7 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
+                        header: None,
                         activity_id: "activity-1".to_string(),
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "TestActivity".to_string(),
@@ -1315,6 +1318,7 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
+                        header: None,
                         activity_id: activity_id.to_string(),
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: activity_type.to_string(),

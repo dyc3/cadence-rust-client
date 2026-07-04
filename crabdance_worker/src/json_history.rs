@@ -797,6 +797,8 @@ struct RawWorkflowStarted {
     memo: Option<RawMemo>,
     #[serde(default)]
     search_attributes: Option<RawSearchAttributes>,
+    #[serde(default)]
+    header: Option<RawHeader>,
 }
 
 impl RawWorkflowStarted {
@@ -840,6 +842,10 @@ impl RawWorkflowStarted {
             },
             search_attributes: match &self.search_attributes {
                 Some(sa) => sa.convert(event_id)?,
+                None => None,
+            },
+            header: match &self.header {
+                Some(h) => h.convert(event_id)?,
                 None => None,
             },
         })
@@ -1017,6 +1023,8 @@ struct RawActivityScheduled {
     heartbeat_timeout_seconds: Option<i32>,
     #[serde(default)]
     decision_task_completed_event_id: i64,
+    #[serde(default)]
+    header: Option<RawHeader>,
 }
 
 impl RawActivityScheduled {
@@ -1037,6 +1045,10 @@ impl RawActivityScheduled {
             heartbeat_timeout_seconds: self.heartbeat_timeout_seconds,
             decision_task_completed_event_id: self.decision_task_completed_event_id,
             retry_policy: None,
+            header: match &self.header {
+                Some(h) => h.convert(event_id)?,
+                None => None,
+            },
         })
     }
 }
@@ -1745,6 +1757,44 @@ mod tests {
             Some(EventAttributes::MarkerRecordedEventAttributes(a)) => {
                 assert_eq!(a.marker_name, "Version");
                 assert_eq!(a.details.as_deref(), Some(&b"\x03"[..]));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    /// CLI JSON that carries propagation headers on the started / scheduled
+    /// events surfaces them on the internal mirrors (issue #39), base64-decoded
+    /// like every other binary field.
+    #[test]
+    fn started_and_activity_scheduled_events_carry_headers() {
+        // "dHJhY2U=" == b"trace"
+        let json = r#"[
+            {"eventId":1,"eventType":"WorkflowExecutionStarted",
+             "workflowExecutionStartedEventAttributes":{
+                "workflowType":{"name":"HeaderWorkflow"},
+                "taskList":{"name":"tl"},
+                "executionStartToCloseTimeoutSeconds":60,
+                "taskStartToCloseTimeoutSeconds":10,
+                "identity":"cli",
+                "header":{"fields":{"traceparent":"dHJhY2U="}}}},
+            {"eventId":6,"eventType":"ActivityTaskScheduled",
+             "activityTaskScheduledEventAttributes":{
+                "activityId":"0","activityType":{"name":"main.doThing"},
+                "taskList":{"name":"tl"},"decisionTaskCompletedEventId":4,
+                "header":{"fields":{"traceparent":"dHJhY2U="}}}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        match &events[0].attributes {
+            Some(EventAttributes::WorkflowExecutionStartedEventAttributes(a)) => {
+                let header = a.header.as_ref().expect("started header parsed");
+                assert_eq!(header.fields.get("traceparent"), Some(&b"trace".to_vec()));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[1].attributes {
+            Some(EventAttributes::ActivityTaskScheduledEventAttributes(a)) => {
+                let header = a.header.as_ref().expect("scheduled header parsed");
+                assert_eq!(header.fields.get("traceparent"), Some(&b"trace".to_vec()));
             }
             other => panic!("unexpected attributes: {other:?}"),
         }
