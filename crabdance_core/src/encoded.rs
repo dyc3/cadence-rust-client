@@ -64,6 +64,18 @@ pub trait DataConverter: Send + Sync {
     /// The default implementation is the Go default converter's newline-
     /// delimited JSON stream — each value as compact JSON followed by a single
     /// `\n` — byte-identical to [`EncodedValues::encode`].
+    ///
+    /// # Value carrier is deliberately `serde_json::Value` (#145)
+    ///
+    /// The multi-value seam hands converters pre-rendered JSON values (byte
+    /// payloads such as the side-effect result arrive as their JSON rendering,
+    /// e.g. base64 strings), matching the object-safe style of the rest of this
+    /// trait. A custom converter therefore controls the *outer framing* but not
+    /// the per-value representation. This is a deliberate boundary: lifting it
+    /// would require an erased-serde signature here and a redesign of every
+    /// call site that today speaks `Value`, and no non-JSON converter consumer
+    /// exists to justify that. Revisit only when a concrete converter needs
+    /// non-JSON per-value bytes end-to-end.
     fn encode_values(&self, values: &[serde_json::Value]) -> Result<Vec<u8>, EncodingError> {
         let mut data = Vec::new();
         for value in values {
