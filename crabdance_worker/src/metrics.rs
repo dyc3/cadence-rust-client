@@ -24,6 +24,16 @@ use std::time::Duration;
 pub const DECISION_TASK_STARTED: &str = "cadence_decision_task_started_total";
 pub const DECISION_TASK_COMPLETED: &str = "cadence_decision_task_completed_total";
 pub const DECISION_TASK_FAILED: &str = "cadence_decision_task_failed_total";
+/// Direct (legacy) query tasks are processed on the decision worker but are not
+/// decision tasks: they emit no decisions and never mutate the sticky cache, so
+/// they must not inflate the `cadence_decision_task_*` series. They are counted
+/// under their own `cadence_query_task_*` names instead — the analogue of Go
+/// tracking query-task processing separately (its `cadence-QueryWorkflow` /
+/// `cadence-RespondQueryTaskCompleted` operation scopes) rather than under the
+/// `cadence-decision-task-*` counters.
+pub const QUERY_TASK_STARTED: &str = "cadence_query_task_started_total";
+pub const QUERY_TASK_COMPLETED: &str = "cadence_query_task_completed_total";
+pub const QUERY_TASK_FAILED: &str = "cadence_query_task_failed_total";
 pub const ACTIVITY_TASK_STARTED: &str = "cadence_activity_task_started_total";
 pub const ACTIVITY_TASK_COMPLETED: &str = "cadence_activity_task_completed_total";
 pub const ACTIVITY_TASK_FAILED: &str = "cadence_activity_task_failed_total";
@@ -36,6 +46,10 @@ pub const POLLER_START: &str = "cadence_poller_start_total";
 
 // Histogram metric names (seconds).
 pub const DECISION_TASK_LATENCY: &str = "cadence_decision_task_execution_latency_seconds";
+/// Execution latency for a direct query task, kept separate from
+/// [`DECISION_TASK_LATENCY`] so query processing does not skew decision-task
+/// timing (see [`QUERY_TASK_STARTED`]).
+pub const QUERY_TASK_LATENCY: &str = "cadence_query_task_execution_latency_seconds";
 pub const ACTIVITY_TASK_LATENCY: &str = "cadence_activity_task_execution_latency_seconds";
 
 // Gauge metric names.

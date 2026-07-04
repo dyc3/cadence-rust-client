@@ -53,3 +53,6 @@ tokio = { workspace = true, features = ["full", "test-util"] }
 # Used by replay tests to build a custom `DataConverter` (whose trait methods are
 # expressed in terms of `erased_serde`) and prove marker decode routes through it.
 erased-serde = { workspace = true }
+# Debugging recorder used to assert that direct query tasks are attributed to the
+# query-task metric series rather than the decision-task series.
+metrics-util = { workspace = true }

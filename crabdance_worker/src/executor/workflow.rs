@@ -1305,8 +1305,32 @@ impl WorkflowExecutor {
         task: PollForDecisionTaskResponse,
     ) -> Result<(Vec<Decision>, HashMap<String, WorkflowQueryResult>, bool), CadenceError> {
         let started_at = std::time::Instant::now();
+
+        // A direct (legacy) query task arrives on the singular `query` field and is
+        // processed here for convenience, but it is not a decision task: it emits no
+        // decisions and never touches the sticky cache. Attribute it to its own
+        // `cadence_query_task_*` series so it does not inflate decision-task
+        // counters/latency (Go accounts for query-task processing separately). A
+        // *consistent* query (the `queries` map) rides on a genuine decision task and
+        // stays under the decision-task metrics.
+        let is_query = task.query.is_some();
+        let (started_metric, completed_metric, failed_metric, latency_metric) = if is_query {
+            (
+                crate::metrics::QUERY_TASK_STARTED,
+                crate::metrics::QUERY_TASK_COMPLETED,
+                crate::metrics::QUERY_TASK_FAILED,
+                crate::metrics::QUERY_TASK_LATENCY,
+            )
+        } else {
+            (
+                crate::metrics::DECISION_TASK_STARTED,
+                crate::metrics::DECISION_TASK_COMPLETED,
+                crate::metrics::DECISION_TASK_FAILED,
+                crate::metrics::DECISION_TASK_LATENCY,
+            )
+        };
         crate::metrics::incr(
-            crate::metrics::DECISION_TASK_STARTED,
+            started_metric,
             crate::metrics::TAG_TASK_LIST,
             &self.task_list,
         );
@@ -1360,13 +1384,13 @@ impl WorkflowExecutor {
         // early `?` error returns (missing history/type, unknown workflow, replay or
         // dispatcher failures) — so the started/completed/failed series stays balanced.
         let terminal = if result.is_ok() {
-            crate::metrics::DECISION_TASK_COMPLETED
+            completed_metric
         } else {
-            crate::metrics::DECISION_TASK_FAILED
+            failed_metric
         };
         crate::metrics::incr(terminal, crate::metrics::TAG_TASK_LIST, &self.task_list);
         crate::metrics::record_latency(
-            crate::metrics::DECISION_TASK_LATENCY,
+            latency_metric,
             crate::metrics::TAG_TASK_LIST,
             &self.task_list,
             started_at.elapsed(),
@@ -4725,6 +4749,92 @@ mod tests {
             "a query task over an in-flight replay must not flag non-determinism: {decisions:?}"
         );
         assert_eq!(query_results.len(), 1, "the query must still be answered");
+    }
+
+    /// A direct (legacy) query task must be counted under the `cadence_query_task_*`
+    /// series and must NOT touch the `cadence_decision_task_*` series — a query is
+    /// not a decision task (issue #134). Uses a thread-local debugging recorder and a
+    /// current-thread runtime so every emission lands on the recorder's thread.
+    #[test]
+    fn test_direct_query_task_records_query_metrics_not_decision() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let registry = Arc::new(WorkflowRegistry::new());
+                registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+
+                let t1 = 2_000_000_000_000i64;
+                let t2 = 3_000_000_000_000i64;
+
+                // Same clean history the consistent-query test replays, so the task
+                // succeeds and we exercise the COMPLETED (not FAILED) exit path.
+                let events = vec![
+                    history_started("TestWorkflow", t1),
+                    decision_scheduled(2, t1),
+                    decision_started(3, t1),
+                    decision_completed(4, t1),
+                    activity_scheduled(5, "0", "test_activity", t1),
+                    decision_scheduled(6, t2),
+                    decision_started(7, t2),
+                ];
+
+                let mut task = decision_task("query-wf", "r1", "TestWorkflow", events, 3, 7);
+                // A direct query arrives on the singular `query` field.
+                task.query = Some(crabdance_proto::WorkflowQuery {
+                    query_type: "unknown".to_string(),
+                    query_args: None,
+                });
+
+                let executor = make_executor(registry, WorkerOptions::default());
+                executor
+                    .execute_query_task(task)
+                    .await
+                    .expect("direct query task should succeed");
+            });
+        });
+
+        let names: Vec<String> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(ck, _, _, _)| ck.key().name().to_string())
+            .collect();
+
+        assert!(
+            names
+                .iter()
+                .any(|n| n == crate::metrics::QUERY_TASK_STARTED),
+            "direct query must increment the query-task started counter; saw {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n == crate::metrics::QUERY_TASK_COMPLETED),
+            "direct query must increment the query-task completed counter; saw {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n == crate::metrics::QUERY_TASK_LATENCY),
+            "direct query must record query-task latency; saw {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| {
+                n == crate::metrics::DECISION_TASK_STARTED
+                    || n == crate::metrics::DECISION_TASK_COMPLETED
+                    || n == crate::metrics::DECISION_TASK_FAILED
+                    || n == crate::metrics::DECISION_TASK_LATENCY
+            }),
+            "direct query must NOT touch any decision-task metric; saw {names:?}"
+        );
     }
 
     #[tokio::test]
