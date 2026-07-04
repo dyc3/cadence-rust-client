@@ -1,4 +1,19 @@
-//! Conversions for workflow history and events
+//! Conversions for workflow history and events.
+//!
+//! # One-way by design: pb -> api only
+//!
+//! This module intentionally implements only the pb -> api direction for
+//! `HistoryEvent` and its attribute types (issue #92). Workflow history is
+//! produced solely by the Cadence server: the worker *consumes* histories
+//! (from `PollForDecisionTask` / `GetWorkflowExecutionHistory` responses or
+//! from CLI JSON dumps via the replayer's loaders) and never serializes
+//! api-model history back to proto — even the JSON replay loaders (#66)
+//! build api-model events directly, without round-tripping through proto.
+//!
+//! Do not add an api -> pb direction speculatively; add it only when a
+//! concrete consumer appears (e.g. a history-writing test server or a
+//! history re-encoding tool), and then only for the attribute types that
+//! consumer actually needs.
 
 use crate::generated as pb;
 use crate::shared as api_types;
