@@ -125,6 +125,11 @@ pub struct WorkerOptions {
     /// workflow → activity / child-workflow boundary (Go's `ContextPropagators`).
     /// default: none
     pub context_propagators: Vec<Arc<dyn ContextPropagator>>,
+    /// Worker binary checksum sent on every decision-task response (Go's
+    /// per-worker binary checksum). When `None` the worker falls back to the
+    /// process-level [`set_binary_checksum`] override, then to a hex-encoded md5
+    /// of the running executable. default: none
+    pub binary_checksum: Option<String>,
 }
 
 impl Default for WorkerOptions {
@@ -159,6 +164,7 @@ impl Default for WorkerOptions {
             task_list_activities_per_second: 100_000.0, // Unlimited
             interceptors: Vec::new(),
             context_propagators: Vec::new(),
+            binary_checksum: None,
         }
     }
 }
@@ -344,11 +350,20 @@ impl Worker for CadenceWorker {
             .with_domain(self.domain.clone()),
         );
 
+        // Resolve the binary checksum sent on decision responses: per-worker
+        // option, then process-level override, then computed md5 default (#118).
+        let binary_checksum = self
+            .options
+            .binary_checksum
+            .clone()
+            .unwrap_or_else(crate::config::binary_checksum);
+
         // Create decision handler
         let decision_handler = Arc::new(DecisionTaskHandler::new(
             self.service.clone(),
             executor,
             self.options.identity.clone(),
+            binary_checksum,
         ));
 
         // The session environment (token bucket + resource task list) for the session
