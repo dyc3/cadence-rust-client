@@ -421,13 +421,17 @@ impl ActivityTaskHandler {
             // task's ScheduledTimestampOfThisAttempt, and startedTimestamp from
             // StartedTimestamp. Activities reading `get_info().scheduled_time`
             // (e.g. for schedule-to-close budgeting) rely on these being the
-            // task's real timestamps rather than the local wall clock.
-            scheduled_time: chrono::DateTime::from_timestamp_nanos(
-                task.scheduled_timestamp_of_this_attempt.unwrap_or(0),
-            ),
-            started_time: chrono::DateTime::from_timestamp_nanos(
-                task.started_timestamp.unwrap_or(0),
-            ),
+            // task's real timestamps rather than the local wall clock. A task
+            // missing a timestamp falls back to the local clock rather than a
+            // misleading Unix epoch.
+            scheduled_time: task
+                .scheduled_timestamp_of_this_attempt
+                .map(chrono::DateTime::from_timestamp_nanos)
+                .unwrap_or_else(chrono::Utc::now),
+            started_time: task
+                .started_timestamp
+                .map(chrono::DateTime::from_timestamp_nanos)
+                .unwrap_or_else(chrono::Utc::now),
             deadline: self.calculate_deadline(task),
             heartbeat_timeout: Duration::from_secs(
                 task.heartbeat_timeout_seconds.unwrap_or(0) as u64
@@ -1228,6 +1232,78 @@ mod tests {
         assert_eq!(
             started,
             chrono::DateTime::from_timestamp_nanos(started_nanos)
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_info_falls_back_to_now_when_task_timestamps_missing() {
+        type Captured = Arc<
+            std::sync::Mutex<
+                Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+            >,
+        >;
+
+        #[derive(Clone)]
+        struct CapturingActivity {
+            captured: Captured,
+        }
+
+        impl crate::registry::Activity for CapturingActivity {
+            fn execute(
+                &self,
+                ctx: &crabdance_activity::ActivityContext,
+                _input: Option<Vec<u8>>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<u8>, crate::registry::ActivityErrorDefault>,
+                        > + Send,
+                >,
+            > {
+                let info = ctx.get_info();
+                *self.captured.lock().unwrap() = Some((info.scheduled_time, info.started_time));
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let captured: Captured = Arc::new(std::sync::Mutex::new(None));
+        let registry = crate::registry::WorkflowRegistry::new();
+        registry.register_activity(
+            "TestActivity",
+            Box::new(CapturingActivity {
+                captured: captured.clone(),
+            }),
+        );
+        let service = Arc::new(RecordingService::default());
+        let handler = ActivityTaskHandler::new(
+            service,
+            Arc::new(registry),
+            "test-identity".to_string(),
+            None,
+        );
+
+        // No timestamps on the task: the info must fall back to the local
+        // clock, never the Unix epoch.
+        let before = chrono::Utc::now();
+        let mut task = task_with_token(b"tok-missing-timestamps");
+        task.scheduled_timestamp_of_this_attempt = None;
+        task.started_timestamp = None;
+
+        let disposition = handler.run_activity(&task, "TestActivity", None).await;
+        assert!(
+            matches!(disposition, ActivityDisposition::Completed(_)),
+            "expected Completed disposition, got {disposition:?}"
+        );
+        let after = chrono::Utc::now();
+
+        let (scheduled, started) = captured.lock().unwrap().expect("activity ran and captured");
+        assert!(
+            scheduled >= before && scheduled <= after,
+            "scheduled_time {scheduled} not within [{before}, {after}]"
+        );
+        assert!(
+            started >= before && started <= after,
+            "started_time {started} not within [{before}, {after}]"
         );
     }
 }
