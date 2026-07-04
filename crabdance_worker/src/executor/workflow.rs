@@ -1,6 +1,6 @@
 use crate::executor::cache::{CachedWorkflow, WorkflowCache, WorkflowExecutionKey};
 use crate::executor::replay::ReplayEngine;
-use crate::local_activity_queue::LocalActivityQueue;
+use crate::local_activity_queue::{LocalActivityQueue, LocalActivityResult};
 use crate::registry::Registry;
 use crate::replay_verifier::match_replay_with_history;
 use crate::{NonDeterministicWorkflowPolicy, WorkerOptions};
@@ -39,6 +39,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::task::Poll;
+use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
 /// Reserved query-id under which a direct (legacy) query task's single answer is
@@ -81,6 +83,20 @@ fn evaluate_query(
         },
     }
 }
+
+/// Fraction of a decision task's start-to-close timeout after which, if local
+/// activities are still running, the worker force-completes the current decision
+/// task carrying the markers recorded so far and continues on a heartbeated
+/// follow-up decision task. Matches Go's `ratioToForceCompleteDecisionTaskComplete`
+/// (internal_task_pollers.go).
+const RATIO_TO_FORCE_COMPLETE_DECISION_TASK: f64 = 0.8;
+
+/// In-flight local-activity result receivers carried across a heartbeated
+/// decision task, keyed by execution then by activity id (Go's laResultCh
+/// continuation via the worker-global laTunnel).
+type LiveLocalActivities = Arc<
+    Mutex<HashMap<WorkflowExecutionKey, HashMap<String, oneshot::Receiver<LocalActivityResult>>>>,
+>;
 
 /// Convert ActivityError to ActivityFailureInfo
 fn activity_error_to_failure_info(error: &crate::registry::ActivityError) -> ActivityFailureInfo {
@@ -994,6 +1010,18 @@ pub struct WorkflowExecutor {
     /// The domain this worker is registered under. Mirrors Go's `wth.domain`,
     /// which `createWorkflowContext` copies into `WorkflowInfo.Domain`.
     domain: String,
+    /// In-flight local-activity result receivers carried across a heartbeated
+    /// decision task, keyed by execution then by activity id (Go's laResultCh
+    /// continuation via the worker-global laTunnel).
+    ///
+    /// When a decision task's deadline is reached with local activities still
+    /// running (see [`RATIO_TO_FORCE_COMPLETE_DECISION_TASK`]), the task is
+    /// force-completed with the markers recorded so far and the still-running
+    /// activities' result receivers are stashed here. The follow-up (heartbeated)
+    /// decision task re-attaches them instead of re-submitting the activities, so
+    /// a single local activity may span several decision tasks without duplicate
+    /// execution or a duplicate marker.
+    live_local_activities: LiveLocalActivities,
 }
 
 /// Workflow execution state
@@ -1034,6 +1062,7 @@ impl WorkflowExecutor {
             resources,
             data_converter: Arc::new(JsonDataConverter),
             domain: String::new(),
+            live_local_activities: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1137,10 +1166,144 @@ impl WorkflowExecutor {
         }
     }
 
+    /// Record a completed local activity on the engine and wake the workflow
+    /// coroutine blocked on it: emit the local-activity marker decision (Go's
+    /// `localActivityMarkerData`), cache the result so replay resolves it, and
+    /// deliver the result to the waiting coroutine. Shared by the initial and
+    /// heartbeated decision-task processing so markers are recorded identically
+    /// regardless of which task an activity completes on.
+    fn record_local_activity_result(
+        &self,
+        engine_arc: &Arc<Mutex<ReplayEngine>>,
+        local_activity_wakers: &LocalActivityWakers,
+        activity_id: &str,
+        activity_type: &str,
+        outcome: LocalActivityResult,
+    ) -> Result<(), CadenceError> {
+        use crabdance_workflow::local_activity::{
+            encode_local_activity_marker, LocalActivityMarkerData,
+        };
+
+        // The real (zero-based) attempt the activity finished on and any
+        // outstanding retry backoff, threaded from the retry executor so the
+        // marker records the actual retry state (Go's `lar.task.attempt` /
+        // `lar.backoff`), not hardcoded 0.
+        let attempt = outcome.attempt;
+        let backoff = outcome.backoff;
+        let result = outcome.result;
+        debug!(
+            activity_id,
+            attempt,
+            result_size = result.as_ref().map(|r| r.len()).ok(),
+            "local activity completed"
+        );
+
+        // Timestamp the marker from the workflow's deterministic clock (Go derives
+        // `ReplayTime` from the workflow's replay time, not the wall clock), so a
+        // recorded marker and its replay observe the same completion time.
+        let replay_time = {
+            let engine_lock = engine_arc.lock().unwrap();
+            chrono::DateTime::from_timestamp_nanos(engine_lock.clock().now_nanos())
+        };
+
+        let marker_data = match &result {
+            Ok(result_bytes) => LocalActivityMarkerData::success(
+                activity_id.to_string(),
+                activity_type.to_string(),
+                result_bytes.clone(),
+                replay_time,
+                attempt,
+            ),
+            Err(err) => {
+                // Encode the failure into the Go-scheme (errReason, errJson) pair so
+                // the marker carries structured error details, mirroring Go's
+                // `getErrorDetails` into `localActivityMarkerData.ErrReason`/`ErrJSON`
+                // (issue #126). Replay reconstructs the typed error from this pair.
+                let cadence_error = crate::error_encoding_bridge::activity_error_to_cadence(err);
+                let (err_reason, err_details) =
+                    crabdance_core::encode_error_details(&cadence_error).map_err(|e| {
+                        CadenceError::Other(format!(
+                            "failed to encode local activity error details: {e}"
+                        ))
+                    })?;
+                // Go omits `ErrJSON` when empty (`omitempty`); keep parity by storing
+                // `None` rather than an empty blob.
+                let err_json = (!err_details.is_empty()).then_some(err_details);
+                LocalActivityMarkerData::failure(
+                    activity_id.to_string(),
+                    activity_type.to_string(),
+                    err_reason,
+                    err_json,
+                    replay_time,
+                    attempt,
+                    backoff,
+                )
+            }
+        };
+
+        // Encode and record the marker through the configured data converter
+        // (Go-compatible framing from #51).
+        let marker_details =
+            encode_local_activity_marker(self.data_converter.as_ref(), &marker_data).map_err(
+                |e| CadenceError::Other(format!("failed to encode local activity marker: {e}")),
+            )?;
+        let attrs = crabdance_proto::shared::RecordMarkerDecisionAttributes {
+            marker_name: crabdance_workflow::local_activity::LOCAL_ACTIVITY_MARKER_NAME.to_string(),
+            details: Some(marker_details),
+            header: None,
+        };
+
+        // The activity_id is already deterministic and unique, so it alone yields a
+        // stable, replay-safe marker ID (no wall-clock).
+        let marker_id = format!("local_activity_{}", activity_id);
+        let decision = Box::new(
+            crabdance_workflow::state_machine::MarkerDecisionStateMachine::new(
+                marker_id.clone(),
+                attrs,
+            ),
+        );
+
+        {
+            let mut engine_lock = engine_arc.lock().unwrap();
+            engine_lock.decisions_helper.add_decision(decision);
+            // Store result in engine's local activity cache for the workflow to
+            // retrieve on replay.
+            engine_lock
+                .local_activity_results
+                .lock()
+                .unwrap()
+                .insert(activity_id.to_string(), marker_data);
+        }
+        debug!(marker_id = %marker_id, "recorded marker and cached result for local activity");
+
+        // Signal the workflow coroutine that this local activity is complete.
+        let waker = local_activity_wakers.lock().unwrap().remove(activity_id);
+        if let Some(tx) = waker {
+            let result_to_send = match result {
+                Ok(bytes) => Ok(bytes),
+                Err(err) => Err(WorkflowError::ActivityFailed(
+                    activity_error_to_failure_info(&err),
+                )),
+            };
+            let _ = tx.send(result_to_send);
+            debug!(activity_id, "sent result to workflow");
+        } else {
+            warn!(activity_id, "no waker found for activity");
+        }
+
+        Ok(())
+    }
+
+    /// Execute a decision task, returning the decisions to send, the query
+    /// results, and whether the worker is force-completing this task to
+    /// heartbeat while local activities are still running
+    /// (`force_create_new_decision_task`, Go's decision heartbeat). When that
+    /// flag is set the decisions carry only the markers recorded so far; the
+    /// still-running local activities continue on the follow-up decision task.
     pub async fn execute_decision_task(
         &self,
         task: PollForDecisionTaskResponse,
-    ) -> Result<(Vec<Decision>, HashMap<String, WorkflowQueryResult>), CadenceError> {
+    ) -> Result<(Vec<Decision>, HashMap<String, WorkflowQueryResult>, bool), CadenceError> {
         let started_at = std::time::Instant::now();
         crate::metrics::incr(
             crate::metrics::DECISION_TASK_STARTED,
@@ -1224,7 +1387,8 @@ impl WorkflowExecutor {
         &self,
         task: PollForDecisionTaskResponse,
     ) -> Result<WorkflowQueryResult, CadenceError> {
-        let (_decisions, mut query_results) = self.execute_decision_task(task).await?;
+        let (_decisions, mut query_results, _force_new_task) =
+            self.execute_decision_task(task).await?;
         query_results
             .remove(DIRECT_QUERY_RESULT_KEY)
             .ok_or_else(|| CadenceError::Other("query task produced no query result".to_string()))
@@ -1233,7 +1397,7 @@ impl WorkflowExecutor {
     async fn execute_decision_task_inner(
         &self,
         task: PollForDecisionTaskResponse,
-    ) -> Result<(Vec<Decision>, HashMap<String, WorkflowQueryResult>), CadenceError> {
+    ) -> Result<(Vec<Decision>, HashMap<String, WorkflowQueryResult>, bool), CadenceError> {
         let history = task
             .history
             .ok_or_else(|| CadenceError::Other("No history in task".into()))?;
@@ -1562,7 +1726,43 @@ impl WorkflowExecutor {
 
         info!("starting workflow execution polling loop");
 
-        // Main execution loop - execute dispatcher and process local activities
+        // Force-complete deadline: when local activities are still running as the
+        // decision task approaches its start-to-close timeout, we force-complete
+        // it with the markers recorded so far and continue on a follow-up
+        // (heartbeated) decision task — mirroring Go's decision heartbeat driven
+        // by `ratioToForceCompleteDecisionTaskComplete`. The deadline is measured
+        // from the start of processing this task; a zero decision timeout disables
+        // heartbeating (the loop then simply awaits every local activity).
+        let heartbeat_deadline = if task_start_to_close_timeout.is_zero() {
+            None
+        } else {
+            Some(
+                tokio::time::Instant::now()
+                    + task_start_to_close_timeout.mul_f64(RATIO_TO_FORCE_COMPLETE_DECISION_TASK),
+            )
+        };
+
+        // Result receivers for local activities running under this decision task,
+        // keyed by activity id (value also carries the activity type needed to
+        // record the marker on completion).
+        let mut outstanding: HashMap<String, (String, oneshot::Receiver<LocalActivityResult>)> =
+            HashMap::new();
+        // Receivers for activities that were still running when a previous decision
+        // task heartbeated. The workflow re-schedules them deterministically on
+        // this follow-up task; each is re-attached to its still-running execution
+        // instead of being resubmitted (Go's laResultCh continuation), so a single
+        // activity may span several decision tasks without a duplicate run or
+        // marker.
+        let mut carried: HashMap<String, oneshot::Receiver<LocalActivityResult>> = self
+            .live_local_activities
+            .lock()
+            .unwrap()
+            .remove(&key)
+            .unwrap_or_default();
+        let mut force_create_new_decision_task = false;
+
+        // Main execution loop - drive the workflow, run its local activities, and
+        // heartbeat the decision task when they outlive its deadline.
         loop {
             // Execute dispatcher until all tasks blocked, enforcing the
             // deadlock-detection timeout (Go's deadlockDetector). A workflow
@@ -1576,6 +1776,7 @@ impl WorkflowExecutor {
                 Ok(all_done) => all_done,
                 Err(e) => {
                     self.cache.remove(&key);
+                    self.live_local_activities.lock().unwrap().remove(&key);
                     return Err(e);
                 }
             };
@@ -1645,34 +1846,28 @@ impl WorkflowExecutor {
 
             debug!("all tasks blocked");
 
-            // Check if there are pending local activity submissions
+            // Submit any newly-scheduled local activities. A still-running activity
+            // carried across a heartbeat is re-attached to its existing execution
+            // rather than resubmitted, so it is never run twice.
             let pending_submissions = {
                 let mut pending = pending_local_activity_submissions.lock().unwrap();
                 std::mem::take(&mut *pending)
             };
-
-            if !pending_submissions.is_empty() {
+            for submission in pending_submissions {
                 use crate::local_activity_queue::LocalActivityTask;
-                use crabdance_workflow::local_activity::{
-                    encode_local_activity_marker, LocalActivityMarkerData,
-                };
 
-                info!(
-                    count = pending_submissions.len(),
-                    "executing pending local activities"
-                );
+                let activity_id = submission.activity_id.clone();
+                let activity_type = submission.activity_type.clone();
 
-                // Execute each pending local activity
-                for submission in pending_submissions {
-                    debug!(activity_id = %submission.activity_id, "executing local activity");
-
-                    // Create oneshot channel for result
-                    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-
-                    // Create and submit local activity task
+                let result_rx = if let Some(rx) = carried.remove(&activity_id) {
+                    debug!(activity_id = %activity_id, "re-attaching local activity carried across heartbeat");
+                    rx
+                } else {
+                    debug!(activity_id = %activity_id, "submitting local activity");
+                    let (result_tx, result_rx) = oneshot::channel();
                     let task = LocalActivityTask {
-                        activity_id: submission.activity_id.clone(),
-                        activity_type: submission.activity_type.clone(),
+                        activity_id: activity_id.clone(),
+                        activity_type: activity_type.clone(),
                         args: submission.args,
                         options: submission.options,
                         workflow_info: workflow_info.clone(),
@@ -1681,158 +1876,101 @@ impl WorkflowExecutor {
                         scheduled_time: std::time::SystemTime::now(),
                         result_sender: result_tx,
                     };
-
-                    // Submit task to queue
                     if self.local_activity_queue.send(task).is_err() {
-                        error!(activity_id = %submission.activity_id, "failed to submit local activity task");
+                        error!(activity_id = %activity_id, "failed to submit local activity task");
                         continue;
                     }
+                    result_rx
+                };
 
-                    // Wait for result
-                    match result_rx.await {
-                        Ok(execution_outcome) => {
-                            // The real (zero-based) attempt the activity finished on and
-                            // any outstanding retry backoff, threaded from the retry
-                            // executor so the marker records the actual retry state
-                            // (Go's `lar.task.attempt`/`lar.backoff`), not hardcoded 0.
-                            let attempt = execution_outcome.attempt;
-                            let backoff = execution_outcome.backoff;
-                            let result = execution_outcome.result;
-                            debug!(
-                                activity_id = %submission.activity_id,
-                                attempt,
-                                result_size = result.as_ref().map(|r| r.len()).ok(),
-                                "local activity completed"
-                            );
+                outstanding.insert(activity_id, (activity_type, result_rx));
+            }
 
-                            // Timestamp the marker from the workflow's deterministic
-                            // clock (Go derives `ReplayTime` from the workflow's replay
-                            // time, not the wall clock), so a recorded marker and its
-                            // replay observe the same completion time.
-                            let replay_time = {
-                                let engine_lock = engine_arc.lock().unwrap();
-                                chrono::DateTime::from_timestamp_nanos(
-                                    engine_lock.clock().now_nanos(),
-                                )
-                            };
+            if outstanding.is_empty() {
+                // No local activities in flight: the workflow is genuinely blocked
+                // on external events (regular activities / timers / signals).
+                debug!("no local activities in flight, workflow blocked on external events");
+                break;
+            }
 
-                            // Record marker with result
-                            let marker_data = match &result {
-                                Ok(result_bytes) => LocalActivityMarkerData::success(
-                                    submission.activity_id.clone(),
-                                    submission.activity_type.clone(),
-                                    result_bytes.clone(),
-                                    replay_time,
-                                    attempt,
-                                ),
-                                Err(err) => {
-                                    // Encode the failure into the Go-scheme
-                                    // (errReason, errJson) pair so the marker carries
-                                    // structured error details, mirroring Go's
-                                    // `getErrorDetails` into
-                                    // `localActivityMarkerData.ErrReason`/`ErrJSON`
-                                    // (issue #126). Replay reconstructs the typed error
-                                    // from this pair (Go's `constructError`).
-                                    let cadence_error =
-                                        crate::error_encoding_bridge::activity_error_to_cadence(
-                                            err,
-                                        );
-                                    let (err_reason, err_details) =
-                                        crabdance_core::encode_error_details(&cadence_error)
-                                            .map_err(|e| {
-                                                CadenceError::Other(format!(
-                                                    "failed to encode local activity error details: {e}"
-                                                ))
-                                            })?;
-                                    // Go omits `ErrJSON` when empty (`omitempty`); keep
-                                    // parity by storing `None` rather than an empty blob.
-                                    let err_json = (!err_details.is_empty()).then_some(err_details);
-                                    LocalActivityMarkerData::failure(
-                                        submission.activity_id.clone(),
-                                        submission.activity_type.clone(),
-                                        err_reason,
-                                        err_json,
-                                        replay_time,
-                                        attempt,
-                                        backoff,
-                                    )
-                                }
-                            };
-
-                            // Encode and record marker through the configured
-                            // data converter (Go-compatible framing from #51).
-                            let marker_details = encode_local_activity_marker(
-                                self.data_converter.as_ref(),
-                                &marker_data,
-                            )
-                            .map_err(|e| {
-                                CadenceError::Other(format!(
-                                    "failed to encode local activity marker: {e}"
-                                ))
-                            })?;
-                            let attrs = crabdance_proto::shared::RecordMarkerDecisionAttributes {
-                                marker_name:
-                                    crabdance_workflow::local_activity::LOCAL_ACTIVITY_MARKER_NAME
-                                        .to_string(),
-                                details: Some(marker_details),
-                                header: None,
-                            };
-
-                            // The activity_id is already deterministic and unique, so it
-                            // alone yields a stable, replay-safe marker ID (no wall-clock).
-                            let marker_id = format!("local_activity_{}", submission.activity_id);
-
-                            let decision = Box::new(
-                                crabdance_workflow::state_machine::MarkerDecisionStateMachine::new(
-                                    marker_id.clone(),
-                                    attrs,
-                                ),
-                            );
-
-                            let mut engine_lock = engine_arc.lock().unwrap();
-                            engine_lock.decisions_helper.add_decision(decision);
-
-                            // Store result in engine's local activity cache for workflow to retrieve
-                            engine_lock
-                                .local_activity_results
-                                .lock()
-                                .unwrap()
-                                .insert(submission.activity_id.clone(), marker_data.clone());
-                            drop(engine_lock);
-
-                            debug!(marker_id = %marker_id, "recorded marker and cached result for local activity");
-
-                            // Signal the workflow that this local activity is complete
-                            let waker = local_activity_wakers
-                                .lock()
-                                .unwrap()
-                                .remove(&submission.activity_id);
-                            if let Some(tx) = waker {
-                                let result_to_send = match result {
-                                    Ok(bytes) => Ok(bytes),
-                                    Err(err) => Err(WorkflowError::ActivityFailed(
-                                        activity_error_to_failure_info(&err),
-                                    )),
-                                };
-                                let _ = tx.send(result_to_send);
-                                debug!(activity_id = %submission.activity_id, "sent result to workflow");
-                            } else {
-                                warn!(activity_id = %submission.activity_id, "no waker found for activity");
-                            }
-                        }
-                        Err(e) => {
-                            error!(activity_id = %submission.activity_id, error = %e, "local activity channel closed");
+            // Wait for the next local-activity result, or force-complete the
+            // decision task if its deadline arrives first while activities are
+            // still running (Go's decision heartbeat). The result branch is
+            // biased so any already-ready result is delivered before the deadline
+            // is considered.
+            let completed = tokio::select! {
+                biased;
+                completed = futures::future::poll_fn(|cx| {
+                    for (id, (_ty, rx)) in outstanding.iter_mut() {
+                        if let Poll::Ready(res) = Pin::new(rx).poll(cx) {
+                            return Poll::Ready((id.clone(), res));
                         }
                     }
-                }
+                    Poll::Pending
+                }) => Some(completed),
+                _ = async {
+                    match heartbeat_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => None,
+            };
 
-                info!("all pending local activities processed, re-polling workflow");
-                // Continue loop to poll workflow again with the new results
-                continue;
-            } else {
-                // No pending local activities, workflow is genuinely blocked (waiting for regular activities/timers)
-                debug!("no pending local activities, workflow blocked on external events");
-                break; // Exit loop
+            match completed {
+                Some((activity_id, Ok(outcome))) => {
+                    let (activity_type, _rx) = outstanding
+                        .remove(&activity_id)
+                        .expect("completed local activity must be tracked as outstanding");
+                    // Record the marker (in program order — this activity's marker
+                    // is appended now) and wake the workflow coroutine.
+                    self.record_local_activity_result(
+                        &engine_arc,
+                        &local_activity_wakers,
+                        &activity_id,
+                        &activity_type,
+                        outcome,
+                    )?;
+                    // Re-drive: the workflow may now schedule further activities.
+                    continue;
+                }
+                Some((activity_id, Err(recv_err))) => {
+                    // The executor dropped the result sender without delivering a
+                    // result (e.g. worker shutdown). Stop tracking this activity;
+                    // the workflow coroutine stays blocked on it.
+                    error!(
+                        activity_id = %activity_id,
+                        error = %recv_err,
+                        "local activity result channel closed"
+                    );
+                    outstanding.remove(&activity_id);
+                    if outstanding.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                None => {
+                    // Deadline reached with local activities still running: force
+                    // a heartbeat. The markers for activities completed so far are
+                    // already recorded in the engine and returned below; the
+                    // still-running activities are carried to the follow-up decision
+                    // task so they continue instead of being resubmitted.
+                    info!(
+                        outstanding = outstanding.len(),
+                        "decision task deadline reached with local activities still running; \
+                         force-completing to heartbeat"
+                    );
+                    let carry: HashMap<String, oneshot::Receiver<LocalActivityResult>> =
+                        outstanding
+                            .drain()
+                            .map(|(id, (_ty, rx))| (id, rx))
+                            .collect();
+                    self.live_local_activities
+                        .lock()
+                        .unwrap()
+                        .insert(key.clone(), carry);
+                    force_create_new_decision_task = true;
+                    break;
+                }
             }
         }
 
@@ -1852,7 +1990,7 @@ impl WorkflowExecutor {
             let answer = evaluate_query(&handlers, query);
             drop(handlers);
             query_results.insert(DIRECT_QUERY_RESULT_KEY.to_string(), answer);
-            return Ok((Vec::new(), query_results));
+            return Ok((Vec::new(), query_results, false));
         }
 
         if let Some(queries) = &task.queries {
@@ -2010,7 +2148,7 @@ impl WorkflowExecutor {
             debug!(decision_type = ?d.decision_type, "first decision type");
         }
 
-        Ok((decisions, query_results))
+        Ok((decisions, query_results, force_create_new_decision_task))
     }
 }
 
@@ -2198,7 +2336,7 @@ mod tests {
         let events = vec![started, decision_scheduled(2, ts), decision_started(3, ts)];
         let task = decision_task("info-wf", "info-run", "InfoWorkflow", events, 0, 3);
 
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
         assert_eq!(decisions.len(), 1);
         let attr = match &decisions[0].attributes {
             Some(
@@ -2326,7 +2464,7 @@ mod tests {
         task.next_event_id = 9;
         task.total_history_bytes = 8192;
 
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
         let result = complete_result(&decisions).expect("workflow should complete");
         let snapshot: serde_json::Value = serde_json::from_slice(&result).unwrap();
 
@@ -2467,7 +2605,7 @@ mod tests {
         };
 
         let result = executor.execute_decision_task(task).await.unwrap();
-        let (decisions, _) = result;
+        let (decisions, _, _) = result;
 
         // Should complete workflow with the timestamp
         assert_eq!(decisions.len(), 1);
@@ -2586,7 +2724,7 @@ mod tests {
         };
 
         let result2 = executor.execute_decision_task(task2).await.unwrap();
-        let (decisions2, _) = result2;
+        let (decisions2, _, _) = result2;
 
         assert_eq!(decisions2.len(), 1);
         let decision2 = &decisions2[0];
@@ -2737,7 +2875,7 @@ mod tests {
             total_history_bytes: 0,
         };
 
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         // The workflow blocks on the scheduled (uncompleted) activity, so the decision
         // task emits a ScheduleActivityTask carrying the propagated traceparent header.
@@ -2993,7 +3131,7 @@ mod tests {
         };
 
         let result = executor.execute_decision_task(task).await.unwrap();
-        let (decisions, _) = result;
+        let (decisions, _, _) = result;
 
         // Should complete workflow with result
         assert_eq!(decisions.len(), 1);
@@ -3377,7 +3515,7 @@ mod tests {
         // Full replay of the task-1 segment plus the live task-2 segment.
         let executor = make_executor(registry.clone(), WorkerOptions::default());
         let task = decision_task("time-wf", "r1", "TwoTimeReads", events.clone(), 3, 8);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
         let (before, after) = read_times(&decisions);
 
         assert_eq!(
@@ -3397,7 +3535,7 @@ mod tests {
         // must observe the identical values at both code points.
         let executor2 = make_executor(registry, WorkerOptions::default());
         let task2 = decision_task("time-wf", "r1", "TwoTimeReads", events, 3, 8);
-        let (decisions2, _) = executor2.execute_decision_task(task2).await.unwrap();
+        let (decisions2, _, _) = executor2.execute_decision_task(task2).await.unwrap();
         assert_eq!(read_times(&decisions2), (before, after));
     }
 
@@ -3449,7 +3587,7 @@ mod tests {
             decision_started(3, t1),
         ];
         let task1 = decision_task("se-wf", "r1", "SideEffectWf", task1_events, 0, 3);
-        let (decisions1, _) = executor.execute_decision_task(task1).await.unwrap();
+        let (decisions1, _, _) = executor.execute_decision_task(task1).await.unwrap();
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(
             decisions1
@@ -3474,7 +3612,7 @@ mod tests {
 
         // Sticky replay: same executor, cached engine.
         let task2 = decision_task("se-wf", "r1", "SideEffectWf", task2_events.clone(), 3, 9);
-        let (decisions2, _) = executor.execute_decision_task(task2).await.unwrap();
+        let (decisions2, _, _) = executor.execute_decision_task(task2).await.unwrap();
         assert_eq!(
             complete_result(&decisions2),
             Some(0u64.to_le_bytes().to_vec()),
@@ -3495,7 +3633,7 @@ mod tests {
         // Post-eviction full replay: fresh executor (empty cache), same history.
         let executor2 = make_executor(registry, WorkerOptions::default());
         let task2_again = decision_task("se-wf", "r1", "SideEffectWf", task2_events, 3, 9);
-        let (decisions3, _) = executor2.execute_decision_task(task2_again).await.unwrap();
+        let (decisions3, _, _) = executor2.execute_decision_task(task2_again).await.unwrap();
         assert_eq!(
             complete_result(&decisions3),
             Some(0u64.to_le_bytes().to_vec())
@@ -3558,7 +3696,7 @@ mod tests {
 
         let executor = make_executor(registry, WorkerOptions::default());
         let task = decision_task("ver-wf", "r1", "VersionedWf", events, 3, 8);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert_eq!(
             complete_result(&decisions),
@@ -3628,7 +3766,7 @@ mod tests {
         // separately and fails the decision task instead).
         let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("div-wf", "r1", "DivergentWf", events, 3, 7);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         // The response must carry only the failure — shipping the divergent
         // decision alongside it would be an invalid decision-task response.
@@ -3776,7 +3914,7 @@ mod tests {
 
         let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("miss-wf", "r1", "NoActivityWf", events, 3, 8);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
         let reason = fail_reason(&decisions)
@@ -3854,7 +3992,7 @@ mod tests {
 
         let executor = make_executor(registry, WorkerOptions::default());
         let task = decision_task("select-wf", "r1", "SignalOrTimeout", events, 3, 8);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             fail_reason(&decisions).is_none(),
@@ -3940,7 +4078,7 @@ mod tests {
 
         let executor = make_executor(registry, WorkerOptions::default());
         let task = decision_task("cancel-wf", "r1", "CancelTimerOnSignal", events, 3, 8);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             fail_reason(&decisions).is_none(),
@@ -4012,7 +4150,7 @@ mod tests {
             8,
             12,
         );
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             fail_reason(&decisions).is_none(),
@@ -4134,7 +4272,7 @@ mod tests {
             3,
             9,
         );
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             fail_reason(&decisions).is_none(),
@@ -4211,7 +4349,7 @@ mod tests {
             9,
             14,
         );
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             fail_reason(&decisions).is_none(),
@@ -4289,7 +4427,7 @@ mod tests {
             8,
             13,
         );
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             fail_reason(&decisions).is_none(),
@@ -4374,7 +4512,7 @@ mod tests {
             0,
             3,
         );
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             fail_reason(&decisions).is_none(),
@@ -4420,7 +4558,7 @@ mod tests {
 
         let executor = make_executor(registry, WorkerOptions::default());
         let task = decision_task("exempt-wf", "r1", "NoActivityWf", events, 3, 7);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             fail_reason(&decisions).is_none(),
@@ -4478,7 +4616,7 @@ mod tests {
 
         let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("rename-wf", "r1", "RenamedWf", events, 3, 7);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
         let reason = fail_reason(&decisions)
@@ -4513,7 +4651,7 @@ mod tests {
 
         let executor = make_executor(registry, fail_workflow_options());
         let task = decision_task("rename-wf2", "r1", "RenamedWf", events, 3, 8);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
         let reason = fail_reason(&decisions)
@@ -4547,7 +4685,7 @@ mod tests {
 
         let executor = make_executor(registry, WorkerOptions::default());
         let task = decision_task("inflight-wf", "r1", "TestWorkflow", events, 3, 7);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             decisions.is_empty(),
@@ -4583,7 +4721,7 @@ mod tests {
         )]));
 
         let executor = make_executor(registry, WorkerOptions::default());
-        let (decisions, query_results) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, query_results, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             decisions.is_empty(),
@@ -4620,7 +4758,7 @@ mod tests {
             decision_started(3, t1),
         ];
         let task1 = decision_task("done-wf", "r1", "TestWorkflow", task1_events, 0, 3);
-        let (decisions1, _) = executor.execute_decision_task(task1).await.unwrap();
+        let (decisions1, _, _) = executor.execute_decision_task(task1).await.unwrap();
         assert!(
             decisions1
                 .iter()
@@ -4630,7 +4768,7 @@ mod tests {
         );
 
         let task2 = decision_task("done-wf", "r1", "TestWorkflow", task2_events.clone(), 3, 8);
-        let (decisions2, _) = executor.execute_decision_task(task2).await.unwrap();
+        let (decisions2, _, _) = executor.execute_decision_task(task2).await.unwrap();
         assert_eq!(
             complete_result(&decisions2),
             Some(vec![1, 2, 3]),
@@ -4642,7 +4780,7 @@ mod tests {
         // history; the consume-side claim must cover the completed activity.
         let executor2 = make_executor(registry, WorkerOptions::default());
         let task2_again = decision_task("done-wf", "r1", "TestWorkflow", task2_events, 3, 8);
-        let (decisions3, _) = executor2.execute_decision_task(task2_again).await.unwrap();
+        let (decisions3, _, _) = executor2.execute_decision_task(task2_again).await.unwrap();
         assert_eq!(
             complete_result(&decisions3),
             Some(vec![1, 2, 3]),
@@ -4992,7 +5130,7 @@ mod tests {
             run_id: "r1".to_string(),
         };
         let task = decision_task("done-wf", "r1", "NoActivityWf", events, 0, 3);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             decisions.iter().any(is_terminal_workflow_decision),
@@ -5025,7 +5163,7 @@ mod tests {
             run_id: "r1".to_string(),
         };
         let task = decision_task("sleep-wf", "r1", "TwoTimeReads", events, 0, 3);
-        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
         assert!(
             !decisions.iter().any(is_terminal_workflow_decision),
@@ -5080,7 +5218,7 @@ mod tests {
 
         let executor = make_executor_with_cache(registry, fail_workflow_options(), cache.clone());
         let task = decision_task("fail-wf", "r1", "DivergentWf", divergent_events(), 3, 7);
-        let (decisions, _) = executor
+        let (decisions, _, _) = executor
             .execute_decision_task(task)
             .await
             .expect("FailWorkflow must complete the decision task with a fail decision");
@@ -5257,7 +5395,7 @@ mod tests {
         let task = decision_task("normal-wf", "r1", "TestWorkflow", events, 0, 3);
 
         let started = std::time::Instant::now();
-        let (decisions, _) = executor
+        let (decisions, _, _) = executor
             .execute_decision_task(task)
             .await
             .expect("a normally-blocking workflow must not be flagged as deadlocked");

@@ -460,7 +460,7 @@ impl WorkflowContext {
         let local_activity_results = self.local_activity_results.clone();
         let sink = self.command_sink.clone();
         async move {
-            // Check if replay mode - return cached result if available
+            // During replay, resolve from the recorded marker when one exists.
             if clock.is_replay() {
                 let marker_data = {
                     let cache = local_activity_results.lock().unwrap();
@@ -473,11 +473,13 @@ impl WorkflowContext {
                     clock.advance_time(marker_data.replay_time.timestamp_nanos_opt().unwrap_or(0));
                     return crate::local_activity::marker_data_to_result(marker_data);
                 }
-                // If not in cache during replay, this is a non-determinism error
-                return Err(WorkflowError::message(format!(
-                    "Local activity {} not found during replay - non-deterministic workflow code",
-                    activity_id
-                )));
+                // No recorded marker for this local activity yet. Unlike side
+                // effects, a missing local-activity marker is NOT non-determinism:
+                // it happens when the activity was still running as the previous
+                // decision task heartbeated (issue #56) — its marker has not been
+                // written to history. Fall through to schedule it, matching Go,
+                // which re-attaches the in-flight execution (laResultCh) or re-runs
+                // the activity rather than failing the workflow.
             }
 
             // Execution mode - schedule local activity

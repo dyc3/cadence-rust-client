@@ -185,7 +185,7 @@ impl WorkflowReplayer {
 
         match executor.execute_decision_task(task).await {
             Err(e) => report(Err(ReplayError::ExecutionFailed(e))),
-            Ok((decisions, _)) => {
+            Ok((decisions, _, _)) => {
                 let ctx = ReplayContext {
                     workflow_type: workflow_type.clone(),
                     workflow_id: workflow_id.clone(),

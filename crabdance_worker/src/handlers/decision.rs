@@ -85,7 +85,14 @@ fn build_completed_request(
     binary_checksum: String,
     query_results: HashMap<String, WorkflowQueryResult>,
     sticky: Option<&StickyConfig>,
+    force_create_new_decision_task: bool,
 ) -> RespondDecisionTaskCompletedRequest {
+    // When the worker is force-completing this task to heartbeat while local
+    // activities are still running (Go's `forceCreateNewDecisionTask`), it needs
+    // the follow-up decision task returned so it can continue the execution —
+    // even without sticky execution. Request the inline task whenever sticky is
+    // enabled OR we are heartbeating.
+    let return_new_decision_task = sticky.is_some() || force_create_new_decision_task;
     RespondDecisionTaskCompletedRequest {
         task_token,
         decisions,
@@ -93,9 +100,9 @@ fn build_completed_request(
         execution_context: None,
         binary_checksum,
         query_results: Some(query_results),
-        force_create_new_decision_task: false,
+        force_create_new_decision_task,
         sticky_attributes: sticky.map(StickyConfig::to_attributes),
-        return_new_decision_task: sticky.is_some(),
+        return_new_decision_task,
         complete_execution_signal_decision_task: false,
     }
 }
@@ -190,11 +197,11 @@ impl DecisionTaskHandler {
             let execution_result = self.execute_with_panic_guard(task.clone()).await;
 
             match execution_result {
-                Ok((decisions, query_results)) => {
+                Ok((decisions, query_results, force_create_new_decision_task)) => {
                     // Respond with decisions
                     info!(
                         decision_count = decisions.len(),
-                        "responding with decisions"
+                        force_create_new_decision_task, "responding with decisions"
                     );
                     let response = self
                         .service
@@ -205,6 +212,7 @@ impl DecisionTaskHandler {
                             self.binary_checksum.clone(),
                             query_results,
                             self.sticky.as_ref(),
+                            force_create_new_decision_task,
                         ))
                         .await;
 
@@ -351,6 +359,7 @@ impl DecisionTaskHandler {
         (
             Vec<crabdance_proto::shared::Decision>,
             HashMap<String, WorkflowQueryResult>,
+            bool,
         ),
         CadenceError,
     > {
@@ -393,6 +402,7 @@ mod tests {
             "abc123checksum".to_string(),
             HashMap::new(),
             None,
+            false,
         );
         assert_eq!(req.binary_checksum, "abc123checksum");
         assert_eq!(req.identity, "worker-identity");
@@ -411,6 +421,7 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             Some(&sticky),
+            false,
         );
         let attrs = req
             .sticky_attributes
@@ -439,6 +450,7 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             None,
+            false,
         );
         assert!(req.sticky_attributes.is_none());
     }
@@ -458,6 +470,7 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             Some(&sticky),
+            false,
         );
         assert!(req.return_new_decision_task);
     }
@@ -471,8 +484,30 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             None,
+            false,
         );
         assert!(!req.return_new_decision_task);
+    }
+
+    #[test]
+    fn test_force_create_new_decision_task_propagates_and_requests_inline_task() {
+        // A decision-task heartbeat (local activities still running) sets
+        // `force_create_new_decision_task` and asks the server to return the
+        // follow-up task inline so the worker can continue — even without sticky.
+        let req = build_completed_request(
+            vec![1],
+            Vec::new(),
+            "id".to_string(),
+            "cs".to_string(),
+            HashMap::new(),
+            None,
+            true,
+        );
+        assert!(req.force_create_new_decision_task);
+        assert!(
+            req.return_new_decision_task,
+            "heartbeat must request the follow-up decision task inline"
+        );
     }
 
     #[test]

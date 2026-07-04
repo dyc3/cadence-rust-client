@@ -164,7 +164,7 @@ async fn test_signal_handling() {
     };
 
     // 5. Execute
-    let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+    let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
     // 6. Verify result
     // Should contain CompleteWorkflowExecution decision
@@ -262,7 +262,7 @@ async fn test_query_handling() {
     };
 
     // 6. Execute
-    let (_, query_results) = executor.execute_decision_task(task).await.unwrap();
+    let (_, query_results, _) = executor.execute_decision_task(task).await.unwrap();
 
     // 7. Verify Query Result
     assert!(query_results.contains_key("q1"));
