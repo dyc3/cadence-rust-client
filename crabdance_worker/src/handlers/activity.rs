@@ -98,6 +98,14 @@ fn activity_failure_reason(err: &ActivityError) -> (String, Option<Vec<u8>>) {
     (reason, details)
 }
 
+/// Initial backoff between session-heartbeat retries within one tick (Go's
+/// `backoff.NewExponentialRetryPolicy(time.Second)` in `sessionCreationActivity`).
+const SESSION_HEARTBEAT_RETRY_INITIAL: Duration = Duration::from_secs(1);
+
+/// Cap on the session-heartbeat retry backoff within one tick (Go's
+/// `SetMaximumInterval(time.Second * 2)`).
+const SESSION_HEARTBEAT_RETRY_MAX: Duration = Duration::from_secs(2);
+
 /// Resolve when the worker-stop signal fires (or its sender is gone, which also
 /// means the worker is going away); never resolves when no stop channel is
 /// configured. Used by the long-running session-creation activity to wind down
@@ -219,8 +227,16 @@ impl ActivityTaskHandler {
                     input: Some(payload),
                     identity: self.identity.clone(),
                     // Deduplicate per creation attempt, not per session, so a
-                    // retried creation activity's signal is not swallowed.
-                    request_id: format!("session-creation-{session_id}-{}", task.attempt),
+                    // retried creation activity's signal is not swallowed. The
+                    // server persists this id as a UUID (a non-UUID string makes
+                    // history's UpdateWorkflowExecution fail until the RPC
+                    // deadline expires), so derive a *deterministic* v5 UUID
+                    // from the session id + attempt.
+                    request_id: uuid::Uuid::new_v5(
+                        &uuid::Uuid::NAMESPACE_OID,
+                        format!("session-creation-{session_id}-{}", task.attempt).as_bytes(),
+                    )
+                    .to_string(),
                     control: None,
                 })
                 .await
@@ -270,7 +286,7 @@ impl ActivityTaskHandler {
             WorkerStopping,
         }
 
-        let outcome = loop {
+        let outcome = 'ticks: loop {
             tokio::select! {
                 changed = done.changed() => match changed {
                     Ok(()) => {
@@ -281,27 +297,51 @@ impl ActivityTaskHandler {
                     Err(_) => break SessionCreationOutcome::Superseded,
                 },
                 _ = ticker.tick() => {
-                    match self
-                        .service
-                        .record_activity_task_heartbeat(RecordActivityTaskHeartbeatRequest {
-                            task_token: task.task_token.clone(),
-                            details: None,
-                            identity: self.identity.clone(),
-                        })
-                        .await
-                    {
-                        Ok(response) if response.cancel_requested => {
-                            break SessionCreationOutcome::Cancelled;
+                    // Retry transient failures with short exponential backoff
+                    // *within* the tick (Go's `backoff.Retry` in the heartbeat
+                    // op), bounded by the heartbeat interval — so a single
+                    // transient transport error is not the session's only shot
+                    // at heartbeating, while a persistent outage still surfaces
+                    // to the server as missed heartbeats. Non-retryable errors
+                    // (the task is gone server-side) exit immediately.
+                    let tick_started = tokio::time::Instant::now();
+                    let mut backoff = SESSION_HEARTBEAT_RETRY_INITIAL;
+                    loop {
+                        match self
+                            .service
+                            .record_activity_task_heartbeat(RecordActivityTaskHeartbeatRequest {
+                                task_token: task.task_token.clone(),
+                                details: None,
+                                identity: self.identity.clone(),
+                            })
+                            .await
+                        {
+                            Ok(response) if response.cancel_requested => {
+                                break 'ticks SessionCreationOutcome::Cancelled;
+                            }
+                            Ok(_) => break,
+                            // Transient failure with retry budget left in this
+                            // tick: back off and try again.
+                            Err(e) if e.is_retryable()
+                                && tick_started.elapsed() + backoff < interval =>
+                            {
+                                warn!(session_id = %session_id, error = %e,
+                                      "session heartbeat failed (transient), retrying");
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(SESSION_HEARTBEAT_RETRY_MAX);
+                            }
+                            // Transient failure, retry budget exhausted: keep the
+                            // session alive and try again on the next tick.
+                            Err(e) if e.is_retryable() => {
+                                warn!(session_id = %session_id, error = %e,
+                                      "session heartbeat failed (transient)");
+                                break;
+                            }
+                            // Non-retryable: the activity is gone server-side.
+                            Err(e) => {
+                                break 'ticks SessionCreationOutcome::Lost(CadenceError::from(e));
+                            }
                         }
-                        Ok(_) => {}
-                        // Transient failures: keep the session alive and retry on
-                        // the next tick (Go retries with backoff inside the tick).
-                        Err(e) if e.is_retryable() => {
-                            warn!(session_id = %session_id, error = %e,
-                                  "session heartbeat failed (transient)");
-                        }
-                        // Non-retryable: the activity is gone server-side.
-                        Err(e) => break SessionCreationOutcome::Lost(CadenceError::from(e)),
                     }
                 }
                 _ = await_worker_stop(&mut worker_stop) => {
@@ -940,6 +980,9 @@ mod tests {
         /// When set, heartbeats fail non-retryably (entity-not-exists), as after
         /// the server already timed the task out.
         heartbeat_not_found: AtomicBool,
+        /// Number of leading heartbeat attempts to fail with a *retryable*
+        /// transport error (a transient timeout) before succeeding.
+        heartbeat_transient_failures: std::sync::atomic::AtomicUsize,
         heartbeat_count: std::sync::atomic::AtomicUsize,
     }
 
@@ -1026,6 +1069,13 @@ mod tests {
                         message: "activity task not found".to_string(),
                     },
                 ));
+            }
+            if self
+                .heartbeat_transient_failures
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(TransportError::Timeout(Duration::from_secs(1)));
             }
             Ok(RecordActivityTaskHeartbeatResponse {
                 cancel_requested: self.heartbeat_cancel.load(Ordering::Relaxed),
@@ -1491,6 +1541,16 @@ mod tests {
         let signal = service.recorded_signals().remove(0);
         assert_eq!(signal.signal_name, "sess-1");
         assert_eq!(signal.domain, "test-domain");
+        // The server persists the request id as a UUID; a non-UUID string makes
+        // history's UpdateWorkflowExecution fail until the RPC deadline expires.
+        // It must also be deterministic per (session, attempt) for dedup.
+        let request_uuid = uuid::Uuid::parse_str(&signal.request_id)
+            .expect("request id must be a wire-valid UUID");
+        assert_eq!(
+            request_uuid,
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"session-creation-sess-1-0"),
+            "request id is the deterministic v5 UUID of session id + attempt"
+        );
         let response: crabdance_workflow::session::SessionCreationResponse =
             serde_json::from_slice(&signal.input.expect("signal carries the response")).unwrap();
         assert_eq!(response.tasklist, env.resource_tasklist);
@@ -1622,6 +1682,55 @@ mod tests {
             Some(RecordedResponse::Failed { .. })
         ));
         assert_eq!(env.available_tokens(), 1, "token rolled back");
+    }
+
+    /// Transient heartbeat failures are retried with short backoff *within* the
+    /// tick (Go's `backoff.Retry` inside `sessionCreationActivity`), bounded by
+    /// the heartbeat interval — a single transient transport error is neither
+    /// heartbeat loss nor the tick's only shot. Uses a paused clock: with a 9s
+    /// heartbeat timeout the interval is 3s, so in-tick retries (1s, then capped
+    /// 2s backoff) are observable in virtual time.
+    ///
+    /// Timeline: tick@3s → attempt 1 fails, retry@4s fails (budget for another
+    /// retry exhausted: 1s elapsed + 2s backoff ≥ 3s interval → wait for the
+    /// next tick); tick@6s → attempt 3 fails, retry@7s succeeds and observes the
+    /// cancel request. Without in-tick retry the fourth attempt would land on
+    /// the fourth tick at 12s.
+    #[tokio::test(start_paused = true)]
+    async fn session_creation_heartbeat_transient_error_retries_within_tick() {
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        service
+            .heartbeat_transient_failures
+            .store(3, Ordering::Relaxed);
+        service.heartbeat_cancel.store(true, Ordering::Relaxed);
+        let env = crate::session::SessionEnvironment::new("res-1", 1);
+        let handler = session_handler(service.clone(), env.clone());
+
+        let mut task = session_creation_task(b"tok-sess-retry", "sess-7");
+        task.heartbeat_timeout_seconds = Some(9); // heartbeat interval: 3s
+
+        let virtual_start = tokio::time::Instant::now();
+        let result = handler.handle(task).await;
+        let virtual_elapsed = virtual_start.elapsed();
+
+        // The successful retry observed the cancel request: transient failures
+        // never surfaced as heartbeat loss or failed the session.
+        assert!(matches!(result, Err(CadenceError::Canceled(_))));
+        assert_eq!(
+            service.recorded(),
+            Some(RecordedResponse::Canceled { details: None })
+        );
+        assert_eq!(
+            service.heartbeats(),
+            4,
+            "two ticks, each with one in-tick retry"
+        );
+        assert!(
+            virtual_elapsed < Duration::from_secs(9),
+            "the retried attempts must run inside the ticks (got {virtual_elapsed:?}); \
+             without in-tick retry the fourth attempt lands at 12s"
+        );
+        assert_eq!(env.available_tokens(), 1, "token reclaimed on cancellation");
     }
 
     /// The worker-stop signal winds the long-running creation activity down

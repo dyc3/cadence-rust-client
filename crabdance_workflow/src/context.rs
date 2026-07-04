@@ -10,7 +10,7 @@ use crate::commands::{
 use crate::local_activity::LocalActivityMarkerData;
 use crabdance_core::{
     ActivityOptions, ChildWorkflowOptions, DataConverter, DataConverterExt, JsonDataConverter,
-    PropagationContext, RetryPolicy, WorkflowInfo,
+    PropagationContext, RetryPolicy, WorkflowInfo, QUERY_TYPE_OPEN_SESSIONS,
 };
 use futures::future::poll_fn;
 use serde::Serialize;
@@ -149,12 +149,37 @@ impl ReplayState {
     }
 }
 
+/// Out-of-band view of a scheduled activity's outcome, used by observers that
+/// *probe* rather than await — [`crate::session::SessionInfo::state`] watching
+/// the long-running session-creation activity for worker death. Unlike a
+/// genuine await (whose observation point is fixed by where the code blocks),
+/// a probe proceeds when there is no outcome, so the sink must gate visibility
+/// by the workflow's deterministic clock: an outcome only becomes `Ready` once
+/// virtual time reaches the history position where it was recorded, keeping
+/// re-executions identical to the original.
+#[derive(Debug)]
+pub enum ActivityWatchState {
+    /// This sink cannot observe activity outcomes out-of-band (in-memory
+    /// driver / test sinks); the caller should fall back to its own mechanism.
+    Unsupported,
+    /// No outcome is visible yet at the workflow's current virtual time.
+    Pending,
+    /// The activity resolved and virtual time has reached its outcome.
+    Ready(Result<Vec<u8>, DefaultWorkflowError>),
+}
+
 /// Trait for handling workflow commands (implemented by worker)
 pub trait CommandSink: Send + Sync {
     fn submit(
         &self,
         command: WorkflowCommand,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>;
+
+    /// Observe a scheduled activity's outcome out-of-band (see
+    /// [`ActivityWatchState`]). The default sink cannot.
+    fn watch_activity(&self, _activity_id: &str) -> ActivityWatchState {
+        ActivityWatchState::Unsupported
+    }
 
     /// Submit a fire-and-forget command synchronously and in order, without yielding
     /// to the async runtime.
@@ -221,6 +246,11 @@ pub struct WorkflowContext {
     // The most recently created session (see the `session` module), exposed via
     // `get_session_info`.
     current_session: Arc<Mutex<Option<crate::session::SessionInfo>>>,
+    // Every session created in this workflow and not yet completed/failed, keyed
+    // by session id (Go's `openSessions` map on the workflow environment,
+    // maintained by `AddSession`/`RemoveSession`). Served by the built-in
+    // `__open_sessions` query registered in `with_replay_state`.
+    open_sessions: Arc<Mutex<HashMap<String, crate::session::SessionInfo>>>,
     // History size accounting for the current decision task (set by the worker).
     history_count: Arc<AtomicU64>,
     total_history_bytes: Arc<AtomicU64>,
@@ -273,13 +303,43 @@ impl WorkflowContext {
     ) -> Self {
         let search_attributes = seed_search_attributes(&workflow_info);
 
+        // The open-sessions registry and its built-in `__open_sessions` query
+        // handler (Go answers this query type from the workflow environment's
+        // `openSessions` map before consulting user handlers). The handler
+        // prunes sessions that are no longer open — observing a session's state
+        // also polls its retained creation future, so a session whose worker
+        // died since the last decision shows up failed and is dropped, matching
+        // Go's `RemoveSession` in the creation-future watcher.
+        let open_sessions: Arc<Mutex<HashMap<String, crate::session::SessionInfo>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let query_handlers: Arc<Mutex<HashMap<String, QueryHandler>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        {
+            let open_sessions = open_sessions.clone();
+            query_handlers.lock().unwrap().insert(
+                QUERY_TYPE_OPEN_SESSIONS.to_string(),
+                Box::new(move |_args| {
+                    let mut sessions = open_sessions.lock().unwrap();
+                    sessions.retain(|_, s| s.state() == crate::session::SessionState::Open);
+                    let mut infos: Vec<crate::session::OpenSessionInfo> = sessions
+                        .values()
+                        .map(crate::session::OpenSessionInfo::from)
+                        .collect();
+                    // Stable output: Go iterates a map (unordered); sort here so
+                    // repeated queries answer identically.
+                    infos.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                    serde_json::to_vec(&infos).map_err(|e| format!("encode open sessions: {e}"))
+                }),
+            );
+        }
+
         Self {
             workflow_info,
             command_sink: sink,
             sequence: Arc::new(AtomicU64::new(0)),
             signals: Arc::new(Mutex::new(state.signals)),
             signal_wakers: Arc::new(Mutex::new(HashMap::new())),
-            query_handlers: Arc::new(Mutex::new(HashMap::new())),
+            query_handlers,
             cancelled: Arc::new(AtomicBool::new(state.cancel_requested)),
             side_effect_results: Arc::new(Mutex::new(state.side_effect_results)),
             mutable_side_effects: Arc::new(Mutex::new(state.mutable_side_effects)),
@@ -290,6 +350,7 @@ impl WorkflowContext {
             last_completion_result: Arc::new(Mutex::new(None)),
             propagation_context: Arc::new(Mutex::new(PropagationContext::new())),
             current_session: Arc::new(Mutex::new(None)),
+            open_sessions,
             history_count: Arc::new(AtomicU64::new(0)),
             total_history_bytes: Arc::new(AtomicU64::new(0)),
             local_activity_results: state.local_activity_results,
@@ -1244,6 +1305,22 @@ impl WorkflowContext {
         *self.current_session.lock().unwrap() = session;
     }
 
+    /// Register a newly-established session in the open-sessions registry served
+    /// by the built-in `__open_sessions` query (Go's `AddSession`).
+    fn add_open_session(&self, session: &crate::session::SessionInfo) {
+        self.open_sessions
+            .lock()
+            .unwrap()
+            .insert(session.session_id.clone(), session.clone());
+    }
+
+    /// Drop a session from the open-sessions registry (Go's `RemoveSession`).
+    /// Failed sessions are additionally pruned lazily by the query handler,
+    /// which observes their state transition.
+    fn remove_open_session(&self, session_id: &str) {
+        self.open_sessions.lock().unwrap().remove(session_id);
+    }
+
     /// Create a session: schedule the internal creation activity on the creation task
     /// list, await the worker's signal carrying the resource-specific task list, and
     /// return the [`SessionInfo`](crate::session::SessionInfo). Activities run with
@@ -1303,6 +1380,13 @@ impl WorkflowContext {
             schedule_to_start_timeout: options.creation_timeout,
             start_to_close_timeout: options.execution_timeout,
             heartbeat_timeout: options.heartbeat_timeout,
+            // A full session worker fails creation with "too many outstanding
+            // sessions"; the server retries it with backoff bounded by the
+            // creation timeout instead of failing the session immediately
+            // (Go's `createSession` retry policy).
+            retry_policy: Some(crate::session::session_creation_retry_policy(
+                options.creation_timeout,
+            )),
             ..Default::default()
         };
 
@@ -1312,22 +1396,32 @@ impl WorkflowContext {
         // activity's own future — signal first, deterministically — mirroring Go's
         // selector over `tasklistChan` and the creation future:
         //   - signal received → the session is established; keep watching the
-        //     still-pending future for a later failure (worker death);
+        //     creation activity for a later failure (worker death);
         //   - future fails first → session creation failed;
         //   - future succeeds first with a decodable response → a *short-running*
         //     creation activity that returned the response as its result (the
         //     in-memory test environment, like Go's
         //     `sessionCreationActivityForTest`).
-        let creation_future: crate::session::CreationFuture = Box::pin(self.execute_activity(
-            crate::session::SESSION_CREATION_ACTIVITY,
-            Some(session_id.clone().into_bytes()),
-            creation_options,
-        ));
+        //
+        // The command is built by hand (rather than through `execute_activity`)
+        // so the activity id is known: after establishment the still-running
+        // activity is watched *out-of-band* through the sink's replay-gated
+        // `watch_activity` seam, keyed by that id.
+        let creation_activity_id = self.next_id();
+        let creation_command = WorkflowCommand::ScheduleActivity(ScheduleActivityCommand {
+            activity_id: creation_activity_id.clone(),
+            activity_type: crate::session::SESSION_CREATION_ACTIVITY.to_string(),
+            args: Some(session_id.clone().into_bytes()),
+            options: creation_options,
+        });
+        let creation_sink = self.command_sink.clone();
+        let creation_future: crate::session::CreationFuture =
+            Box::pin(async move { creation_sink.submit(creation_command).await });
         let response_future = Box::pin(async move { response_channel.recv().await });
 
         use futures::future::Either;
         match futures::future::select(response_future, creation_future).await {
-            Either::Left((Some(payload), creation_future)) => {
+            Either::Left((Some(payload), _creation_future)) => {
                 let response: crate::session::SessionCreationResponse =
                     serde_json::from_slice(&payload).map_err(|e| {
                         WorkflowError::message(format!("invalid session response: {e}"))
@@ -1338,11 +1432,16 @@ impl WorkflowContext {
                     response.resource_id,
                     response.tasklist,
                 );
-                // Keep the pending creation future: it failing later with a
-                // non-cancellation error (heartbeat timeout on worker death) marks
-                // the session failed (Go's creation-future watcher).
-                info.attach_creation_future(creation_future);
+                // Watch the still-running creation activity out-of-band: it
+                // failing later with a non-cancellation error (heartbeat timeout
+                // on worker death) marks the session failed (Go's
+                // creation-future watcher). The watch goes through the sink's
+                // clock-gated `watch_activity` — not the raw future, whose poll
+                // would consume the recorded result at re-execution-dependent
+                // points and diverge on replay.
+                info.attach_creation_watch(self.command_sink.clone(), creation_activity_id);
                 self.set_current_session(Some(info.clone()));
+                self.add_open_session(&info);
                 Ok(info)
             }
             Either::Left((None, _)) => Err(WorkflowError::message(
@@ -1362,6 +1461,7 @@ impl WorkflowContext {
                     response.tasklist,
                 );
                 self.set_current_session(Some(info.clone()));
+                self.add_open_session(&info);
                 Ok(info)
             }
             Either::Right((Err(e), _)) => Err(e),
@@ -1435,6 +1535,8 @@ impl WorkflowContext {
                 // worker completes it on its own once it observes the completion.
                 session.mark_closed();
                 ctx.set_current_session(None);
+                // Go's `RemoveSession` at the end of `completeSession`.
+                ctx.remove_open_session(&session.session_id);
             }
         }
     }

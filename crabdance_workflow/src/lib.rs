@@ -29,9 +29,10 @@ pub use future::*;
 pub use local_activity::*;
 pub use replay_clock::ReplayClock;
 pub use session::{
-    is_session_failed_error, resource_specific_tasklist, session_creation_tasklist,
-    session_failed_error, SessionFailedError, SessionInfo, SessionOptions, SessionState,
-    SESSION_COMPLETION_ACTIVITY, SESSION_CREATION_ACTIVITY,
+    is_session_failed_error, resource_specific_tasklist, session_creation_retry_policy,
+    session_creation_tasklist, session_failed_error, OpenSessionInfo, SessionFailedError,
+    SessionInfo, SessionOptions, SessionState, SESSION_COMPLETION_ACTIVITY,
+    SESSION_CREATION_ACTIVITY,
 };
 pub use side_effect_serialization::*;
 pub use state_machine::*;

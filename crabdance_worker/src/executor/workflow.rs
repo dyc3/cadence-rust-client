@@ -24,7 +24,7 @@ use crabdance_proto::{QueryResultType, WorkflowQueryResult};
 use crabdance_workflow::commands::{
     ContinueAsNewWorkflowCommand, StartChildWorkflowCommand, WorkflowCommand,
 };
-use crabdance_workflow::context::{CommandSink, WorkflowContext};
+use crabdance_workflow::context::{ActivityWatchState, CommandSink, WorkflowContext};
 use crabdance_workflow::dispatcher::{WorkflowDispatcher, WorkflowTask};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -437,6 +437,26 @@ fn build_continue_as_new_attrs(
 }
 
 impl CommandSink for ReplayCommandSink {
+    /// Out-of-band, clock-gated view of an activity's recorded outcome, used by
+    /// `SessionInfo::state()` to watch the long-running session-creation
+    /// activity for worker death. The outcome only becomes `Ready` once the
+    /// workflow's deterministic clock has reached the history boundary where it
+    /// was observed, so a re-execution's probe sees it at the same virtual time
+    /// as the original run (see `consume_activity_result_if_reached`).
+    fn watch_activity(&self, activity_id: &str) -> ActivityWatchState {
+        let engine = self.engine.lock().unwrap();
+        match engine.consume_activity_result_if_reached(activity_id) {
+            Some(Ok(data)) => ActivityWatchState::Ready(Ok(data)),
+            Some(Err(crate::registry::ActivityError::Cancelled { details })) => {
+                ActivityWatchState::Ready(Err(WorkflowError::Cancelled { details }))
+            }
+            Some(Err(e)) => ActivityWatchState::Ready(Err(WorkflowError::ActivityFailed(
+                activity_error_to_failure_info(&e),
+            ))),
+            None => ActivityWatchState::Pending,
+        }
+    }
+
     fn submit(
         &self,
         command: WorkflowCommand,
@@ -564,10 +584,41 @@ impl CommandSink for ReplayCommandSink {
                     };
 
                     if !added {
-                        // Decision already exists (pre-created during replay)
-                        // Activity is in progress, block until completed
+                        // Decision already exists (pre-created during replay or
+                        // claimed above). Block, but re-check the recorded result
+                        // on every poll rather than parking forever: a future
+                        // whose first poll lands *before* its completion event is
+                        // folded — the retained session-creation future probed by
+                        // `SessionInfo::state()` — must still observe the result
+                        // once the engine folds the event (issue #150; a plain
+                        // `pending()` here latched such futures unresolved even
+                        // after an `ActivityTaskTimedOut` landed in history).
                         debug!(activity_id = %cmd.activity_id, "activity already scheduled, blocking until completion");
-                        return std::future::pending().await;
+                        let engine = engine.clone();
+                        let activity_id = cmd.activity_id.clone();
+                        return futures::future::poll_fn(move |_cx| {
+                            let engine_lock = engine.lock().unwrap();
+                            // Clock-gated: the result only becomes visible once
+                            // execution has reached the boundary where it was
+                            // observed, so an out-of-band probe cannot see it
+                            // earlier in virtual time than the original
+                            // execution did (which would diverge on replay).
+                            match engine_lock.consume_activity_result_if_reached(&activity_id) {
+                                Some(Ok(data)) => std::task::Poll::Ready(Ok(data)),
+                                Some(Err(crate::registry::ActivityError::Cancelled {
+                                    details,
+                                })) => std::task::Poll::Ready(Err(WorkflowError::Cancelled {
+                                    details,
+                                })),
+                                Some(Err(e)) => {
+                                    std::task::Poll::Ready(Err(WorkflowError::ActivityFailed(
+                                        activity_error_to_failure_info(&e),
+                                    )))
+                                }
+                                None => std::task::Poll::Pending,
+                            }
+                        })
+                        .await;
                     }
 
                     // New activity, will be included in pending decisions
