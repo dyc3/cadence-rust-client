@@ -2006,16 +2006,13 @@ impl WorkflowExecutor {
             workflow_info,
         };
 
-        let last_event_id = {
-            let _engine = engine_arc.lock().unwrap();
-            // engine.last_event_id? We don't have that in ReplayEngine yet.
-            // Use last event from history?
-            if let Some(last) = events.last() {
-                last.event_id
-            } else {
-                0
-            }
-        };
+        // Stamp the cached entry with the boundary the next sticky decision task
+        // resumes after: the id of the last `DecisionTaskStarted` this engine
+        // actually folded (Go's `previousStartedEventID`), not `events.last()`.
+        // The two coincide for a normal task whose history ends at its started
+        // event, but a batch carrying events past the started decision (e.g.
+        // buffered signals) must not advance the boundary past it.
+        let last_event_id = engine_arc.lock().unwrap().last_decision_started_event_id();
 
         let cached = CachedWorkflow {
             execution: Arc::new(Mutex::new(execution)),
