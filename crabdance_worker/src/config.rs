@@ -7,7 +7,6 @@
 //! `worker::set_binary_checksum`); this module owns the backing state and the
 //! resolution logic.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use md5::{Digest, Md5};
@@ -16,23 +15,22 @@ use md5::{Digest, Md5};
 /// `defaultStickyCacheSize`).
 pub const DEFAULT_STICKY_CACHE_SIZE: usize = 10_000;
 
-/// `0` is the "unset" sentinel: no process-wide override has been installed, so
-/// each worker uses its own `WorkerOptions::max_cached_workflows`.
-static STICKY_CACHE_SIZE: AtomicUsize = AtomicUsize::new(0);
+fn sticky_cache_size_cell() -> &'static Mutex<Option<usize>> {
+    static CELL: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
 
 /// Install a process-wide sticky workflow cache size. Consumed by workers started
 /// afterwards (see [`sticky_workflow_cache_size`]); already-running workers keep
-/// the cache they built. Mirrors Go's `SetStickyWorkflowCacheSize`.
+/// the cache they built. An explicit `0` is preserved (it disables caching) and
+/// is distinct from "never set". Mirrors Go's `SetStickyWorkflowCacheSize`.
 pub fn set_sticky_workflow_cache_size(cache_size: usize) {
-    STICKY_CACHE_SIZE.store(cache_size, Ordering::SeqCst);
+    *sticky_cache_size_cell().lock().unwrap() = Some(cache_size);
 }
 
 /// The process-wide sticky cache size, or `None` when no override was installed.
 pub fn sticky_workflow_cache_size() -> Option<usize> {
-    match STICKY_CACHE_SIZE.load(Ordering::SeqCst) {
-        0 => None,
-        n => Some(n),
-    }
+    *sticky_cache_size_cell().lock().unwrap()
 }
 
 fn binary_checksum_override_cell() -> &'static Mutex<Option<String>> {
@@ -79,14 +77,25 @@ fn compute_binary_checksum() -> std::io::Result<String> {
 mod tests {
     use super::*;
 
+    fn clear_sticky_workflow_cache_size_for_tests() {
+        *sticky_cache_size_cell().lock().unwrap() = None;
+    }
+
+    fn clear_binary_checksum_override_for_tests() {
+        *binary_checksum_override_cell().lock().unwrap() = None;
+    }
+
     #[test]
     fn test_set_sticky_cache_size_is_readable() {
-        // Sentinel default is "unset".
+        clear_sticky_workflow_cache_size_for_tests();
         assert_eq!(sticky_workflow_cache_size(), None);
         set_sticky_workflow_cache_size(42);
         assert_eq!(sticky_workflow_cache_size(), Some(42));
-        // Reset so we do not leak state into other tests in this binary.
+        // An explicit 0 disables caching and must survive, unlike "never set".
         set_sticky_workflow_cache_size(0);
+        assert_eq!(sticky_workflow_cache_size(), Some(0));
+        // Reset so we do not leak state into other tests in this binary.
+        clear_sticky_workflow_cache_size_for_tests();
         assert_eq!(sticky_workflow_cache_size(), None);
     }
 
@@ -100,6 +109,7 @@ mod tests {
 
     #[test]
     fn test_binary_checksum_override_takes_precedence() {
+        clear_binary_checksum_override_for_tests();
         assert_eq!(binary_checksum_override(), None);
         set_binary_checksum("my-custom-checksum");
         assert_eq!(
@@ -107,5 +117,8 @@ mod tests {
             Some("my-custom-checksum".to_string())
         );
         assert_eq!(binary_checksum(), "my-custom-checksum");
+        // Reset so we do not leak state into other tests in this binary.
+        clear_binary_checksum_override_for_tests();
+        assert_eq!(binary_checksum_override(), None);
     }
 }
