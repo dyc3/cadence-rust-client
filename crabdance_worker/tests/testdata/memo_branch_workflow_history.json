@@ -1,0 +1,120 @@
+[
+  {
+    "eventId": 1,
+    "timestamp": 1574668217480891000,
+    "eventType": "WorkflowExecutionStarted",
+    "workflowExecutionStartedEventAttributes": {
+      "workflowType": {
+        "name": "MemoBranchWorkflow"
+      },
+      "taskList": {
+        "name": "helloWorldGroup"
+      },
+      "input": "Q2FkZW5jZQ==",
+      "executionStartToCloseTimeoutSeconds": 60,
+      "taskStartToCloseTimeoutSeconds": 60,
+      "identity": "cadence-cli@localhost",
+      "attempt": 0,
+      "firstDecisionTaskBackoffSeconds": 0,
+      "memo": {
+        "fields": {
+          "branch": "dGltZXI="
+        }
+      }
+    }
+  },
+  {
+    "eventId": 2,
+    "timestamp": 1574668217480902000,
+    "eventType": "DecisionTaskScheduled",
+    "decisionTaskScheduledEventAttributes": {
+      "taskList": {
+        "name": "helloWorldGroup"
+      },
+      "startToCloseTimeoutSeconds": 60,
+      "attempt": 0
+    }
+  },
+  {
+    "eventId": 3,
+    "timestamp": 1574668217487857000,
+    "eventType": "DecisionTaskStarted",
+    "decisionTaskStartedEventAttributes": {
+      "scheduledEventId": 2,
+      "identity": "cadence-worker",
+      "requestId": "9c59b447-8e7a-4147-98d5-a3097aed993d"
+    }
+  },
+  {
+    "eventId": 4,
+    "timestamp": 1574668217494708000,
+    "eventType": "DecisionTaskCompleted",
+    "decisionTaskCompletedEventAttributes": {
+      "scheduledEventId": 2,
+      "startedEventId": 3,
+      "identity": "cadence-worker",
+      "binaryChecksum": "06e5b3f52bd27301078e9ddd8fe9df35"
+    }
+  },
+  {
+    "eventId": 5,
+    "timestamp": 1574668217494710000,
+    "eventType": "TimerStarted",
+    "timerStartedEventAttributes": {
+      "timerId": "0",
+      "startToFireTimeoutSeconds": 1,
+      "decisionTaskCompletedEventId": 4
+    }
+  },
+  {
+    "eventId": 6,
+    "timestamp": 1574668218600000000,
+    "eventType": "TimerFired",
+    "timerFiredEventAttributes": {
+      "timerId": "0",
+      "startedEventId": 5
+    }
+  },
+  {
+    "eventId": 7,
+    "timestamp": 1574668218600100000,
+    "eventType": "DecisionTaskScheduled",
+    "decisionTaskScheduledEventAttributes": {
+      "taskList": {
+        "name": "helloWorldGroup"
+      },
+      "startToCloseTimeoutSeconds": 60,
+      "attempt": 0
+    }
+  },
+  {
+    "eventId": 8,
+    "timestamp": 1574668218605000000,
+    "eventType": "DecisionTaskStarted",
+    "decisionTaskStartedEventAttributes": {
+      "scheduledEventId": 7,
+      "identity": "cadence-worker",
+      "requestId": "2b3c4d5e-8e7a-4147-98d5-a3097aed993d"
+    }
+  },
+  {
+    "eventId": 9,
+    "timestamp": 1574668218610000000,
+    "eventType": "DecisionTaskCompleted",
+    "decisionTaskCompletedEventAttributes": {
+      "scheduledEventId": 7,
+      "startedEventId": 8,
+      "identity": "cadence-worker",
+      "binaryChecksum": "06e5b3f52bd27301078e9ddd8fe9df35"
+    }
+  },
+  {
+    "eventId": 10,
+    "timestamp": 1574668218610500000,
+    "eventType": "WorkflowExecutionCompleted",
+    "workflowExecutionCompletedEventAttributes": {
+      "result": "dGltZXI=",
+      "decisionTaskCompletedEventId": 9
+    }
+  }
+]

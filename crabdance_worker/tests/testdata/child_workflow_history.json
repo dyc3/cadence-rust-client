@@ -1,0 +1,179 @@
+[
+  {
+    "eventId": 1,
+    "timestamp": 1574668217480891000,
+    "eventType": "WorkflowExecutionStarted",
+    "workflowExecutionStartedEventAttributes": {
+      "workflowType": {
+        "name": "ChildWorkflowParent"
+      },
+      "taskList": {
+        "name": "helloWorldGroup"
+      },
+      "input": "Q2FkZW5jZQ==",
+      "executionStartToCloseTimeoutSeconds": 60,
+      "taskStartToCloseTimeoutSeconds": 60,
+      "identity": "cadence-cli@localhost",
+      "attempt": 0,
+      "firstDecisionTaskBackoffSeconds": 0
+    }
+  },
+  {
+    "eventId": 2,
+    "timestamp": 1574668217480902000,
+    "eventType": "DecisionTaskScheduled",
+    "decisionTaskScheduledEventAttributes": {
+      "taskList": {
+        "name": "helloWorldGroup"
+      },
+      "startToCloseTimeoutSeconds": 60,
+      "attempt": 0
+    }
+  },
+  {
+    "eventId": 3,
+    "timestamp": 1574668217487857000,
+    "eventType": "DecisionTaskStarted",
+    "decisionTaskStartedEventAttributes": {
+      "scheduledEventId": 2,
+      "identity": "cadence-worker",
+      "requestId": "9c59b447-8e7a-4147-98d5-a3097aed993d"
+    }
+  },
+  {
+    "eventId": 4,
+    "timestamp": 1574668217494708000,
+    "eventType": "DecisionTaskCompleted",
+    "decisionTaskCompletedEventAttributes": {
+      "scheduledEventId": 2,
+      "startedEventId": 3,
+      "identity": "cadence-worker",
+      "binaryChecksum": "06e5b3f52bd27301078e9ddd8fe9df35"
+    }
+  },
+  {
+    "eventId": 5,
+    "timestamp": 1574668217494710000,
+    "eventType": "StartChildWorkflowExecutionInitiated",
+    "startChildWorkflowExecutionInitiatedEventAttributes": {
+      "domain": "test-domain",
+      "workflowId": "child-1",
+      "workflowType": {
+        "name": "ChildFlow"
+      },
+      "taskList": {
+        "name": "helloWorldGroup"
+      },
+      "decisionTaskCompletedEventId": 4
+    }
+  },
+  {
+    "eventId": 6,
+    "timestamp": 1574668217800000000,
+    "eventType": "ChildWorkflowExecutionStarted",
+    "childWorkflowExecutionStartedEventAttributes": {
+      "domain": "test-domain",
+      "initiatedEventId": 5,
+      "workflowExecution": {
+        "workflowId": "child-1",
+        "runId": "child-run-id"
+      },
+      "workflowType": {
+        "name": "ChildFlow"
+      }
+    }
+  },
+  {
+    "eventId": 7,
+    "timestamp": 1574668217800100000,
+    "eventType": "DecisionTaskScheduled",
+    "decisionTaskScheduledEventAttributes": {
+      "taskList": {
+        "name": "helloWorldGroup"
+      },
+      "startToCloseTimeoutSeconds": 60,
+      "attempt": 0
+    }
+  },
+  {
+    "eventId": 8,
+    "timestamp": 1574668217805000000,
+    "eventType": "DecisionTaskStarted",
+    "decisionTaskStartedEventAttributes": {
+      "scheduledEventId": 7,
+      "identity": "cadence-worker",
+      "requestId": "1a2b3c4d-8e7a-4147-98d5-a3097aed993d"
+    }
+  },
+  {
+    "eventId": 9,
+    "timestamp": 1574668217810000000,
+    "eventType": "DecisionTaskCompleted",
+    "decisionTaskCompletedEventAttributes": {
+      "scheduledEventId": 7,
+      "startedEventId": 8,
+      "identity": "cadence-worker",
+      "binaryChecksum": "06e5b3f52bd27301078e9ddd8fe9df35"
+    }
+  },
+  {
+    "eventId": 10,
+    "timestamp": 1574668218500000000,
+    "eventType": "ChildWorkflowExecutionCompleted",
+    "childWorkflowExecutionCompletedEventAttributes": {
+      "result": "CQk=",
+      "domain": "test-domain",
+      "workflowExecution": {
+        "workflowId": "child-1",
+        "runId": "child-run-id"
+      },
+      "workflowType": {
+        "name": "ChildFlow"
+      },
+      "initiatedEventId": 5,
+      "startedEventId": 6
+    }
+  },
+  {
+    "eventId": 11,
+    "timestamp": 1574668218500100000,
+    "eventType": "DecisionTaskScheduled",
+    "decisionTaskScheduledEventAttributes": {
+      "taskList": {
+        "name": "helloWorldGroup"
+      },
+      "startToCloseTimeoutSeconds": 60,
+      "attempt": 0
+    }
+  },
+  {
+    "eventId": 12,
+    "timestamp": 1574668218505000000,
+    "eventType": "DecisionTaskStarted",
+    "decisionTaskStartedEventAttributes": {
+      "scheduledEventId": 11,
+      "identity": "cadence-worker",
+      "requestId": "2b3c4d5e-8e7a-4147-98d5-a3097aed993d"
+    }
+  },
+  {
+    "eventId": 13,
+    "timestamp": 1574668218510000000,
+    "eventType": "DecisionTaskCompleted",
+    "decisionTaskCompletedEventAttributes": {
+      "scheduledEventId": 11,
+      "startedEventId": 12,
+      "identity": "cadence-worker",
+      "binaryChecksum": "06e5b3f52bd27301078e9ddd8fe9df35"
+    }
+  },
+  {
+    "eventId": 14,
+    "timestamp": 1574668218510500000,
+    "eventType": "WorkflowExecutionCompleted",
+    "workflowExecutionCompletedEventAttributes": {
+      "result": "CQk=",
+      "decisionTaskCompletedEventId": 13
+    }
+  }
+]
