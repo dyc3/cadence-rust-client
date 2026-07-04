@@ -1847,15 +1847,7 @@ mod activity_state_machine_tests {
             "activity-1".to_string(),
             ScheduleActivityTaskDecisionAttributes {
                 activity_id: "activity-1".to_string(),
-                activity_type: None,
-                task_list: None,
-                input: None,
-                schedule_to_close_timeout_seconds: None,
-                schedule_to_start_timeout_seconds: None,
-                start_to_close_timeout_seconds: None,
-                heartbeat_timeout_seconds: None,
-                retry_policy: None,
-                header: None,
+                ..Default::default()
             },
         )
     }
@@ -2080,22 +2072,8 @@ mod activity_state_machine_tests {
         // A sticky worker already holds the machine in DecisionSent from the
         // decision task that emitted StartChildWorkflowExecution.
         let attrs = StartChildWorkflowExecutionDecisionAttributes {
-            domain: String::new(),
             workflow_id: "child-1".to_string(),
-            workflow_type: None,
-            task_list: None,
-            input: None,
-            execution_start_to_close_timeout_seconds: None,
-            task_start_to_close_timeout_seconds: None,
-            retry_policy: None,
-            cron_schedule: None,
-            header: None,
-            memo: None,
-            search_attributes: None,
-            workflow_id_reuse_policy: None,
-            parent_close_policy: None,
-            control: None,
-            decision_task_completed_event_id: 0,
+            ..Default::default()
         };
         let mut sm = ChildWorkflowDecisionStateMachine::new("child-1".to_string(), attrs);
         sm.handle_decision_sent(); // Created -> DecisionSent

@@ -2333,14 +2333,7 @@ mod tests {
                     activity_type: Some(ActivityType {
                         name: activity_type.to_string(),
                     }),
-                    task_list: None,
-                    input: None,
-                    schedule_to_close_timeout_seconds: None,
-                    schedule_to_start_timeout_seconds: None,
-                    start_to_close_timeout_seconds: None,
-                    heartbeat_timeout_seconds: None,
-                    retry_policy: None,
-                    header: None,
+                    ..Default::default()
                 }),
             )),
         }
@@ -2530,15 +2523,13 @@ mod tests {
             attributes: Some(
                 DecisionAttributes::SignalExternalWorkflowExecutionDecisionAttributes(Box::new(
                     SignalExternalWorkflowExecutionDecisionAttributes {
-                        domain: String::new(),
                         workflow_execution: Some(WorkflowExecution {
                             workflow_id: workflow_id.to_string(),
                             run_id: String::new(),
                         }),
                         signal_name: signal_name.to_string(),
-                        input: None,
                         control: Some(signal_id.to_string()),
-                        child_workflow_only: false,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -2595,13 +2586,12 @@ mod tests {
             attributes: Some(
                 DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
                     Box::new(RequestCancelExternalWorkflowExecutionDecisionAttributes {
-                        domain: String::new(),
                         workflow_execution: Some(WorkflowExecution {
                             workflow_id: workflow_id.to_string(),
                             run_id: String::new(),
                         }),
                         control: Some(cancel_id.to_string()),
-                        child_workflow_only: false,
+                        ..Default::default()
                     }),
                 ),
             ),
@@ -2670,15 +2660,13 @@ mod tests {
         let decision = Box::new(SignalExternalWorkflowDecisionStateMachine::new(
             "sig-0".to_string(),
             SignalExternalWorkflowExecutionDecisionAttributes {
-                domain: String::new(),
                 workflow_execution: Some(WorkflowExecution {
                     workflow_id: "target-wf".to_string(),
                     run_id: String::new(),
                 }),
                 signal_name: "go".to_string(),
-                input: None,
                 control: Some("sig-0".to_string()),
-                child_workflow_only: false,
+                ..Default::default()
             },
         ));
         assert!(!engine.decisions_helper.add_decision(decision));
@@ -2773,13 +2761,12 @@ mod tests {
         let decision = Box::new(RequestCancelExternalWorkflowDecisionStateMachine::new(
             "cancel-0".to_string(),
             RequestCancelExternalWorkflowExecutionDecisionAttributes {
-                domain: String::new(),
                 workflow_execution: Some(WorkflowExecution {
                     workflow_id: "target-wf".to_string(),
                     run_id: String::new(),
                 }),
                 control: Some("cancel-0".to_string()),
-                child_workflow_only: false,
+                ..Default::default()
             },
         ));
         assert!(!engine.decisions_helper.add_decision(decision));

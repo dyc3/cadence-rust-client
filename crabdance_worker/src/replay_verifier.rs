@@ -665,14 +665,7 @@ mod tests {
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "TestActivity".to_string(),
                         }),
-                        task_list: None,
-                        input: None,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
-                        retry_policy: None,
-                        header: None,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -714,14 +707,7 @@ mod tests {
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "ActivityA".to_string(),
                         }),
-                        task_list: None,
-                        input: None,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
-                        retry_policy: None,
-                        header: None,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -797,14 +783,7 @@ mod tests {
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "TestActivity".to_string(),
                         }),
-                        task_list: None,
-                        input: None,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
-                        retry_policy: None,
-                        header: None,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -837,8 +816,7 @@ mod tests {
             attributes: Some(DecisionAttributes::RecordMarkerDecisionAttributes(
                 Box::new(crabdance_proto::shared::RecordMarkerDecisionAttributes {
                     marker_name: VERSION_MARKER_NAME.to_string(),
-                    details: None,
-                    header: None,
+                    ..Default::default()
                 }),
             )),
         };
@@ -857,8 +835,7 @@ mod tests {
             attributes: Some(DecisionAttributes::RecordMarkerDecisionAttributes(
                 Box::new(crabdance_proto::shared::RecordMarkerDecisionAttributes {
                     marker_name: MUTABLE_SIDE_EFFECT_MARKER_NAME.to_string(),
-                    details: None,
-                    header: None,
+                    ..Default::default()
                 }),
             )),
         };
@@ -1346,12 +1323,7 @@ mod tests {
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
                         input,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
-                        retry_policy: None,
-                        header: None,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -1612,18 +1584,7 @@ mod tests {
                             name: name.to_string(),
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
-                        input: None,
-                        execution_start_to_close_timeout_seconds: None,
-                        task_start_to_close_timeout_seconds: None,
-                        parent_close_policy: None,
-                        control: None,
-                        decision_task_completed_event_id: 0,
-                        workflow_id_reuse_policy: None,
-                        retry_policy: None,
-                        cron_schedule: None,
-                        memo: None,
-                        search_attributes: None,
-                        header: None,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -1766,19 +1727,7 @@ mod tests {
                         workflow_type: Some(crabdance_proto::shared::WorkflowType {
                             name: "TestWorkflow".to_string(),
                         }),
-                        task_list: None,
-                        input: None,
-                        execution_start_to_close_timeout_seconds: None,
-                        task_start_to_close_timeout_seconds: None,
-                        backoff_start_interval_in_seconds: None,
-                        retry_policy: None,
-                        initiator: None,
-                        failure_details: None,
-                        last_completion_result: None,
-                        cron_schedule: None,
-                        memo: None,
-                        search_attributes: None,
-                        header: None,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -1842,9 +1791,7 @@ mod tests {
                             run_id: String::new(),
                         }),
                         signal_name: signal_name.to_string(),
-                        input: None,
-                        control: None,
-                        child_workflow_only: false,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -1956,8 +1903,7 @@ mod tests {
                                 workflow_id: workflow_id.to_string(),
                                 run_id: String::new(),
                             }),
-                            control: None,
-                            child_workflow_only: false,
+                            ..Default::default()
                         },
                     ),
                 ),
