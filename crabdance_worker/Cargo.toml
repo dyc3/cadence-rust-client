@@ -23,6 +23,8 @@ tracing = { workspace = true }
 metrics = { workspace = true }
 dashmap = { workspace = true }
 dyn-clone = { workspace = true }
+md-5 = { workspace = true }
+hex = { workspace = true }
 
 # OpenTelemetry/OTLP export — only compiled under the `otel` feature.
 opentelemetry = { workspace = true, optional = true }

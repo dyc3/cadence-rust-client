@@ -865,7 +865,7 @@ impl ReplayEngine {
     ) -> Option<LocalActivityMarkerData> {
         let marker = self.get_local_activity_result(activity_id)?;
         self.clock
-            .advance_time(marker.replay_time.saturating_mul(1_000_000_000));
+            .advance_time(marker.replay_time.timestamp_nanos_opt().unwrap_or(0));
         Some(marker)
     }
 
@@ -1326,7 +1326,7 @@ mod tests {
             "la-1".to_string(),
             "LA".to_string(),
             b"ok".to_vec(),
-            4,
+            chrono::DateTime::from_timestamp(4, 0).unwrap(),
             1,
         );
         let local_activity = encode_local_activity_marker(converter.as_ref(), &la_marker).unwrap();
@@ -1381,7 +1381,7 @@ mod tests {
             "la-old".to_string(),
             "LA".to_string(),
             b"r".to_vec(),
-            0,
+            chrono::DateTime::from_timestamp(0, 0).unwrap(),
             0,
         );
         let local_activity = serde_json::to_vec(&la_marker).unwrap();

@@ -1,15 +1,119 @@
-use crate::executor::workflow::WorkflowExecutor;
-use crabdance_core::{CadenceError, TransportError};
-use crabdance_proto::workflow_service::*;
-use futures::FutureExt;
+use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{error, info};
+use std::time::Duration;
+
+use futures::FutureExt;
+use tracing::{error, info, warn};
+
+use crabdance_core::{CadenceError, TransportError};
+use crabdance_proto::shared::{DecisionTaskFailedCause, TaskList, TaskListKind};
+use crabdance_proto::workflow_service::*;
+
+use crate::executor::workflow::WorkflowExecutor;
+
+/// Map a decision-task execution error to the failure cause reported to the
+/// server (#113).
+///
+/// Go's client reports most decision failures as
+/// `WorkflowWorkerUnhandledFailure` (`errorToFailDecisionTask`). We additionally
+/// distinguish non-determinism: a divergent replay means the worker's cached /
+/// sticky state is unusable, so we report `ResetStickyTasklist` to drop the
+/// sticky affinity and force a full-history replay on the next attempt. The
+/// Cadence `DecisionTaskFailedCause` enum has no dedicated non-determinism value,
+/// so this is the closest faithful remediation.
+fn map_failure_cause(err: &CadenceError) -> DecisionTaskFailedCause {
+    match err {
+        CadenceError::NonDeterministic(_) => DecisionTaskFailedCause::ResetStickyTasklist,
+        _ => DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure,
+    }
+}
+
+/// Sticky execution parameters attached to decision completions when sticky
+/// execution is enabled (Go's `StickyExecutionAttributes`). When present, the
+/// server routes follow-up decision tasks for this execution to the worker's
+/// sticky task list so it can resume from the cached dispatcher state instead of
+/// replaying the full history.
+#[derive(Clone, Debug)]
+pub struct StickyConfig {
+    /// The worker's sticky task list the server should route follow-up decision
+    /// tasks to. Must match the task list the decision poller polls.
+    pub task_list: String,
+    /// Schedule-to-start timeout for tasks dispatched to the sticky task list.
+    pub schedule_to_start_timeout: Duration,
+}
+
+impl StickyConfig {
+    fn to_attributes(&self) -> StickyExecutionAttributes {
+        StickyExecutionAttributes {
+            worker_task_list: Some(TaskList {
+                name: self.task_list.clone(),
+                kind: TaskListKind::Sticky,
+            }),
+            // Round up to whole seconds like Go's `common.Int32Ceil`.
+            schedule_to_start_timeout_seconds: self.schedule_to_start_timeout.as_secs_f64().ceil()
+                as i32,
+        }
+    }
+}
+
+/// Build the `RespondDecisionTaskCompleted` request, threading the worker binary
+/// checksum (#118) and, when sticky execution is enabled, the sticky execution
+/// attributes (#117) into the response.
+///
+/// End-to-end sticky routing (server dispatching the next decision task to the
+/// sticky task list) should be verified against a real Cadence server; this only
+/// populates the request the client sends.
+fn build_completed_request(
+    task_token: Vec<u8>,
+    decisions: Vec<crabdance_proto::shared::Decision>,
+    identity: String,
+    binary_checksum: String,
+    query_results: HashMap<String, WorkflowQueryResult>,
+    sticky: Option<&StickyConfig>,
+) -> RespondDecisionTaskCompletedRequest {
+    RespondDecisionTaskCompletedRequest {
+        task_token,
+        decisions,
+        identity,
+        execution_context: None,
+        binary_checksum,
+        query_results: Some(query_results),
+        force_create_new_decision_task: false,
+        sticky_attributes: sticky.map(StickyConfig::to_attributes),
+        return_new_decision_task: false,
+        complete_execution_signal_decision_task: false,
+    }
+}
+
+/// Build the `RespondDecisionTaskFailed` request, threading the worker binary
+/// checksum (#118) into the response.
+fn build_failed_request(
+    task_token: Vec<u8>,
+    identity: String,
+    binary_checksum: String,
+    cause: DecisionTaskFailedCause,
+    details: Option<Vec<u8>>,
+) -> RespondDecisionTaskFailedRequest {
+    RespondDecisionTaskFailedRequest {
+        task_token,
+        cause,
+        details,
+        identity,
+        binary_checksum,
+    }
+}
 
 /// Decision task handler
 pub struct DecisionTaskHandler {
     service: Arc<dyn WorkflowService<Error = TransportError> + Send + Sync>,
     executor: Arc<WorkflowExecutor>,
     identity: String,
+    /// Worker binary checksum sent on decision-task responses (Go's per-decision
+    /// binary checksum).
+    binary_checksum: String,
+    /// Sticky execution parameters, `Some` when sticky execution is enabled.
+    /// When set, decision completions carry `StickyExecutionAttributes` (#117).
+    sticky: Option<StickyConfig>,
 }
 
 impl DecisionTaskHandler {
@@ -17,12 +121,22 @@ impl DecisionTaskHandler {
         service: Arc<dyn WorkflowService<Error = TransportError> + Send + Sync>,
         executor: Arc<WorkflowExecutor>,
         identity: String,
+        binary_checksum: String,
     ) -> Self {
         Self {
             service,
             executor,
             identity,
+            binary_checksum,
+            sticky: None,
         }
+    }
+
+    /// Enable sticky execution so decision completions carry
+    /// `StickyExecutionAttributes` routing follow-up tasks to `config.task_list`.
+    pub fn with_sticky(mut self, config: StickyConfig) -> Self {
+        self.sticky = Some(config);
+        self
     }
 
     pub async fn handle(
@@ -70,18 +184,14 @@ impl DecisionTaskHandler {
                 );
                 let response = self
                     .service
-                    .respond_decision_task_completed(RespondDecisionTaskCompletedRequest {
-                        task_token: task.task_token,
+                    .respond_decision_task_completed(build_completed_request(
+                        task.task_token,
                         decisions,
-                        identity: self.identity.clone(),
-                        execution_context: None,
-                        binary_checksum: "".to_string(),
-                        query_results: Some(query_results),
-                        force_create_new_decision_task: false,
-                        sticky_attributes: None,
-                        return_new_decision_task: false,
-                        complete_execution_signal_decision_task: false,
-                    })
+                        self.identity.clone(),
+                        self.binary_checksum.clone(),
+                        query_results,
+                        self.sticky.as_ref(),
+                    ))
                     .await;
 
                 match &response {
@@ -97,18 +207,149 @@ impl DecisionTaskHandler {
                 Ok(response?)
             }
             Err(e) => {
-                // Respond with failure
-                let _ = self.service.respond_decision_task_failed(RespondDecisionTaskFailedRequest {
-                    task_token: task.task_token,
-                    cause: crabdance_proto::shared::DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure,
-                    details: Some(format!("Workflow execution failed: {}", e).into_bytes()),
-                    identity: self.identity.clone(),
-                    binary_checksum: "".to_string(),
-                }).await;
+                // Respond with failure, mapping the error to a specific cause
+                // (#113) instead of always reporting an unhandled failure.
+                let cause = map_failure_cause(&e);
+                let details = Some(format!("Workflow execution failed: {}", e).into_bytes());
+                if let Err(respond_err) = self
+                    .service
+                    .respond_decision_task_failed(build_failed_request(
+                        task.task_token,
+                        self.identity.clone(),
+                        self.binary_checksum.clone(),
+                        cause,
+                        details,
+                    ))
+                    .await
+                {
+                    // Do not silently drop the respond error (#113): log it so a
+                    // failed RespondDecisionTaskFailed is observable.
+                    warn!(
+                        error = %respond_err,
+                        "failed to respond decision task failed"
+                    );
+                }
 
                 // Still return error to log/metrics
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_completed_request_carries_binary_checksum() {
+        let req = build_completed_request(
+            vec![1, 2, 3],
+            Vec::new(),
+            "worker-identity".to_string(),
+            "abc123checksum".to_string(),
+            HashMap::new(),
+            None,
+        );
+        assert_eq!(req.binary_checksum, "abc123checksum");
+        assert_eq!(req.identity, "worker-identity");
+    }
+
+    #[test]
+    fn test_completed_request_carries_sticky_attributes_when_enabled() {
+        let sticky = StickyConfig {
+            task_list: "tasklist-worker1-sticky".to_string(),
+            schedule_to_start_timeout: Duration::from_secs(5),
+        };
+        let req = build_completed_request(
+            vec![1],
+            Vec::new(),
+            "id".to_string(),
+            "cs".to_string(),
+            HashMap::new(),
+            Some(&sticky),
+        );
+        let attrs = req
+            .sticky_attributes
+            .expect("sticky attributes should be set when sticky is enabled");
+        let task_list = attrs.worker_task_list.expect("worker task list");
+        assert_eq!(task_list.name, "tasklist-worker1-sticky");
+        assert_eq!(task_list.kind, TaskListKind::Sticky);
+        assert_eq!(attrs.schedule_to_start_timeout_seconds, 5);
+    }
+
+    #[test]
+    fn test_sticky_schedule_to_start_timeout_rounds_up() {
+        let sticky = StickyConfig {
+            task_list: "sticky".to_string(),
+            schedule_to_start_timeout: Duration::from_millis(2500),
+        };
+        assert_eq!(sticky.to_attributes().schedule_to_start_timeout_seconds, 3);
+    }
+
+    #[test]
+    fn test_completed_request_omits_sticky_attributes_when_disabled() {
+        let req = build_completed_request(
+            vec![1],
+            Vec::new(),
+            "id".to_string(),
+            "cs".to_string(),
+            HashMap::new(),
+            None,
+        );
+        assert!(req.sticky_attributes.is_none());
+    }
+
+    #[test]
+    fn test_failed_request_carries_binary_checksum() {
+        let req = build_failed_request(
+            vec![4, 5, 6],
+            "worker-identity".to_string(),
+            "abc123checksum".to_string(),
+            DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            Some(b"boom".to_vec()),
+        );
+        assert_eq!(req.binary_checksum, "abc123checksum");
+        assert_eq!(
+            req.cause,
+            DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure
+        );
+    }
+
+    #[test]
+    fn test_non_determinism_maps_to_reset_sticky_tasklist() {
+        let nd = crabdance_core::error::factory::non_deterministic_error(
+            crabdance_core::NonDeterminismReason::Mismatch,
+            "MyWorkflow",
+            "wid",
+            "rid",
+            "tasklist",
+            "domain",
+            None,
+            None,
+        );
+        let err: CadenceError = nd.into();
+        assert_eq!(
+            map_failure_cause(&err),
+            DecisionTaskFailedCause::ResetStickyTasklist
+        );
+    }
+
+    #[test]
+    fn test_generic_error_maps_to_unhandled_failure() {
+        let err = CadenceError::Other("boom".into());
+        assert_eq!(
+            map_failure_cause(&err),
+            DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure
+        );
+    }
+
+    #[test]
+    fn test_deadlock_maps_to_unhandled_failure() {
+        let err = CadenceError::PotentialDeadlock("stuck".to_string());
+        assert_eq!(
+            map_failure_cause(&err),
+            DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure
+        );
     }
 }

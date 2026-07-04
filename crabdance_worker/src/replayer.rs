@@ -37,6 +37,12 @@ use crate::worker::WorkerOptions;
 /// so it must match Go's for parity.
 pub const REPLAY_DOMAIN_NAME: &str = "ReplayDomain";
 
+/// The fixed task list name replay runs under, matching Go's
+/// `replayTaskListName` (`internal/workflow_replayer.go`). Workflow code that
+/// branches on `workflow_info().task_list` sees this value during offline
+/// replay, so it must match Go's for parity.
+pub const REPLAY_TASK_LIST_NAME: &str = "ReplayTaskList";
+
 /// Why a history failed to replay deterministically. Preserves the underlying
 /// typed errors so callers can inspect the cause without parsing strings.
 #[derive(Debug, thiserror::Error)]
@@ -87,7 +93,7 @@ impl WorkflowReplayer {
             registry,
             options: WorkerOptions::default(),
             data_converter: Arc::new(JsonDataConverter),
-            task_list: "replayer".to_string(),
+            task_list: REPLAY_TASK_LIST_NAME.to_string(),
             domain: REPLAY_DOMAIN_NAME.to_string(),
         }
     }
@@ -519,6 +525,54 @@ mod tests {
             Some(REPLAY_DOMAIN_NAME)
         );
         assert_eq!(seen_domain.lock().unwrap().as_deref(), Some("ReplayDomain"));
+    }
+
+    /// Records the task list from `workflow_info()` into a shared slot so a test
+    /// can assert what the workflow saw during replay. Completes with an empty
+    /// result so `minimal_history` still replays deterministically.
+    #[derive(Clone)]
+    struct TaskListCapturingWorkflow {
+        seen_task_list: Arc<std::sync::Mutex<Option<String>>>,
+    }
+    impl Workflow for TaskListCapturingWorkflow {
+        fn execute(
+            &self,
+            ctx: crabdance_workflow::context::WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            let slot = self.seen_task_list.clone();
+            Box::pin(async move {
+                *slot.lock().unwrap() = Some(ctx.workflow_info().task_list.clone());
+                Ok(vec![])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn replays_under_go_replay_task_list() {
+        let seen_task_list = Arc::new(std::sync::Mutex::new(None));
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "TaskListCapturing",
+            Box::new(TaskListCapturingWorkflow {
+                seen_task_list: seen_task_list.clone(),
+            }),
+        );
+        let replayer = WorkflowReplayer::new(registry);
+
+        let report = replayer
+            .replay_history("wf", "run", minimal_history("TaskListCapturing"))
+            .await;
+        assert!(report.is_deterministic(), "outcome: {:?}", report.outcome);
+        assert_eq!(
+            seen_task_list.lock().unwrap().as_deref(),
+            Some(REPLAY_TASK_LIST_NAME)
+        );
+        assert_eq!(
+            seen_task_list.lock().unwrap().as_deref(),
+            Some("ReplayTaskList")
+        );
     }
 
     #[tokio::test]

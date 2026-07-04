@@ -125,6 +125,11 @@ pub struct WorkerOptions {
     /// workflow → activity / child-workflow boundary (Go's `ContextPropagators`).
     /// default: none
     pub context_propagators: Vec<Arc<dyn ContextPropagator>>,
+    /// Worker binary checksum sent on every decision-task response (Go's
+    /// per-worker binary checksum). When `None` the worker falls back to the
+    /// process-level [`set_binary_checksum`] override, then to a hex-encoded md5
+    /// of the running executable. default: none
+    pub binary_checksum: Option<String>,
 }
 
 impl Default for WorkerOptions {
@@ -159,6 +164,7 @@ impl Default for WorkerOptions {
             task_list_activities_per_second: 100_000.0, // Unlimited
             interceptors: Vec::new(),
             context_propagators: Vec::new(),
+            binary_checksum: None,
         }
     }
 }
@@ -309,9 +315,12 @@ impl Worker for CadenceWorker {
         let task_tracker = poller_manager.task_tracker();
 
         // Create cache, bounded by LRU capacity and (optionally) idle expiration.
+        // A process-wide `set_sticky_workflow_cache_size` overrides the per-worker
+        // capacity for parity with Go's shared package-level cache.
+        let cache_capacity = crate::config::sticky_workflow_cache_size()
+            .unwrap_or(self.options.max_cached_workflows);
         let cache = Arc::new(
-            WorkflowCache::new(self.options.max_cached_workflows)
-                .with_idle_ttl(self.options.sticky_cache_idle_ttl),
+            WorkflowCache::new(cache_capacity).with_idle_ttl(self.options.sticky_cache_idle_ttl),
         );
 
         // Create local activity queue and executor
@@ -341,12 +350,36 @@ impl Worker for CadenceWorker {
             .with_domain(self.domain.clone()),
         );
 
+        // Resolve the binary checksum sent on decision responses: per-worker
+        // option, then process-level override, then computed md5 default (#118).
+        let binary_checksum = self
+            .options
+            .binary_checksum
+            .clone()
+            .unwrap_or_else(crate::config::binary_checksum);
+
+        // The worker's sticky task list, when sticky execution is enabled. The
+        // same name is used to poll the sticky list (below) and to advertise the
+        // sticky attributes on decision completions (#117), so the server routes
+        // follow-up decision tasks back to this worker.
+        let sticky_task_list = (!self.options.disable_sticky_execution)
+            .then(|| format!("{}-{}-sticky", self.task_list, self.options.identity));
+
         // Create decision handler
-        let decision_handler = Arc::new(DecisionTaskHandler::new(
+        let mut decision_handler = DecisionTaskHandler::new(
             self.service.clone(),
             executor,
             self.options.identity.clone(),
-        ));
+            binary_checksum,
+        );
+        if let Some(sticky_task_list) = sticky_task_list.clone() {
+            decision_handler =
+                decision_handler.with_sticky(crate::handlers::decision::StickyConfig {
+                    task_list: sticky_task_list,
+                    schedule_to_start_timeout: self.options.sticky_schedule_to_start_timeout,
+                });
+        }
+        let decision_handler = Arc::new(decision_handler);
 
         // The session environment (token bucket + resource task list) for the session
         // worker, if enabled. The resource id defaults to the worker identity so each
@@ -437,9 +470,7 @@ impl Worker for CadenceWorker {
                     decision_handler.clone(),
                 );
 
-                if !self.options.disable_sticky_execution {
-                    let sticky_task_list =
-                        format!("{}-{}-sticky", self.task_list, self.options.identity);
+                if let Some(sticky_task_list) = sticky_task_list.clone() {
                     poller = poller.with_sticky_task_list(sticky_task_list);
                 }
 
@@ -610,12 +641,18 @@ impl Worker for CadenceWorker {
     }
 }
 
-/// Sets the global sticky workflow cache size
-pub fn set_sticky_workflow_cache_size(_cache_size: usize) {
-    // TODO: Implement
+/// Sets the process-wide sticky workflow cache size (Go's
+/// `SetStickyWorkflowCacheSize`). Workers started after this call size their
+/// sticky cache to `cache_size`, overriding their per-worker
+/// [`WorkerOptions::max_cached_workflows`]; already-running workers keep the
+/// cache they built. Set it before starting workers.
+pub fn set_sticky_workflow_cache_size(cache_size: usize) {
+    crate::config::set_sticky_workflow_cache_size(cache_size);
 }
 
-/// Sets the binary checksum
-pub fn set_binary_checksum(_checksum: &str) {
-    // TODO: Implement
+/// Sets the process-wide binary checksum (Go's `SetBinaryChecksum`) sent on
+/// every decision-task response by workers started afterwards. When unset, the
+/// worker falls back to a hex-encoded md5 of the running executable.
+pub fn set_binary_checksum(checksum: &str) {
+    crate::config::set_binary_checksum(checksum);
 }
