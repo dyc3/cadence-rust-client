@@ -399,10 +399,22 @@ pub struct TimerFiredEventAttributes {
     pub started_event_id: i64,
 }
 
+/// Attributes of a `WorkflowExecutionCancelRequested` event.
+///
+/// Mirrors Thrift's `WorkflowExecutionCancelRequestedEventAttributes`
+/// (`cause`, `externalInitiatedEventId`, `externalWorkflowExecution`,
+/// `identity`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionCancelRequestedEventAttributes {
     pub cause: Option<String>,
-    pub external_initiated_execution: Option<WorkflowExecution>,
+    /// Id of the `RequestCancelExternalWorkflowExecutionInitiated` event in
+    /// the *initiating* (external) workflow's history, when the cancel was
+    /// requested by another workflow. Mirrors Thrift's
+    /// `externalInitiatedEventId` (an event id, not an execution). `0` when
+    /// the cancel came from a direct client/CLI request.
+    pub external_initiated_event_id: i64,
+    /// The external workflow execution that requested the cancel, if any.
+    /// Mirrors Thrift's `externalWorkflowExecution`.
     pub external_workflow_execution: Option<WorkflowExecution>,
     pub identity: String,
 }
@@ -444,6 +456,11 @@ pub struct StartChildWorkflowExecutionInitiatedEventAttributes {
     pub cron_schedule: Option<String>,
     pub header: Option<Header>,
     pub parent_close_policy: Option<ParentClosePolicy>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
 }
 
@@ -645,6 +662,10 @@ pub struct CancelWorkflowExecutionDecisionAttributes {
 pub struct RequestCancelExternalWorkflowExecutionDecisionAttributes {
     pub domain: String,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String` (it only ever
+    /// generates UTF-8 ids such as `"sig-0"`) and converts it to bytes at
+    /// the wire boundary.
     pub control: Option<String>,
     pub child_workflow_only: bool,
 }
@@ -684,6 +705,10 @@ pub struct StartChildWorkflowExecutionDecisionAttributes {
     pub execution_start_to_close_timeout_seconds: Option<i32>,
     pub task_start_to_close_timeout_seconds: Option<i32>,
     pub parent_close_policy: Option<ParentClosePolicy>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String` (it only ever
+    /// generates UTF-8 ids such as `"sig-0"`) and converts it to bytes at
+    /// the wire boundary.
     pub control: Option<String>,
     pub decision_task_completed_event_id: i64,
     pub workflow_id_reuse_policy: Option<WorkflowIdReusePolicy>,
@@ -700,6 +725,10 @@ pub struct SignalExternalWorkflowExecutionDecisionAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub signal_name: String,
     pub input: Option<Vec<u8>>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String` (it only ever
+    /// generates UTF-8 ids such as `"sig-0"`) and converts it to bytes at
+    /// the wire boundary.
     pub control: Option<String>,
     pub child_workflow_only: bool,
 }
@@ -757,6 +786,11 @@ pub struct SignalExternalWorkflowExecutionInitiatedEventAttributes {
     pub signal_name: String,
     pub input: Option<Vec<u8>>,
     pub decision_task_completed_event_id: i64,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
     pub child_workflow_only: bool,
     pub domain: Option<String>,
@@ -768,6 +802,11 @@ pub struct SignalExternalWorkflowExecutionFailedEventAttributes {
     pub decision_task_completed_event_id: i64,
     pub initiated_event_id: i64,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
 }
 
@@ -776,6 +815,11 @@ pub struct ExternalWorkflowExecutionSignaledEventAttributes {
     pub initiated_event_id: i64,
     pub domain: Option<String>,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
 }
 
@@ -784,6 +828,11 @@ pub struct RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
     pub decision_task_completed_event_id: i64,
     pub domain: Option<String>,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
     pub child_workflow_only: bool,
 }
@@ -794,6 +843,11 @@ pub struct RequestCancelExternalWorkflowExecutionFailedEventAttributes {
     pub decision_task_completed_event_id: i64,
     pub initiated_event_id: i64,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
 }
 
@@ -889,6 +943,11 @@ pub struct StartChildWorkflowExecutionFailedEventAttributes {
     pub workflow_id: String,
     pub workflow_type: Option<WorkflowType>,
     pub cause: Option<String>, // ChildWorkflowExecutionFailedCause
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
     pub initiated_event_id: i64,
     pub decision_task_completed_event_id: i64,

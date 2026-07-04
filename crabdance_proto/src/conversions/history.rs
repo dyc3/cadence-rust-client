@@ -779,10 +779,17 @@ impl From<pb::WorkflowExecutionCancelRequestedEventAttributes>
             .as_ref()
             .and_then(|info| info.workflow_execution.clone())
             .map(Into::into);
+        // Proto folds Thrift's `externalInitiatedEventId` +
+        // `externalWorkflowExecution` pair into `ExternalExecutionInfo`.
+        let external_initiated_event_id = pb
+            .external_execution_info
+            .as_ref()
+            .map(|info| info.initiated_id)
+            .unwrap_or(0);
 
         api_types::WorkflowExecutionCancelRequestedEventAttributes {
             cause: Some(pb.cause).filter(|c| !c.is_empty()),
-            external_initiated_execution: None, // Not present in protobuf
+            external_initiated_event_id,
             external_workflow_execution,
             identity: pb.identity,
         }
@@ -1194,6 +1201,47 @@ mod tests {
             Some(api_types::ParentClosePolicy::RequestCancel)
         );
         assert_eq!(api.control, Some("control-data".to_string()));
+    }
+
+    #[test]
+    fn test_cancel_requested_maps_external_execution_info() {
+        let pb = pb::WorkflowExecutionCancelRequestedEventAttributes {
+            cause: "operator".to_string(),
+            identity: "cli".to_string(),
+            external_execution_info: Some(pb::ExternalExecutionInfo {
+                workflow_execution: Some(pb::WorkflowExecution {
+                    workflow_id: "ext-wf".to_string(),
+                    run_id: "ext-run".to_string(),
+                }),
+                initiated_id: 42,
+            }),
+            request_id: String::new(),
+        };
+
+        let api: api_types::WorkflowExecutionCancelRequestedEventAttributes = pb.into();
+
+        assert_eq!(api.cause, Some("operator".to_string()));
+        assert_eq!(api.external_initiated_event_id, 42);
+        let ext = api.external_workflow_execution.unwrap();
+        assert_eq!(ext.workflow_id, "ext-wf");
+        assert_eq!(ext.run_id, "ext-run");
+        assert_eq!(api.identity, "cli");
+    }
+
+    #[test]
+    fn test_cancel_requested_without_external_info_defaults_to_zero() {
+        let pb = pb::WorkflowExecutionCancelRequestedEventAttributes {
+            cause: String::new(),
+            identity: "cli".to_string(),
+            external_execution_info: None,
+            request_id: String::new(),
+        };
+
+        let api: api_types::WorkflowExecutionCancelRequestedEventAttributes = pb.into();
+
+        assert_eq!(api.cause, None);
+        assert_eq!(api.external_initiated_event_id, 0);
+        assert_eq!(api.external_workflow_execution, None);
     }
 
     #[test]

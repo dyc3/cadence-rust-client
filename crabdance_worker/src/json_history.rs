@@ -1567,6 +1567,8 @@ struct RawWorkflowCancelRequested {
     #[serde(default)]
     cause: Option<String>,
     #[serde(default)]
+    external_initiated_event_id: i64,
+    #[serde(default)]
     external_workflow_execution: Option<RawWorkflowExecution>,
     #[serde(default)]
     identity: String,
@@ -1576,9 +1578,7 @@ impl RawWorkflowCancelRequested {
     fn convert(&self) -> WorkflowExecutionCancelRequestedEventAttributes {
         WorkflowExecutionCancelRequestedEventAttributes {
             cause: self.cause.clone(),
-            // The CLI records `externalInitiatedEventId` (an event id), not an
-            // execution, so there is nothing to map onto this field.
-            external_initiated_execution: None,
+            external_initiated_event_id: self.external_initiated_event_id,
             external_workflow_execution: self
                 .external_workflow_execution
                 .as_ref()
@@ -1680,6 +1680,34 @@ mod tests {
             Some(EventAttributes::TimerStartedEventAttributes(a)) => {
                 assert_eq!(a.timer_id, "0");
                 assert_eq!(a.start_to_fire_timeout_seconds, 1);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancel_requested_event_carries_external_initiated_event_id() {
+        let json = r#"[
+            {"eventId":5,"eventType":"WorkflowExecutionCancelRequested",
+             "workflowExecutionCancelRequestedEventAttributes":{
+                "cause":"testing",
+                "externalInitiatedEventId":12,
+                "externalWorkflowExecution":{"workflowId":"ext-wf","runId":"ext-run"},
+                "identity":"cli"}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        assert_eq!(
+            events[0].event_type,
+            EventType::WorkflowExecutionCancelRequested
+        );
+        match &events[0].attributes {
+            Some(EventAttributes::WorkflowExecutionCancelRequestedEventAttributes(a)) => {
+                assert_eq!(a.cause.as_deref(), Some("testing"));
+                assert_eq!(a.external_initiated_event_id, 12);
+                let ext = a.external_workflow_execution.as_ref().unwrap();
+                assert_eq!(ext.workflow_id, "ext-wf");
+                assert_eq!(ext.run_id, "ext-run");
+                assert_eq!(a.identity, "cli");
             }
             other => panic!("unexpected attributes: {other:?}"),
         }
