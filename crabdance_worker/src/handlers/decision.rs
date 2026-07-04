@@ -283,6 +283,7 @@ impl DecisionTaskHandler {
         task: PollForDecisionTaskResponse,
     ) -> Result<(), CadenceError> {
         let task_token = task.task_token.clone();
+        let query_type = task.query.as_ref().map(|q| q.query_type.clone());
 
         let query_result = match self.execute_query_with_panic_guard(task).await {
             Ok(result) => result,
@@ -292,7 +293,7 @@ impl DecisionTaskHandler {
                 // QueryTaskCompletedTypeFailed with the error message).
                 warn!(error = %e, "query task evaluation failed");
                 WorkflowQueryResult {
-                    query_type: None,
+                    query_type,
                     answer: None,
                     error_message: Some(format!("{}", e)),
                     query_result_type: QueryResultType::Failed,
@@ -317,6 +318,17 @@ impl DecisionTaskHandler {
         Ok(())
     }
 
+    /// Extract a human-readable message from a caught panic payload.
+    fn panic_message(panic_info: &(dyn std::any::Any + Send)) -> String {
+        if let Some(s) = panic_info.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = panic_info.downcast_ref::<&str>() {
+            s.to_string()
+        } else {
+            "Unknown panic".to_string()
+        }
+    }
+
     /// Evaluate a query task under panic protection, translating a caught panic
     /// into a `CadenceError` so the caller can report a query-failed result
     /// instead of unwinding the worker loop.
@@ -333,13 +345,7 @@ impl DecisionTaskHandler {
         match result {
             Ok(res) => res,
             Err(panic_info) => {
-                let panic_msg = if let Some(s) = panic_info.downcast_ref::<String>() {
-                    s.clone()
-                } else if let Some(s) = panic_info.downcast_ref::<&str>() {
-                    s.to_string()
-                } else {
-                    "Unknown panic".to_string()
-                };
+                let panic_msg = Self::panic_message(panic_info.as_ref());
                 error!(panic_msg = %panic_msg, "workflow panicked during query");
                 Err(CadenceError::Other(format!(
                     "Workflow panic: {}",
@@ -372,13 +378,7 @@ impl DecisionTaskHandler {
         match result {
             Ok(res) => res,
             Err(panic_info) => {
-                let panic_msg = if let Some(s) = panic_info.downcast_ref::<String>() {
-                    s.clone()
-                } else if let Some(s) = panic_info.downcast_ref::<&str>() {
-                    s.to_string()
-                } else {
-                    "Unknown panic".to_string()
-                };
+                let panic_msg = Self::panic_message(panic_info.as_ref());
                 error!(panic_msg = %panic_msg, "workflow panicked");
                 Err(CadenceError::Other(format!(
                     "Workflow panic: {}",

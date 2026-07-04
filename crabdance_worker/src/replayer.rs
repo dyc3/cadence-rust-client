@@ -179,7 +179,10 @@ impl WorkflowReplayer {
             workflow_execution_task_list: None,
             scheduled_timestamp: None,
             started_timestamp: None,
-            next_event_id: 0,
+            // The server reports the id one past the last history event; derive it
+            // so a replayed workflow sees the real `history_count` in its
+            // WorkflowInfo. `total_history_bytes` stays deferred (see #103).
+            next_event_id: history.last().map(|e| e.event_id + 1).unwrap_or(0),
             total_history_bytes: 0,
         };
 

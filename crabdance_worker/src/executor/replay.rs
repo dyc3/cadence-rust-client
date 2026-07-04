@@ -712,6 +712,8 @@ impl ReplayEngine {
                                 if let Ok((side_effect_id, result)) = decoded {
                                     debug!(side_effect_id, "processing side effect marker");
                                     self.side_effect_results.insert(side_effect_id, result);
+                                } else {
+                                    warn!("failed to decode side effect marker details");
                                 }
                             }
                             crabdance_workflow::context::MUTABLE_SIDE_EFFECT_MARKER_NAME => {
@@ -724,6 +726,8 @@ impl ReplayEngine {
                                         "processing mutable side effect marker"
                                     );
                                     self.mutable_side_effects.insert(id, result);
+                                } else {
+                                    warn!("failed to decode mutable side effect marker details");
                                 }
                             }
                             crabdance_workflow::context::VERSION_MARKER_NAME => {
