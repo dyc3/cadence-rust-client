@@ -5614,6 +5614,36 @@ mod tests {
         }
     }
 
+    /// Pays process-wide one-time init costs before a timing-sensitive section
+    /// (#133). The deadlock tests below assert `elapsed < 1s` against a 200ms
+    /// detection budget, so any expensive lazily-computed value first touched on
+    /// the first decision task would silently flake them. Warming consists of:
+    ///
+    /// - running one throwaway decision task end-to-end, which initializes
+    ///   whatever the decision path itself touches lazily (dispatcher machinery,
+    ///   metrics recorders, …), and
+    /// - pre-touching `config::binary_checksum()`, whose first call md5-hashes
+    ///   the whole test binary (can cost ~900ms on debug builds).
+    async fn warm_one_time_init() {
+        crate::config::binary_checksum();
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("NoActivityWf", Box::new(CompletesImmediatelyWorkflow));
+        let executor = make_executor(registry, WorkerOptions::default());
+
+        let ts = 1_000_000_000_000i64;
+        let events = vec![
+            history_started("NoActivityWf", ts),
+            decision_scheduled(2, ts),
+            decision_started(3, ts),
+        ];
+        let task = decision_task("warmup-wf", "r-warmup", "NoActivityWf", events, 0, 3);
+        executor
+            .execute_decision_task(task)
+            .await
+            .expect("warm-up decision task must complete");
+    }
+
     #[tokio::test]
     async fn test_deadlock_detected_when_awaiting_non_workflow_future() {
         let registry = Arc::new(WorkflowRegistry::new());
@@ -5628,6 +5658,10 @@ mod tests {
             decision_started(3, ts),
         ];
         let task = decision_task("parked-wf", "r1", "ParkedWf", events, 0, 3);
+
+        // Pay one-time lazy-init costs before the timed section, so `elapsed`
+        // measures only the detector window (#133).
+        warm_one_time_init().await;
 
         let started = std::time::Instant::now();
         let result = executor.execute_decision_task(task).await;
@@ -5674,6 +5708,10 @@ mod tests {
             decision_started(3, ts),
         ];
         let task = decision_task("busy-wf", "r1", "BusyLoopWf", events, 0, 3);
+
+        // Pay one-time lazy-init costs before the timed section, so `elapsed`
+        // measures only the detector window (#133).
+        warm_one_time_init().await;
 
         let started = std::time::Instant::now();
         let result = executor.execute_decision_task(task).await;
