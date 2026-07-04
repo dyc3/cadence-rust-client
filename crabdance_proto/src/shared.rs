@@ -78,6 +78,18 @@ pub struct HistoryEvent {
     pub attributes: Option<EventAttributes>,
 }
 
+/// History event types.
+///
+/// Discriminants are pinned to the Thrift `EventType` enum from the Cadence
+/// Go client (`.gen/go/shared/shared.go`, upstream v1.4.0), which is the
+/// wire numbering the Cadence server and CLI use. They are guarded by
+/// `test_event_type_discriminants_match_thrift` in
+/// `tests/event_type_discriminants.rs`; do not renumber without updating
+/// that pin against the Thrift IDL.
+///
+/// Note: nothing in this client currently serializes these values as
+/// integers — serde encodes the variant *names* — but the numbering is kept
+/// wire-aligned so any future numeric conversion is correct by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum EventType {
@@ -96,37 +108,38 @@ pub enum EventType {
     ActivityTaskFailed = 12,
     ActivityTaskTimedOut = 13,
     ActivityTaskCancelRequested = 14,
-    ActivityTaskCanceled = 15,
-    TimerStarted = 16,
-    TimerFired = 17,
-    TimerCanceled = 18,
-    WorkflowExecutionCancelRequested = 19,
-    WorkflowExecutionCanceled = 20,
-    RequestCancelExternalWorkflowExecutionInitiated = 21,
-    RequestCancelExternalWorkflowExecutionFailed = 22,
-    ExternalWorkflowExecutionCancelRequested = 23,
-    MarkerRecorded = 24,
-    WorkflowExecutionSignaled = 25,
-    WorkflowExecutionTerminated = 26,
-    SignalExternalWorkflowExecutionInitiated = 27,
-    SignalExternalWorkflowExecutionFailed = 28,
-    ExternalWorkflowExecutionSignaled = 29,
-    UpsertWorkflowSearchAttributes = 30,
-    WorkflowExecutionContinuedAsNew = 31,
-    StartChildWorkflowExecutionInitiated = 35,
-    ChildWorkflowExecutionStarted = 36,
-    ChildWorkflowExecutionCompleted = 37,
-    ChildWorkflowExecutionFailed = 38,
-    ChildWorkflowExecutionTimedOut = 39,
-    ChildWorkflowExecutionCanceled = 40,
-    ChildWorkflowExecutionTerminated = 41,
-    RequestCancelActivityTaskFailed = 42,
-    CancelTimerFailed = 43,
-    StartChildWorkflowExecutionFailed = 44,
+    RequestCancelActivityTaskFailed = 15,
+    ActivityTaskCanceled = 16,
+    TimerStarted = 17,
+    TimerFired = 18,
+    CancelTimerFailed = 19,
+    TimerCanceled = 20,
+    WorkflowExecutionCancelRequested = 21,
+    WorkflowExecutionCanceled = 22,
+    RequestCancelExternalWorkflowExecutionInitiated = 23,
+    RequestCancelExternalWorkflowExecutionFailed = 24,
+    ExternalWorkflowExecutionCancelRequested = 25,
+    MarkerRecorded = 26,
+    WorkflowExecutionSignaled = 27,
+    WorkflowExecutionTerminated = 28,
+    WorkflowExecutionContinuedAsNew = 29,
+    StartChildWorkflowExecutionInitiated = 30,
+    StartChildWorkflowExecutionFailed = 31,
+    ChildWorkflowExecutionStarted = 32,
+    ChildWorkflowExecutionCompleted = 33,
+    ChildWorkflowExecutionFailed = 34,
+    ChildWorkflowExecutionCanceled = 35,
+    ChildWorkflowExecutionTimedOut = 36,
+    ChildWorkflowExecutionTerminated = 37,
+    SignalExternalWorkflowExecutionInitiated = 38,
+    SignalExternalWorkflowExecutionFailed = 39,
+    ExternalWorkflowExecutionSignaled = 40,
+    UpsertWorkflowSearchAttributes = 41,
     /// Sentinel for a history-event attribute type that has no mapping in this
     /// client (e.g. an unknown or newer server event type). Surfaced explicitly
     /// so consumers can detect and reject it rather than silently mislabeling it
-    /// as `WorkflowExecutionStarted`.
+    /// as `WorkflowExecutionStarted`. This variant is client-side only and has
+    /// no Thrift counterpart (Thrift values are all non-negative).
     Unknown = -1,
 }
 
