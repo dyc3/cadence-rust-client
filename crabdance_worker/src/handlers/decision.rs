@@ -71,6 +71,16 @@ impl StickyConfig {
 /// End-to-end sticky routing (server dispatching the next decision task to the
 /// sticky task list) should be verified against a real Cadence server; this only
 /// populates the request the client sends.
+///
+/// `is_query_only` marks a direct/legacy query decision task — one the server
+/// polled with the singular `query` field set. Go dispatches those through a
+/// separate `RespondQueryTaskCompleted` RPC whose request carries neither
+/// `StickyExecutionAttributes` nor `ReturnNewDecisionTask` (see
+/// `internal_task_handlers.go`, the `task.Query == nil` guards). We do not yet
+/// implement that RPC (issue #60), so until then a query-only task still flows
+/// through this completion builder — but we match Go by omitting the sticky
+/// attributes and the inline-task request, which are meaningless for a query and
+/// would otherwise wrongly repoint the execution's sticky affinity.
 fn build_completed_request(
     task_token: Vec<u8>,
     decisions: Vec<crabdance_proto::shared::Decision>,
@@ -78,7 +88,11 @@ fn build_completed_request(
     binary_checksum: String,
     query_results: HashMap<String, WorkflowQueryResult>,
     sticky: Option<&StickyConfig>,
+    is_query_only: bool,
 ) -> RespondDecisionTaskCompletedRequest {
+    // Query-only tasks never carry sticky attributes or request an inline
+    // decision task, matching Go's separate query-completion path.
+    let sticky = if is_query_only { None } else { sticky };
     RespondDecisionTaskCompletedRequest {
         task_token,
         decisions,
@@ -172,6 +186,10 @@ impl DecisionTaskHandler {
                         decision_count = decisions.len(),
                         "responding with decisions"
                     );
+                    // A direct/legacy query task carries the singular `query`
+                    // field; Go omits sticky attributes for it (#125). Capture
+                    // this before `task.task_token` is moved below.
+                    let is_query_only = task.query.is_some();
                     let response = self
                         .service
                         .respond_decision_task_completed(build_completed_request(
@@ -181,6 +199,7 @@ impl DecisionTaskHandler {
                             self.binary_checksum.clone(),
                             query_results,
                             self.sticky.as_ref(),
+                            is_query_only,
                         ))
                         .await;
 
@@ -290,6 +309,7 @@ mod tests {
             "abc123checksum".to_string(),
             HashMap::new(),
             None,
+            false,
         );
         assert_eq!(req.binary_checksum, "abc123checksum");
         assert_eq!(req.identity, "worker-identity");
@@ -308,6 +328,7 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             Some(&sticky),
+            false,
         );
         let attrs = req
             .sticky_attributes
@@ -336,8 +357,37 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             None,
+            false,
         );
         assert!(req.sticky_attributes.is_none());
+    }
+
+    #[test]
+    fn test_completed_request_omits_sticky_attributes_for_query_only_task() {
+        // A direct query task (singular `query` field set) must not carry sticky
+        // attributes even when sticky execution is enabled, matching Go's
+        // `task.Query == nil` guard in internal_task_handlers.go (#125).
+        let sticky = StickyConfig {
+            task_list: "sticky".to_string(),
+            schedule_to_start_timeout: Duration::from_secs(5),
+        };
+        let req = build_completed_request(
+            vec![1],
+            Vec::new(),
+            "id".to_string(),
+            "cs".to_string(),
+            HashMap::new(),
+            Some(&sticky),
+            true,
+        );
+        assert!(
+            req.sticky_attributes.is_none(),
+            "query-only completion must omit sticky attributes"
+        );
+        assert!(
+            !req.return_new_decision_task,
+            "query-only completion must not request an inline decision task"
+        );
     }
 
     #[test]
@@ -355,6 +405,7 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             Some(&sticky),
+            false,
         );
         assert!(req.return_new_decision_task);
     }
@@ -368,6 +419,7 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             None,
+            false,
         );
         assert!(!req.return_new_decision_task);
     }
