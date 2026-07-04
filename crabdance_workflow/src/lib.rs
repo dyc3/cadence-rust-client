@@ -22,8 +22,8 @@ pub use crabdance_core::FromResources;
 pub use crabdance_macros::{call_activity, workflow};
 pub use dispatcher::*;
 pub use driver::{
-    CommandRecord, CommandResolver, ContinuedAsNew, DelayedCallback, DriverOutcome,
-    InMemoryCommandSink, Resolution, WorkflowDriver,
+    CommandRecord, CommandResolver, ContinuedAsNew, DeferredResolution, DelayedCallback,
+    DriverOutcome, InMemoryCommandSink, Resolution, WorkflowDriver,
 };
 pub use future::*;
 pub use local_activity::*;
