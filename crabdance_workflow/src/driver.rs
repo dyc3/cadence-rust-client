@@ -139,6 +139,12 @@ pub enum Resolution {
     /// The command resolves immediately to this result. `Ok(bytes)` unblocks the
     /// awaiting workflow task with the given payload; `Err` fails the operation.
     Done(Result<Vec<u8>, DefaultWorkflowError>),
+    /// The command resolves to this result only after `delay` of *virtual* time.
+    /// The completion is scheduled on the driver's mock clock — exactly like a
+    /// timer — so it interleaves deterministically with timers and with other
+    /// delayed completions (deadline order, not scheduling order). Backs the
+    /// testsuite's `.after(duration)` mock configuration.
+    DelayedDone(std::time::Duration, Result<Vec<u8>, DefaultWorkflowError>),
     /// The command blocks indefinitely (e.g. awaiting a signal that never arrives in
     /// this run). The driver will report [`DriverOutcome::Blocked`] once no timer can
     /// make further progress.
@@ -322,6 +328,30 @@ impl CommandSink for InMemoryCommandSink {
             }
             other => match self.resolver.resolve(&other) {
                 Resolution::Done(result) => Box::pin(async move { result }),
+                // Schedule the completion on the mock clock: it reuses the timer
+                // table, so the driver's auto-fire loop delivers it at its virtual
+                // deadline, interleaved with real timers in deadline order.
+                Resolution::DelayedDone(delay, result) => {
+                    let key = {
+                        let mut inner = self.inner.lock().unwrap();
+                        let key = inner.next_timer_key;
+                        inner.next_timer_key += 1;
+                        let deadline = inner.clock_nanos.saturating_add(delay.as_nanos() as i64);
+                        inner.timers.insert(
+                            key,
+                            TimerEntry {
+                                deadline_nanos: deadline,
+                                fired: false,
+                            },
+                        );
+                        key
+                    };
+                    Box::pin(DelayedResolutionFuture {
+                        inner: self.inner.clone(),
+                        key,
+                        result: Some(result),
+                    })
+                }
                 Resolution::Blocked => Box::pin(std::future::pending()),
             },
         }
@@ -342,6 +372,35 @@ impl Future for InMemoryTimerFuture {
         match inner.timers.get(&self.key) {
             Some(timer) if timer.fired => Poll::Ready(Ok(Vec::new())),
             _ => Poll::Pending,
+        }
+    }
+}
+
+/// Future returned for a [`Resolution::DelayedDone`]; resolves with the stored
+/// result once the driver fires its backing mock-clock deadline.
+struct DelayedResolutionFuture {
+    inner: Arc<Mutex<SinkInner>>,
+    key: u64,
+    result: Option<Result<Vec<u8>, DefaultWorkflowError>>,
+}
+
+impl Future for DelayedResolutionFuture {
+    type Output = Result<Vec<u8>, DefaultWorkflowError>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let fired = {
+            let inner = this.inner.lock().unwrap();
+            matches!(inner.timers.get(&this.key), Some(timer) if timer.fired)
+        };
+        if fired {
+            Poll::Ready(
+                this.result
+                    .take()
+                    .expect("DelayedResolutionFuture polled after completion"),
+            )
+        } else {
+            Poll::Pending
         }
     }
 }
@@ -630,6 +689,87 @@ mod tests {
             observed,
             start_nanos + Duration::from_secs(60).as_nanos() as i64
         );
+    }
+
+    #[test]
+    fn delayed_resolution_fires_on_mock_clock_and_advances_time() {
+        let info = test_workflow_info();
+        let start_nanos = info.start_time.timestamp_nanos_opt().unwrap();
+        // Every activity completes 30s of virtual time after it is scheduled.
+        let resolver: Arc<dyn CommandResolver> =
+            Arc::new(|command: &WorkflowCommand| match command {
+                WorkflowCommand::ScheduleActivity(_) => {
+                    Resolution::DelayedDone(Duration::from_secs(30), Ok(b"late".to_vec()))
+                }
+                _ => Resolution::Blocked,
+            });
+        let driver = WorkflowDriver::new(info, resolver);
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let result = ctx
+                .execute_activity("slow", None, Default::default())
+                .await?;
+            assert_eq!(result, b"late".to_vec());
+            Ok(ctx
+                .now()
+                .timestamp_nanos_opt()
+                .unwrap()
+                .to_string()
+                .into_bytes())
+        });
+
+        let result = outcome.into_completed().expect("should complete").unwrap();
+        let observed: i64 = String::from_utf8(result).unwrap().parse().unwrap();
+        assert_eq!(
+            observed,
+            start_nanos + Duration::from_secs(30).as_nanos() as i64,
+            "the delayed completion must advance the mock clock by its delay"
+        );
+    }
+
+    #[test]
+    fn delayed_resolution_interleaves_with_timers_in_deadline_order() {
+        // Activity completes at +5s (virtual); a 2s timer must beat it and a 10s
+        // timer must lose to it.
+        let resolver: Arc<dyn CommandResolver> =
+            Arc::new(|command: &WorkflowCommand| match command {
+                WorkflowCommand::ScheduleActivity(_) => {
+                    Resolution::DelayedDone(Duration::from_secs(5), Ok(Vec::new()))
+                }
+                _ => Resolution::Blocked,
+            });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let mut order = Vec::new();
+
+            let activity = ctx.execute_activity("slow", None, Default::default());
+            let short_timer = ctx.new_timer(Duration::from_secs(2));
+            futures::pin_mut!(activity, short_timer);
+            match futures::future::select(activity, short_timer).await {
+                futures::future::Either::Left(_) => order.push("activity"),
+                futures::future::Either::Right((_, activity)) => {
+                    order.push("short-timer");
+                    // Drain the activity so the next race starts clean.
+                    let _ = activity.await;
+                }
+            }
+
+            let activity = ctx.execute_activity("slow", None, Default::default());
+            let long_timer = ctx.new_timer(Duration::from_secs(10));
+            futures::pin_mut!(activity, long_timer);
+            match futures::future::select(activity, long_timer).await {
+                futures::future::Either::Left(_) => order.push("activity"),
+                futures::future::Either::Right(_) => order.push("long-timer"),
+            }
+
+            Ok(order.join(",").into_bytes())
+        });
+
+        let result = outcome.into_completed().expect("should complete").unwrap();
+        assert_eq!(String::from_utf8(result).unwrap(), "short-timer,activity");
     }
 
     #[test]

@@ -8,18 +8,28 @@
 //! running real closures or mocked values, auto-fires timers on a mock clock, and
 //! supports signals, versions, side effects and child workflows in-test.
 //!
-//! On top of that baseline it adds the Go-testsuite convenience layer: fluent
-//! cardinality (`.once()` / `.times(n)`) with [`assert_expectations`](TestRunResult::assert_expectations),
-//! lifecycle listeners, [`register_delayed_callback`](WorkflowTestEnv::register_delayed_callback)
+//! On top of that baseline it adds the Go-testsuite convenience layer: per-argument
+//! mock matching ([`with_args`](MockCallBuilder::with_args), match-any default),
+//! fluent per-call configuration ([`returns`](MockCallBuilder::returns) /
+//! [`errors`](MockCallBuilder::errors) / [`runs`](MockCallBuilder::runs) /
+//! [`after`](MockCallBuilder::after) on the virtual clock) with matcher-scoped
+//! cardinality (`.once()` / `.times(n)`) checked by
+//! [`assert_expectations`](TestRunResult::assert_expectations), fallthrough to real
+//! [`register_activity`](WorkflowTestEnv::register_activity) implementations when no
+//! mock matches, lifecycle listeners,
+//! [`register_delayed_callback`](WorkflowTestEnv::register_delayed_callback)
 //! that fires at workflow time, cron `last_completion_result`, and per-attempt
 //! activity results for retry simulation.
 //!
 //! ```ignore
 //! let mut env = WorkflowTestEnv::new();
-//! env.on_activity_fn("double", |args| {
-//!     let n: i32 = serde_json::from_slice(&args.unwrap()).unwrap();
-//!     Ok(serde_json::to_vec(&(n * 2)).unwrap())
-//! }).once();
+//! env.on_activity_call("double")
+//!     .with_args(serde_json::json!(21))
+//!     .runs(|args| {
+//!         let n: i32 = serde_json::from_slice(&args.unwrap()).unwrap();
+//!         Ok(serde_json::to_vec(&(n * 2)).unwrap())
+//!     })
+//!     .once();
 //!
 //! let run = env.execute(|ctx| async move {
 //!     let out = ctx.execute_activity("double", Some(serde_json::to_vec(&21).unwrap()), Default::default()).await?;
@@ -56,16 +66,100 @@ type NameSuccessListener = Arc<dyn Fn(&str, bool) + Send + Sync>;
 /// A delayed callback: a relative workflow-time delay and a one-shot closure.
 type DelayedEntry = (Duration, Box<dyn FnOnce(&WorkflowContext) + Send>);
 
-/// How a registered activity resolves during a test run.
-#[derive(Clone)]
-enum ActivityMock {
+/// Matches a mock call against an invocation's serialized arguments (Go's
+/// `mock.Anything` / argument-equality semantics).
+#[derive(Clone, Debug, Default)]
+pub enum ArgMatcher {
+    /// Match any arguments — the default (Go's `mock.Anything`).
+    #[default]
+    Any,
+    /// Match when the input bytes parse as JSON equal to this value.
+    /// `Json(Value::Null)` also matches absent (`None`) args.
+    Json(serde_json::Value),
+    /// Match the exact raw input bytes (`None` matches absent args).
+    Bytes(Option<Vec<u8>>),
+}
+
+impl ArgMatcher {
+    fn matches(&self, args: &Option<Vec<u8>>) -> bool {
+        match self {
+            ArgMatcher::Any => true,
+            ArgMatcher::Json(expected) => match args {
+                Some(bytes) => serde_json::from_slice::<serde_json::Value>(bytes)
+                    .map(|actual| actual == *expected)
+                    .unwrap_or(false),
+                None => expected.is_null(),
+            },
+            ArgMatcher::Bytes(expected) => args == expected,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            ArgMatcher::Any => "<any>".to_string(),
+            ArgMatcher::Json(v) => v.to_string(),
+            ArgMatcher::Bytes(Some(b)) => String::from_utf8_lossy(b).into_owned(),
+            ArgMatcher::Bytes(None) => "<none>".to_string(),
+        }
+    }
+}
+
+/// How a matched mock call produces its result.
+#[derive(Clone, Default)]
+enum MockBehavior {
+    /// Registered but not yet configured — invoking it is a harness misconfiguration.
+    #[default]
+    Unset,
     /// Always return this fixed result (Ok bytes or Err reason).
     Value(Result<Vec<u8>, String>),
-    /// Run this closure against the activity's input bytes.
+    /// Run this closure against the invocation's input bytes.
     Func(ActivityClosure),
-    /// Return successive results on successive scheduling (retry simulation); the last
-    /// entry repeats once exhausted.
+    /// Return successive results on successive invocations of *this call* (retry
+    /// simulation); the last entry repeats once exhausted.
     Seq(Vec<Result<Vec<u8>, String>>),
+}
+
+/// One configured mock call: an argument matcher plus its behavior, optional
+/// virtual-time delay, and optional cardinality expectation — the Rust analogue of
+/// Go's `MockCallWrapper` (`Return`/`Run`/`After`/`Times`).
+#[derive(Clone, Default)]
+struct MockCall {
+    matcher: ArgMatcher,
+    behavior: MockBehavior,
+    /// Deliver the result only after this much *virtual* (mock-clock) time.
+    delay: Option<Duration>,
+    /// Expected invocation count for this specific call, checked by
+    /// [`TestRunResult::assert_expectations`].
+    expected_calls: Option<usize>,
+}
+
+/// Which mock table a call lives in (used to key per-call invocation counts).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum MockKind {
+    Activity,
+    ChildWorkflow,
+}
+
+impl MockKind {
+    fn noun(self) -> &'static str {
+        match self {
+            MockKind::Activity => "activity",
+            MockKind::ChildWorkflow => "child workflow",
+        }
+    }
+}
+
+/// Per-call invocation-count key: (table, name, index of the call within the name).
+type CallKey = (MockKind, String, usize);
+
+/// A matcher-scoped cardinality expectation captured at `execute` time.
+#[derive(Clone)]
+struct Expectation {
+    kind: MockKind,
+    name: String,
+    matcher: ArgMatcher,
+    index: usize,
+    expected: usize,
 }
 
 /// Lifecycle listeners fired as the workflow schedules and resolves operations.
@@ -82,21 +176,116 @@ struct Listeners {
 /// A test environment that drives the real `WorkflowContext` to completion in-process.
 #[derive(Default)]
 pub struct WorkflowTestEnv {
-    activity_mocks: HashMap<String, ActivityMock>,
-    child_results: HashMap<String, Result<Vec<u8>, String>>,
+    /// Configured mock calls per activity type, in registration order.
+    activity_mocks: HashMap<String, Vec<MockCall>>,
+    /// Configured mock calls per child-workflow id, in registration order.
+    child_mocks: HashMap<String, Vec<MockCall>>,
+    /// Real activity implementations, executed when no mock call matches (Go's
+    /// `RegisterActivity` fallthrough).
+    registered_activities: HashMap<String, ActivityClosure>,
     signals: Vec<(String, Vec<u8>)>,
     change_versions: HashMap<String, i32>,
     start_time_nanos: i64,
     workflow_id: String,
     run_id: String,
-    /// Expected call counts per activity (cardinality), checked by `assert_expectations`.
-    expected_activity_calls: HashMap<String, usize>,
-    /// The most recently registered activity, so `.once()` / `.times(n)` apply to it.
-    last_registered_activity: Option<String>,
     listeners: Listeners,
     last_completion_result: Option<Vec<u8>>,
     /// Callbacks to fire at workflow-time offsets (drained on `execute`).
     delayed_callbacks: Mutex<Vec<DelayedEntry>>,
+}
+
+/// Fluent configuration for a single mock call, returned by
+/// [`WorkflowTestEnv::on_activity_call`] / [`WorkflowTestEnv::on_child_workflow_call`]
+/// (and the legacy `on_activity*` helpers) — the Rust analogue of Go's
+/// `MockCallWrapper`.
+///
+/// Calls are matched in registration order; the first call whose matcher accepts the
+/// invocation's args (preferring calls whose `.times(n)` budget is not yet exhausted)
+/// wins. Register more-specific matchers before a catch-all `Any` mock.
+pub struct MockCallBuilder<'a> {
+    call: &'a mut MockCall,
+}
+
+impl MockCallBuilder<'_> {
+    /// Match this call only when the invocation's args parse as JSON equal to `args`
+    /// (`serde_json::Value` equality; `json!(null)` also matches absent args).
+    /// Without `with_args*`, the call matches any arguments (Go's `mock.Anything`).
+    pub fn with_args(self, args: serde_json::Value) -> Self {
+        self.call.matcher = ArgMatcher::Json(args);
+        self
+    }
+
+    /// Match this call only on these exact raw input bytes (`None` matches absent args).
+    pub fn with_args_bytes(self, args: Option<Vec<u8>>) -> Self {
+        self.call.matcher = ArgMatcher::Bytes(args);
+        self
+    }
+
+    /// Resolve with this successful result (Go's `.Return(result, nil)`).
+    pub fn returns(self, result: Vec<u8>) -> Self {
+        self.call.behavior = MockBehavior::Value(Ok(result));
+        self
+    }
+
+    /// Resolve as a failure with this reason (Go's `.Return(nil, err)`).
+    pub fn errors(self, reason: impl Into<String>) -> Self {
+        self.call.behavior = MockBehavior::Value(Err(reason.into()));
+        self
+    }
+
+    /// Resolve by running `func` against the invocation's input bytes — it can inspect
+    /// the args and compute the result (Go's `.Run(fn)` + returning from the mock).
+    ///
+    /// Note: the closure runs when the operation is *scheduled*; with
+    /// [`after`](Self::after) only the delivery of its result is delayed.
+    pub fn runs<F>(self, func: F) -> Self
+    where
+        F: Fn(Option<Vec<u8>>) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    {
+        self.call.behavior = MockBehavior::Func(Arc::new(func));
+        self
+    }
+
+    /// Resolve with successive results on successive invocations of this call (retry
+    /// simulation); the last entry repeats once exhausted.
+    ///
+    /// Panics if `results` is empty (an empty sequence is a harness misconfiguration,
+    /// not a valid mock).
+    pub fn returns_sequence(self, results: Vec<Result<Vec<u8>, String>>) -> Self {
+        assert!(
+            !results.is_empty(),
+            "returns_sequence requires at least one result"
+        );
+        self.call.behavior = MockBehavior::Seq(results);
+        self
+    }
+
+    /// Deliver the result only after `delay` of *virtual* (mock-clock) time — the
+    /// completion is scheduled on the environment's virtual clock, exactly like a
+    /// timer, so it interleaves deterministically with timers and other delayed
+    /// completions in deadline order (Go's `.After(d)`).
+    pub fn after(self, delay: Duration) -> Self {
+        self.call.delay = Some(delay);
+        self
+    }
+
+    /// Expect this call to be invoked exactly once (Go's `.Once()`). Verified by
+    /// [`TestRunResult::assert_expectations`].
+    pub fn once(self) -> Self {
+        self.times(1)
+    }
+
+    /// Expect this call to be invoked exactly `n` times (Go's `.Times(n)`). Verified
+    /// by [`TestRunResult::assert_expectations`].
+    pub fn times(self, n: usize) -> Self {
+        self.call.expected_calls = Some(n);
+        self
+    }
+
+    /// Expect this call to never be invoked (Go's `.Never()`).
+    pub fn never(self) -> Self {
+        self.times(0)
+    }
 }
 
 impl WorkflowTestEnv {
@@ -108,27 +297,75 @@ impl WorkflowTestEnv {
         }
     }
 
-    /// Mock an activity to always return `result` (encoded bytes).
-    pub fn on_activity(&mut self, activity_type: &str, result: Vec<u8>) -> &mut Self {
-        self.register_activity(activity_type, ActivityMock::Value(Ok(result)))
+    /// Register a new mock call for an activity type and return its fluent
+    /// configuration (Go's `OnActivity`): chain
+    /// [`with_args`](MockCallBuilder::with_args) /
+    /// [`returns`](MockCallBuilder::returns) / [`errors`](MockCallBuilder::errors) /
+    /// [`runs`](MockCallBuilder::runs) / [`after`](MockCallBuilder::after) /
+    /// [`once`](MockCallBuilder::once) / [`times`](MockCallBuilder::times).
+    ///
+    /// Multiple calls may be registered for the same activity type — e.g. different
+    /// args yielding different results. Calls match in registration order (see
+    /// [`MockCallBuilder`]).
+    pub fn on_activity_call(&mut self, activity_type: &str) -> MockCallBuilder<'_> {
+        Self::new_mock_call(&mut self.activity_mocks, activity_type)
     }
 
-    /// Mock an activity to always fail with `reason`.
-    pub fn on_activity_error(&mut self, activity_type: &str, reason: &str) -> &mut Self {
-        self.register_activity(activity_type, ActivityMock::Value(Err(reason.to_string())))
+    /// Register a new mock call for a child workflow (by workflow id) and return its
+    /// fluent configuration, mirroring [`on_activity_call`](Self::on_activity_call).
+    pub fn on_child_workflow_call(&mut self, workflow_id: &str) -> MockCallBuilder<'_> {
+        Self::new_mock_call(&mut self.child_mocks, workflow_id)
     }
 
-    /// Mock an activity by running `func` against its input bytes (real-or-mocked).
-    pub fn on_activity_fn<F>(&mut self, activity_type: &str, func: F) -> &mut Self
+    fn new_mock_call<'a>(
+        mocks: &'a mut HashMap<String, Vec<MockCall>>,
+        name: &str,
+    ) -> MockCallBuilder<'a> {
+        let calls = mocks.entry(name.to_string()).or_default();
+        calls.push(MockCall::default());
+        MockCallBuilder {
+            call: calls.last_mut().expect("call just pushed"),
+        }
+    }
+
+    /// Register a *real* activity implementation, executed whenever the activity is
+    /// invoked and no mock call matches its arguments (Go's `RegisterActivity`
+    /// fallthrough). An invocation with neither a matching mock nor a registered
+    /// implementation fails the operation with a clear message.
+    pub fn register_activity<F>(&mut self, activity_type: &str, func: F) -> &mut Self
     where
         F: Fn(Option<Vec<u8>>) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     {
-        self.register_activity(activity_type, ActivityMock::Func(Arc::new(func)))
+        self.registered_activities
+            .insert(activity_type.to_string(), Arc::new(func));
+        self
+    }
+
+    /// Mock an activity to always return `result` (encoded bytes).
+    /// Shorthand for `on_activity_call(activity_type).returns(result)`.
+    pub fn on_activity(&mut self, activity_type: &str, result: Vec<u8>) -> MockCallBuilder<'_> {
+        self.on_activity_call(activity_type).returns(result)
+    }
+
+    /// Mock an activity to always fail with `reason`.
+    /// Shorthand for `on_activity_call(activity_type).errors(reason)`.
+    pub fn on_activity_error(&mut self, activity_type: &str, reason: &str) -> MockCallBuilder<'_> {
+        self.on_activity_call(activity_type).errors(reason)
+    }
+
+    /// Mock an activity by running `func` against its input bytes.
+    /// Shorthand for `on_activity_call(activity_type).runs(func)`.
+    pub fn on_activity_fn<F>(&mut self, activity_type: &str, func: F) -> MockCallBuilder<'_>
+    where
+        F: Fn(Option<Vec<u8>>) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    {
+        self.on_activity_call(activity_type).runs(func)
     }
 
     /// Mock an activity to return successive results on successive invocations — the
     /// building block for retry simulation (e.g. fail once, then succeed). The last
     /// result repeats once the sequence is exhausted.
+    /// Shorthand for `on_activity_call(activity_type).returns_sequence(results)`.
     ///
     /// Panics if `results` is empty (an empty sequence is a harness misconfiguration,
     /// not a valid mock).
@@ -136,47 +373,29 @@ impl WorkflowTestEnv {
         &mut self,
         activity_type: &str,
         results: Vec<Result<Vec<u8>, String>>,
-    ) -> &mut Self {
+    ) -> MockCallBuilder<'_> {
         assert!(
             !results.is_empty(),
             "on_activity_attempts requires at least one result for '{activity_type}'"
         );
-        self.register_activity(activity_type, ActivityMock::Seq(results))
-    }
-
-    fn register_activity(&mut self, activity_type: &str, mock: ActivityMock) -> &mut Self {
-        self.activity_mocks.insert(activity_type.to_string(), mock);
-        self.last_registered_activity = Some(activity_type.to_string());
-        self
-    }
-
-    /// Assert the most recently registered activity is scheduled exactly once
-    /// (Go's `.Once()`). Verified by [`TestRunResult::assert_expectations`].
-    pub fn once(&mut self) -> &mut Self {
-        self.times(1)
-    }
-
-    /// Assert the most recently registered activity is scheduled exactly `n` times
-    /// (Go's `.Times(n)`). Verified by [`TestRunResult::assert_expectations`].
-    pub fn times(&mut self, n: usize) -> &mut Self {
-        if let Some(name) = self.last_registered_activity.clone() {
-            self.expected_activity_calls.insert(name, n);
-        }
-        self
+        self.on_activity_call(activity_type)
+            .returns_sequence(results)
     }
 
     /// Mock a child workflow (by workflow id) to return `result`.
-    pub fn on_child_workflow(&mut self, workflow_id: &str, result: Vec<u8>) -> &mut Self {
-        self.child_results
-            .insert(workflow_id.to_string(), Ok(result));
-        self
+    /// Shorthand for `on_child_workflow_call(workflow_id).returns(result)`.
+    pub fn on_child_workflow(&mut self, workflow_id: &str, result: Vec<u8>) -> MockCallBuilder<'_> {
+        self.on_child_workflow_call(workflow_id).returns(result)
     }
 
     /// Mock a child workflow (by workflow id) to fail with `reason`.
-    pub fn on_child_workflow_error(&mut self, workflow_id: &str, reason: &str) -> &mut Self {
-        self.child_results
-            .insert(workflow_id.to_string(), Err(reason.to_string()));
-        self
+    /// Shorthand for `on_child_workflow_call(workflow_id).errors(reason)`.
+    pub fn on_child_workflow_error(
+        &mut self,
+        workflow_id: &str,
+        reason: &str,
+    ) -> MockCallBuilder<'_> {
+        self.on_child_workflow_call(workflow_id).errors(reason)
     }
 
     /// Queue a signal to be delivered to the workflow before it runs.
@@ -312,12 +531,14 @@ impl WorkflowTestEnv {
     {
         let executed = Arc::new(Mutex::new(Vec::new()));
         let task_lists = Arc::new(Mutex::new(HashMap::new()));
+        let call_counts = Arc::new(Mutex::new(HashMap::new()));
         let resolver = Arc::new(MockResolver {
             activity_mocks: self.activity_mocks.clone(),
-            child_results: self.child_results.clone(),
+            child_mocks: self.child_mocks.clone(),
+            registered_activities: self.registered_activities.clone(),
             executed_activities: executed.clone(),
             scheduled_task_lists: task_lists.clone(),
-            call_indices: Arc::new(Mutex::new(HashMap::new())),
+            call_counts: call_counts.clone(),
             listeners: self.listeners.clone(),
         });
 
@@ -352,26 +573,70 @@ impl WorkflowTestEnv {
         // query-handler registry the workflow populated (Go keeps the workflow state
         // around once the run finishes).
         let query_context = driver.context();
+        let observed_call_counts = call_counts.lock().unwrap().clone();
         TestRunResult {
             outcome,
             executed_activities,
             scheduled_task_lists,
             commands,
-            expected_activity_calls: self.expected_activity_calls.clone(),
+            expectations: self.collect_expectations(),
+            call_counts: observed_call_counts,
             query_context,
         }
+    }
+
+    /// Snapshot every matcher-scoped cardinality expectation (`.once()` / `.times(n)`).
+    fn collect_expectations(&self) -> Vec<Expectation> {
+        let collect = |kind: MockKind, mocks: &HashMap<String, Vec<MockCall>>| {
+            let mut expectations: Vec<Expectation> = mocks
+                .iter()
+                .flat_map(|(name, calls)| {
+                    calls.iter().enumerate().filter_map(move |(index, call)| {
+                        call.expected_calls.map(|expected| Expectation {
+                            kind,
+                            name: name.clone(),
+                            matcher: call.matcher.clone(),
+                            index,
+                            expected,
+                        })
+                    })
+                })
+                .collect();
+            // Deterministic assertion order regardless of HashMap iteration.
+            expectations.sort_by(|a, b| (&a.name, a.index).cmp(&(&b.name, b.index)));
+            expectations
+        };
+
+        let mut all = collect(MockKind::Activity, &self.activity_mocks);
+        all.extend(collect(MockKind::ChildWorkflow, &self.child_mocks));
+        all
     }
 }
 
 struct MockResolver {
-    activity_mocks: HashMap<String, ActivityMock>,
-    child_results: HashMap<String, Result<Vec<u8>, String>>,
+    activity_mocks: HashMap<String, Vec<MockCall>>,
+    child_mocks: HashMap<String, Vec<MockCall>>,
+    registered_activities: HashMap<String, ActivityClosure>,
     executed_activities: Arc<Mutex<Vec<String>>>,
     /// The task list each activity type was last scheduled on (for session routing).
     scheduled_task_lists: Arc<Mutex<HashMap<String, String>>>,
-    /// Per-activity invocation counter, for `Seq` mocks.
-    call_indices: Arc<Mutex<HashMap<String, usize>>>,
+    /// Per-mock-call invocation counter — drives `Seq` behavior, `.times(n)` call
+    /// selection, and matcher-scoped `assert_expectations`.
+    call_counts: Arc<Mutex<HashMap<CallKey, usize>>>,
     listeners: Listeners,
+}
+
+/// The outcome of dispatching one invocation against the mock tables.
+enum Dispatched {
+    /// A mock call matched; its raw result plus the call's optional virtual-time delay.
+    Mock {
+        result: Result<Vec<u8>, String>,
+        delay: Option<Duration>,
+    },
+    /// No mock call matched, but a registered real implementation ran.
+    Real(Result<Vec<u8>, String>),
+    /// Neither a matching mock nor a real implementation: a harness misconfiguration.
+    Misconfigured(String),
 }
 
 /// Build a production-equivalent activity failure (so a workflow that matches on
@@ -385,26 +650,103 @@ fn activity_failure(reason: impl Into<String>) -> DefaultWorkflowError {
     })
 }
 
+/// Render invocation args for diagnostics.
+fn describe_args(args: &Option<Vec<u8>>) -> String {
+    match args {
+        Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        None => "<none>".to_string(),
+    }
+}
+
 impl MockResolver {
-    /// Resolve an activity's raw `Result<bytes, reason>`, advancing the per-activity
-    /// call index for sequence mocks.
-    fn activity_result(
-        &self,
-        activity_type: &str,
-        args: Option<Vec<u8>>,
-    ) -> Result<Vec<u8>, String> {
-        match self.activity_mocks.get(activity_type) {
-            Some(ActivityMock::Value(v)) => v.clone(),
-            Some(ActivityMock::Func(func)) => func(args),
-            Some(ActivityMock::Seq(results)) if !results.is_empty() => {
-                let mut indices = self.call_indices.lock().unwrap();
-                let idx = indices.entry(activity_type.to_string()).or_insert(0);
-                let result = results[(*idx).min(results.len() - 1)].clone();
-                *idx += 1;
-                result
+    /// Dispatch one invocation: find the matching mock call (registration order,
+    /// preferring calls whose `.times(n)` budget is not yet exhausted), falling
+    /// through to a registered real activity implementation when no mock matches,
+    /// and to a clear misconfiguration error when neither exists.
+    fn dispatch(&self, kind: MockKind, name: &str, args: &Option<Vec<u8>>) -> Dispatched {
+        let mocks = match kind {
+            MockKind::Activity => &self.activity_mocks,
+            MockKind::ChildWorkflow => &self.child_mocks,
+        };
+
+        let calls = mocks.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        let matching: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.matcher.matches(args))
+            .map(|(index, _)| index)
+            .collect();
+
+        if let Some(&first) = matching.first() {
+            let (chosen, prior) = {
+                let mut counts = self.call_counts.lock().unwrap();
+                // Prefer the first matching call that can still absorb an invocation;
+                // once all matching budgets are exhausted, reuse the first match (the
+                // over-call is then surfaced by `assert_expectations`).
+                let chosen = matching
+                    .iter()
+                    .copied()
+                    .find(|&index| {
+                        let prior = counts
+                            .get(&(kind, name.to_string(), index))
+                            .copied()
+                            .unwrap_or(0);
+                        calls[index].expected_calls.is_none_or(|n| prior < n)
+                    })
+                    .unwrap_or(first);
+                let prior = counts.entry((kind, name.to_string(), chosen)).or_insert(0);
+                let before = *prior;
+                *prior += 1;
+                (chosen, before)
+            };
+
+            let call = &calls[chosen];
+            let result = match &call.behavior {
+                MockBehavior::Value(v) => v.clone(),
+                MockBehavior::Func(func) => func(args.clone()),
+                MockBehavior::Seq(results) => results[prior.min(results.len() - 1)].clone(),
+                MockBehavior::Unset => {
+                    return Dispatched::Misconfigured(format!(
+                        "mock call for {} '{name}' (args {}) has no configured result; \
+                         use .returns(...), .errors(...) or .runs(...)",
+                        kind.noun(),
+                        call.matcher.describe(),
+                    ))
+                }
+            };
+            return Dispatched::Mock {
+                result,
+                delay: call.delay,
+            };
+        }
+
+        // No mock call matched: fall through to the real implementation if one is
+        // registered (activities only).
+        if kind == MockKind::Activity {
+            if let Some(real) = self.registered_activities.get(name) {
+                return Dispatched::Real(real(args.clone()));
             }
-            // No mock registered (or empty sequence) is a harness misconfiguration.
-            _ => Err(format!("no mock registered for activity '{activity_type}'")),
+        }
+
+        if calls.is_empty() {
+            Dispatched::Misconfigured(match kind {
+                MockKind::Activity => format!(
+                    "no mock registered and no real implementation registered for \
+                     activity '{name}'; mock it with on_activity_call(...) or register \
+                     it with register_activity(...)"
+                ),
+                MockKind::ChildWorkflow => {
+                    format!("no mock registered for child workflow '{name}'")
+                }
+            })
+        } else {
+            Dispatched::Misconfigured(format!(
+                "no mock call for {} '{name}' matches args {} ({} mock call(s) \
+                 registered), and no real implementation to fall back to",
+                kind.noun(),
+                describe_args(args),
+                calls.len(),
+            ))
         }
     }
 }
@@ -425,36 +767,50 @@ impl CommandResolver for MockResolver {
                     listener(&c.activity_type);
                 }
 
-                let result = self.activity_result(&c.activity_type, c.args.clone());
+                let dispatched = self.dispatch(MockKind::Activity, &c.activity_type, &c.args);
+                let (result, delay, misconfigured) = match dispatched {
+                    Dispatched::Mock { result, delay } => (result, delay, false),
+                    Dispatched::Real(result) => (result, None, false),
+                    Dispatched::Misconfigured(message) => (Err(message), None, true),
+                };
                 for listener in &self.listeners.activity_completed {
                     listener(&c.activity_type, result.is_ok());
                 }
-                match result {
-                    Ok(bytes) => Resolution::Done(Ok(bytes)),
-                    Err(reason) if self.activity_mocks.contains_key(&c.activity_type) => {
-                        Resolution::Done(Err(activity_failure(reason)))
-                    }
-                    // Distinguish a misconfiguration from a simulated failure.
-                    Err(reason) => Resolution::Done(Err(WorkflowError::message(reason))),
+                let mapped = match result {
+                    Ok(bytes) => Ok(bytes),
+                    // Distinguish a misconfiguration from a simulated/real failure.
+                    Err(message) if misconfigured => Err(WorkflowError::message(message)),
+                    Err(reason) => Err(activity_failure(reason)),
+                };
+                match delay {
+                    // Deliver at the call's virtual-clock deadline (`.after(...)`).
+                    Some(delay) => Resolution::DelayedDone(delay, mapped),
+                    None => Resolution::Done(mapped),
                 }
             }
             WorkflowCommand::StartChildWorkflow(c) => {
                 for listener in &self.listeners.child_scheduled {
                     listener(&c.workflow_id);
                 }
-                let result = self.child_results.get(&c.workflow_id);
+
+                let dispatched = self.dispatch(MockKind::ChildWorkflow, &c.workflow_id, &c.args);
+                let (result, delay, misconfigured) = match dispatched {
+                    Dispatched::Mock { result, delay } => (result, delay, false),
+                    // No real fallthrough for children; `dispatch` never returns it.
+                    Dispatched::Real(result) => (result, None, false),
+                    Dispatched::Misconfigured(message) => (Err(message), None, true),
+                };
                 for listener in &self.listeners.child_completed {
-                    listener(&c.workflow_id, matches!(result, Some(Ok(_))));
+                    listener(&c.workflow_id, result.is_ok());
                 }
-                match result {
-                    Some(Ok(bytes)) => Resolution::Done(Ok(bytes.clone())),
-                    Some(Err(reason)) => {
-                        Resolution::Done(Err(WorkflowError::child_workflow_failed(reason.clone())))
-                    }
-                    None => Resolution::Done(Err(WorkflowError::message(format!(
-                        "no mock registered for child workflow '{}'",
-                        c.workflow_id
-                    )))),
+                let mapped = match result {
+                    Ok(bytes) => Ok(bytes),
+                    Err(message) if misconfigured => Err(WorkflowError::message(message)),
+                    Err(reason) => Err(WorkflowError::child_workflow_failed(reason)),
+                };
+                match delay {
+                    Some(delay) => Resolution::DelayedDone(delay, mapped),
+                    None => Resolution::Done(mapped),
                 }
             }
             WorkflowCommand::StartTimer(_) => {
@@ -478,7 +834,10 @@ pub struct TestRunResult {
     executed_activities: Vec<String>,
     scheduled_task_lists: HashMap<String, String>,
     commands: Vec<CommandRecord>,
-    expected_activity_calls: HashMap<String, usize>,
+    /// Matcher-scoped cardinality expectations captured at `execute` time.
+    expectations: Vec<Expectation>,
+    /// Actual per-mock-call invocation counts observed during the run.
+    call_counts: HashMap<CallKey, usize>,
     /// A context clone sharing the query-handler registry the workflow populated, so
     /// queries remain answerable after the run completes.
     query_context: WorkflowContext,
@@ -585,13 +944,37 @@ impl TestRunResult {
 
     /// Verify every cardinality expectation (`.once()` / `.times(n)`); panics on a
     /// mismatch (Go's `AssertExpectations`).
+    ///
+    /// Expectations are matcher-scoped: each configured mock call is checked against
+    /// the number of invocations *it* absorbed, so two `.with_args(...)` mocks of the
+    /// same activity each carry their own expectation.
     pub fn assert_expectations(&self) {
-        for (activity, &expected) in &self.expected_activity_calls {
-            let actual = self.activity_call_count(activity);
-            assert_eq!(
-                actual, expected,
-                "activity '{activity}' expected {expected} call(s), got {actual}"
-            );
+        for expectation in &self.expectations {
+            let actual = self
+                .call_counts
+                .get(&(
+                    expectation.kind,
+                    expectation.name.clone(),
+                    expectation.index,
+                ))
+                .copied()
+                .unwrap_or(0);
+            let noun = expectation.kind.noun();
+            let name = &expectation.name;
+            let expected = expectation.expected;
+            match &expectation.matcher {
+                ArgMatcher::Any => assert_eq!(
+                    actual, expected,
+                    "{noun} '{name}' expected {expected} call(s), got {actual}"
+                ),
+                matcher => {
+                    let args = matcher.describe();
+                    assert_eq!(
+                        actual, expected,
+                        "{noun} '{name}' with args {args} expected {expected} call(s), got {actual}"
+                    )
+                }
+            }
         }
     }
 }
@@ -1015,5 +1398,477 @@ mod tests {
             Some(Err(e)) => assert!(e.to_string().contains("no mock registered")),
             other => panic!("expected a failure for the unmocked activity, got {other:?}"),
         }
+    }
+
+    // -------------------------------------------------------------------------------
+    // Issue #68: mock ergonomics parity (matchers, returns/runs/after, real-activity
+    // fallback).
+    // -------------------------------------------------------------------------------
+
+    fn json_args<T: serde::Serialize>(value: &T) -> Option<Vec<u8>> {
+        Some(serde_json::to_vec(value).unwrap())
+    }
+
+    #[test]
+    fn argument_specific_mocks_yield_different_results() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity_call("lookup")
+            .with_args(serde_json::json!("alice"))
+            .returns(b"admin".to_vec());
+        env.on_activity_call("lookup")
+            .with_args(serde_json::json!("bob"))
+            .returns(b"viewer".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let alice = ctx
+                .execute_activity("lookup", json_args(&"alice"), Default::default())
+                .await?;
+            let bob = ctx
+                .execute_activity("lookup", json_args(&"bob"), Default::default())
+                .await?;
+            Ok([alice, b",".to_vec(), bob].concat())
+        });
+
+        assert_eq!(run.unwrap_output(), b"admin,viewer".to_vec());
+    }
+
+    #[test]
+    fn specific_matcher_registered_before_any_fallback_wins() {
+        let mut env = WorkflowTestEnv::new();
+        // Registration order matters: the specific matcher must come first, the
+        // catch-all Any mock last.
+        env.on_activity_call("lookup")
+            .with_args(serde_json::json!("alice"))
+            .returns(b"admin".to_vec());
+        env.on_activity_call("lookup").returns(b"default".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let alice = ctx
+                .execute_activity("lookup", json_args(&"alice"), Default::default())
+                .await?;
+            let other = ctx
+                .execute_activity("lookup", json_args(&"zed"), Default::default())
+                .await?;
+            Ok([alice, b",".to_vec(), other].concat())
+        });
+
+        assert_eq!(run.unwrap_output(), b"admin,default".to_vec());
+    }
+
+    #[test]
+    fn with_args_bytes_matches_exact_raw_input() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity_call("op")
+            .with_args_bytes(Some(b"raw-input".to_vec()))
+            .returns(b"matched".to_vec());
+        env.on_activity_call("op").returns(b"fallback".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let matched = ctx
+                .execute_activity("op", Some(b"raw-input".to_vec()), Default::default())
+                .await?;
+            let fallback = ctx
+                .execute_activity("op", Some(b"other".to_vec()), Default::default())
+                .await?;
+            Ok([matched, b",".to_vec(), fallback].concat())
+        });
+
+        assert_eq!(run.unwrap_output(), b"matched,fallback".to_vec());
+    }
+
+    #[test]
+    fn errors_with_matcher_propagates_as_activity_failure() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity_call("charge")
+            .with_args(serde_json::json!("visa"))
+            .errors("card declined");
+        env.on_activity_call("charge").returns(b"ok".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("charge", json_args(&"visa"), Default::default())
+                .await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => assert!(e.to_string().contains("card declined")),
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn runs_fn_inspects_args_and_computes_result() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity_call("double").runs(|args| {
+            let n: i32 = serde_json::from_slice(&args.unwrap()).unwrap();
+            Ok(serde_json::to_vec(&(n * 2)).unwrap())
+        });
+
+        let run = env.execute(|ctx| async move {
+            let a = ctx
+                .execute_activity("double", json_args(&21), Default::default())
+                .await?;
+            let b = ctx
+                .execute_activity("double", json_args(&100), Default::default())
+                .await?;
+            Ok([a, b].concat())
+        });
+
+        let out = String::from_utf8(run.unwrap_output()).unwrap();
+        assert_eq!(out, "42200"); // 42 then 200, concatenated JSON numbers
+    }
+
+    #[test]
+    fn after_delay_advances_virtual_clock() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.on_activity_call("slow")
+            .returns(Vec::new())
+            .after(Duration::from_secs(30));
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("slow", None, Default::default())
+                .await?;
+            Ok(ctx.now().timestamp().to_string().into_bytes())
+        });
+
+        let secs: i64 = String::from_utf8(run.unwrap_output())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            secs, 30,
+            "the .after(30s) completion must advance the virtual clock by 30s"
+        );
+    }
+
+    #[test]
+    fn after_delays_complete_in_delay_order_not_call_order() {
+        let mut env = WorkflowTestEnv::new();
+        // Scheduled first, completes last.
+        env.on_activity_call("slow")
+            .returns(b"s".to_vec())
+            .after(Duration::from_secs(100));
+        // Scheduled second, completes first.
+        env.on_activity_call("fast")
+            .returns(b"f".to_vec())
+            .after(Duration::from_secs(10));
+
+        let run = env.execute(|ctx| async move {
+            let slow = ctx.execute_activity("slow", None, Default::default());
+            let fast = ctx.execute_activity("fast", None, Default::default());
+            futures::pin_mut!(slow, fast);
+            // select polls `slow` first, so a win by `fast` proves delay ordering.
+            let winner = match futures::future::select(slow, fast).await {
+                futures::future::Either::Left(_) => "slow",
+                futures::future::Either::Right(_) => "fast",
+            };
+            Ok(winner.as_bytes().to_vec())
+        });
+
+        assert_eq!(
+            run.unwrap_output(),
+            b"fast".to_vec(),
+            "completion must follow the .after delays, not the scheduling order"
+        );
+    }
+
+    #[test]
+    fn after_delay_interleaves_with_workflow_timers_on_virtual_clock() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.on_activity_call("op")
+            .returns(Vec::new())
+            .after(Duration::from_secs(5));
+
+        let run = env.execute(|ctx| async move {
+            let activity = ctx.execute_activity("op", None, Default::default());
+            let timer = ctx.sleep(Duration::from_secs(2));
+            futures::pin_mut!(activity, timer);
+            // The 2s timer beats the 5s-delayed activity even though the activity was
+            // scheduled first...
+            let activity = match futures::future::select(activity, timer).await {
+                futures::future::Either::Left(_) => panic!("activity must not beat the 2s timer"),
+                futures::future::Either::Right((_, activity)) => activity,
+            };
+            assert_eq!(ctx.now().timestamp(), 2);
+            // ...and the activity still completes at its own virtual deadline (t=5s).
+            activity.await?;
+            Ok(ctx.now().timestamp().to_string().into_bytes())
+        });
+
+        let secs: i64 = String::from_utf8(run.unwrap_output())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(secs, 5);
+    }
+
+    #[test]
+    fn unmocked_registered_activity_executes_real_implementation() {
+        let mut env = WorkflowTestEnv::new();
+        env.register_activity("double", |args| {
+            let n: i32 = serde_json::from_slice(&args.unwrap()).unwrap();
+            Ok(serde_json::to_vec(&(n * 2)).unwrap())
+        });
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("double", json_args(&21), Default::default())
+                .await
+        });
+
+        let n: i32 = serde_json::from_slice(&run.unwrap_output()).unwrap();
+        assert_eq!(n, 42, "the real registered implementation must run");
+    }
+
+    #[test]
+    fn mock_arg_mismatch_falls_through_to_real_implementation() {
+        let mut env = WorkflowTestEnv::new();
+        // Mock only pins the n=1 case; everything else runs the real activity.
+        env.on_activity_call("double")
+            .with_args(serde_json::json!(1))
+            .returns(serde_json::to_vec(&100).unwrap());
+        env.register_activity("double", |args| {
+            let n: i32 = serde_json::from_slice(&args.unwrap()).unwrap();
+            Ok(serde_json::to_vec(&(n * 2)).unwrap())
+        });
+
+        let run = env.execute(|ctx| async move {
+            let mocked = ctx
+                .execute_activity("double", json_args(&1), Default::default())
+                .await?;
+            let real = ctx
+                .execute_activity("double", json_args(&21), Default::default())
+                .await?;
+            Ok([mocked, real].concat())
+        });
+
+        let out = String::from_utf8(run.unwrap_output()).unwrap();
+        assert_eq!(out, "10042", "mocked 100 for n=1, real 42 for n=21");
+    }
+
+    #[test]
+    fn real_implementation_failure_propagates_as_activity_failure() {
+        let mut env = WorkflowTestEnv::new();
+        env.register_activity("flaky", |_| Err("disk on fire".to_string()));
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("flaky", None, Default::default())
+                .await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => assert!(e.to_string().contains("disk on fire")),
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unmocked_unregistered_activity_fails_with_clear_message() {
+        let env = WorkflowTestEnv::new();
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("ghost", None, Default::default())
+                .await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => {
+                let message = e.to_string();
+                assert!(message.contains("no mock registered"), "got: {message}");
+                assert!(
+                    message.contains("no real implementation registered"),
+                    "got: {message}"
+                );
+                assert!(message.contains("'ghost'"), "got: {message}");
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unconfigured_mock_call_fails_with_clear_message() {
+        let mut env = WorkflowTestEnv::new();
+        // Registered but never given .returns/.errors/.runs.
+        env.on_activity_call("op");
+
+        let run =
+            env.execute(
+                |ctx| async move { ctx.execute_activity("op", None, Default::default()).await },
+            );
+
+        match run.output_result() {
+            Some(Err(e)) => assert!(
+                e.to_string().contains("has no configured result"),
+                "got: {e}"
+            ),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn matcher_scoped_expectations_are_satisfied_per_call() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity_call("op")
+            .with_args(serde_json::json!(1))
+            .returns(b"a".to_vec())
+            .once();
+        env.on_activity_call("op")
+            .with_args(serde_json::json!(2))
+            .returns(b"b".to_vec())
+            .times(2);
+        env.on_activity_call("op")
+            .with_args(serde_json::json!(9))
+            .returns(b"c".to_vec())
+            .never();
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("op", json_args(&1), Default::default())
+                .await?;
+            ctx.execute_activity("op", json_args(&2), Default::default())
+                .await?;
+            ctx.execute_activity("op", json_args(&2), Default::default())
+                .await?;
+            Ok(Vec::new())
+        });
+
+        run.assert_expectations();
+        // Name-level count still reflects all three invocations.
+        assert_eq!(run.activity_call_count("op"), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "activity 'op' with args 5 expected 1 call(s), got 0")]
+    fn unmet_matcher_scoped_expectation_panics() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity_call("op")
+            .with_args(serde_json::json!(1))
+            .returns(b"a".to_vec());
+        // This matcher-scoped expectation is never satisfied.
+        env.on_activity_call("op")
+            .with_args(serde_json::json!(5))
+            .returns(b"b".to_vec())
+            .once();
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("op", json_args(&1), Default::default())
+                .await
+        });
+        run.assert_expectations();
+    }
+
+    #[test]
+    #[should_panic(expected = "expected 1 call(s), got 2")]
+    fn overrun_matcher_scoped_expectation_panics() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity_call("op").returns(b"a".to_vec()).once();
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("op", None, Default::default()).await?;
+            ctx.execute_activity("op", None, Default::default()).await
+        });
+        run.assert_expectations();
+    }
+
+    #[test]
+    fn exhausted_call_budget_moves_to_next_matching_call() {
+        let mut env = WorkflowTestEnv::new();
+        // testify-style consecutive returns: first invocation gets "first" (budget 1),
+        // the second falls through to the next matching call.
+        env.on_activity_call("step")
+            .returns(b"first".to_vec())
+            .once();
+        env.on_activity_call("step")
+            .returns(b"second".to_vec())
+            .once();
+
+        let run = env.execute(|ctx| async move {
+            let a = ctx
+                .execute_activity("step", None, Default::default())
+                .await?;
+            let b = ctx
+                .execute_activity("step", None, Default::default())
+                .await?;
+            Ok([a, b",".to_vec(), b].concat())
+        });
+
+        run.assert_expectations();
+        assert_eq!(run.unwrap_output(), b"first,second".to_vec());
+    }
+
+    #[test]
+    fn child_workflow_argument_matching_and_cardinality() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_child_workflow_call("child-1")
+            .with_args(serde_json::json!("a"))
+            .returns(b"ra".to_vec())
+            .once();
+        env.on_child_workflow_call("child-1")
+            .with_args(serde_json::json!("b"))
+            .returns(b"rb".to_vec())
+            .once();
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            let first = ctx
+                .execute_child_workflow("Child", json_args(&"a"), options.clone())
+                .await?;
+            let second = ctx
+                .execute_child_workflow("Child", json_args(&"b"), options)
+                .await?;
+            Ok([first, b",".to_vec(), second].concat())
+        });
+
+        run.assert_expectations();
+        assert_eq!(run.unwrap_output(), b"ra,rb".to_vec());
+    }
+
+    #[test]
+    #[should_panic(expected = "child workflow 'child-1' with args \"b\" expected 1 call(s), got 0")]
+    fn unmet_child_workflow_expectation_panics() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_child_workflow_call("child-1")
+            .with_args(serde_json::json!("a"))
+            .returns(b"ra".to_vec());
+        env.on_child_workflow_call("child-1")
+            .with_args(serde_json::json!("b"))
+            .returns(b"rb".to_vec())
+            .once();
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", json_args(&"a"), options)
+                .await
+        });
+        run.assert_expectations();
+    }
+
+    #[test]
+    fn child_workflow_after_delay_advances_virtual_clock() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.on_child_workflow_call("child-1")
+            .returns(Vec::new())
+            .after(Duration::from_secs(20));
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", None, options).await?;
+            Ok(ctx.now().timestamp().to_string().into_bytes())
+        });
+
+        let secs: i64 = String::from_utf8(run.unwrap_output())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(secs, 20);
     }
 }
