@@ -484,13 +484,7 @@ impl ActivityTaskHandler {
                 Err(e)
             }
             Err(panic_payload) => {
-                let panic_msg = if let Some(s) = panic_payload.downcast_ref::<String>() {
-                    s.clone()
-                } else if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                    s.to_string()
-                } else {
-                    "Unknown panic".to_string()
-                };
+                let panic_msg = crate::panic_capture::panic_message(panic_payload.as_ref());
                 // The panic hook stashed the backtrace on this thread during
                 // unwinding; recover it now (empty if unavailable).
                 let stack_trace =

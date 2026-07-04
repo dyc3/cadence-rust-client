@@ -9,6 +9,7 @@ use crate::local_activity_queue::{LocalActivityQueue, LocalActivityTask};
 use crate::registry::{ActivityError, Registry};
 use crabdance_activity::ActivityContext;
 use crabdance_core::{DataConverter, JsonDataConverter, RetryPolicy};
+use futures::FutureExt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::Semaphore;
@@ -131,9 +132,10 @@ impl LocalActivityExecutor {
 
             let ctx = Arc::clone(&self.ctx);
             // Each task — including its retry backoff — runs independently, so a
-            // task sitting in backoff cannot delay unrelated local activities.
-            // The spawned closure is also the natural home for a future
-            // `catch_unwind` (see issue #100) without touching the executor.
+            // task sitting in backoff cannot delay unrelated local activities. A
+            // panic is isolated to its own attempt: `execute_once` wraps the
+            // activity in `catch_unwind` (capturing its backtrace, issue #100), so a
+            // panicking activity never takes down the executor or its peers.
             tokio::spawn(async move {
                 // Result is sent directly to the workflow via task.result_sender.
                 let _ = ctx.execute_with_retry(task).await;
@@ -305,16 +307,44 @@ impl ExecutionContext {
         let ctx_ref = &ctx;
         let future = activity.execute(ctx_ref, args);
 
-        // Execute with timeout
+        // Install the process-wide panic backtrace hook so a panic inside the
+        // activity records its stack into a thread-local slot on the *task's*
+        // thread. Idempotent — the regular-activity path installs the same hook.
+        crate::panic_capture::install_panic_backtrace_hook();
+
+        // Execute with timeout. The activity runs on its own spawned task, and the
+        // `catch_unwind` is applied *inside* that task: this keeps the panic and the
+        // `take_captured_backtrace` on the same thread, so the captured stack can be
+        // threaded into the encoded `PanicError` — matching the regular-activity path
+        // (see `panic_capture`). Previously the panic surfaced as a `JoinError` on the
+        // awaiting thread, which could not be correlated with the capture, leaving the
+        // stack empty (issue #100).
         match tokio::time::timeout(remaining, async move {
-            tokio::spawn(future).await.map_err(|e| {
-                // Local activities run on a spawned task, so the panic surfaces as a
-                // JoinError on a different thread than the one that panicked; no
-                // backtrace can be correlated here, so the stack trace is empty (the
-                // panic message is still preserved). The main (non-local) activity
-                // path captures a real stack trace — see `panic_capture`.
-                ActivityError::panicked(format!("Activity panicked: {e}"), String::new())
-            })?
+            let handle = tokio::spawn(async move {
+                match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+                    Ok(activity_result) => activity_result,
+                    Err(panic_payload) => {
+                        let panic_msg = crate::panic_capture::panic_message(panic_payload.as_ref());
+                        // The hook stashed the backtrace on this task's thread during
+                        // unwinding; recover it now (empty only if unavailable).
+                        let stack_trace =
+                            crate::panic_capture::take_captured_backtrace().unwrap_or_default();
+                        Err(ActivityError::panicked(
+                            format!("Activity panicked: {panic_msg}"),
+                            stack_trace,
+                        ))
+                    }
+                }
+            });
+            // A `JoinError` here is not a panic (those are caught above) but a task
+            // abort/cancel; surface it as a panic error with no stack.
+            match handle.await {
+                Ok(result) => result,
+                Err(join_err) => Err(ActivityError::panicked(
+                    format!("Activity task failed: {join_err}"),
+                    String::new(),
+                )),
+            }
         })
         .await
         {
@@ -1293,6 +1323,205 @@ mod tests {
             elapsed >= Duration::from_millis(900),
             "rate limiting must pace dispatch (elapsed {elapsed:?}), expected ~1s"
         );
+
+        handle.abort();
+    }
+
+    // Activity that panics with a distinctive message, counting invocations.
+    #[derive(Clone)]
+    struct PanicActivity {
+        attempts: Arc<AtomicI32>,
+    }
+    impl Activity for PanicActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let attempts = self.attempts.clone();
+            Box::pin(async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                panic!("boom in local activity");
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_activity_panic_captures_backtrace() {
+        // A panicking local activity must surface an `ActivityError::Panic` whose
+        // stack trace is non-empty and carries a recognizable frame, and that stack
+        // must survive the `cadenceInternal:Panic` wire encoding — matching the
+        // regular-activity path (issue #100). Previously the panic surfaced as a
+        // `JoinError` on the awaiting thread and the stack was always empty.
+        let registry = Arc::new(WorkflowRegistry::new());
+        let attempts = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "Panic",
+            Box::new(PanicActivity {
+                attempts: attempts.clone(),
+            }),
+        );
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        // No retry policy: the panic fails the attempt exactly once.
+        let (task, result_rx) = make_task("panic-1", "Panic", None);
+        queue.send(task).expect("send task");
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        let result = result_rx.await.expect("receive result");
+        let ActivityError::Panic { error, stack_trace } = result.expect_err("panic must fail")
+        else {
+            panic!("expected ActivityError::Panic");
+        };
+        assert!(
+            error.to_string().contains("boom in local activity"),
+            "panic message must be preserved, got {error}"
+        );
+        assert!(
+            !stack_trace.is_empty(),
+            "local-activity panic must carry a non-empty backtrace"
+        );
+        assert!(
+            stack_trace.contains("local_activity"),
+            "backtrace must contain a recognizable frame, got:\n{stack_trace}"
+        );
+
+        // The stack survives to the `cadenceInternal:Panic` wire encoding.
+        let cadence = crate::error_encoding_bridge::activity_error_to_cadence(
+            &ActivityError::panicked(error.to_string(), stack_trace.clone()),
+        );
+        let (reason, details) = crabdance_core::encode_error_details(&cadence).unwrap();
+        assert_eq!(reason, crabdance_core::ERR_REASON_PANIC);
+        let (_msg, decoded_stack) = crabdance_core::decode_panic_details(&details);
+        assert!(
+            !decoded_stack.is_empty(),
+            "encoded PanicError must carry the captured stack"
+        );
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "panic with no retry policy runs exactly once"
+        );
+
+        handle.abort();
+    }
+
+    // Activity that sleeps far longer than any reasonable timeout.
+    #[derive(Clone)]
+    struct SlowActivity;
+    impl Activity for SlowActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(b"never".to_vec())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_local_activity_timeout_fires_at_configured_duration() {
+        // Regression for the restructured spawn/timeout path: an activity that runs
+        // longer than its schedule-to-close deadline must be timed out at the
+        // configured duration, not run forever.
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity("Slow", Box::new(SlowActivity));
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = LocalActivityTask {
+            activity_id: "slow-1".to_string(),
+            activity_type: "Slow".to_string(),
+            args: None,
+            options: LocalActivityOptions {
+                schedule_to_close_timeout: TIMEOUT,
+                retry_policy: None,
+            },
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            result_sender: result_tx,
+        };
+        queue.send(task).expect("send task");
+
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        let result = result_rx.await.expect("receive result");
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(result, Err(ActivityError::Timeout(_))),
+            "slow activity must time out, got {result:?}"
+        );
+        assert!(
+            elapsed >= TIMEOUT && elapsed < TIMEOUT + Duration::from_secs(1),
+            "timeout must fire at the configured duration (elapsed {elapsed:?})"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_local_activity_panic_does_not_affect_concurrent_tasks() {
+        // A panicking local activity must not take down the executor or its
+        // concurrently-running peers: the panic task fails while every concurrent
+        // success task still completes normally.
+        const SUCCESS_TASKS: usize = 5;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity(
+            "Panic",
+            Box::new(PanicActivity {
+                attempts: Arc::new(AtomicI32::new(0)),
+            }),
+        );
+        registry.register_activity("Fast", Box::new(SuccessActivity));
+
+        let queue = LocalActivityQueue::new();
+        let executor =
+            LocalActivityExecutor::new(registry, queue.clone(), None).with_concurrency_limit(8);
+
+        let (panic_task, panic_rx) = make_task("panic", "Panic", None);
+        queue.send(panic_task).expect("send panic task");
+
+        let mut success_receivers = Vec::new();
+        for i in 0..SUCCESS_TASKS {
+            let (task, rx) = make_task(&format!("fast-{i}"), "Fast", None);
+            queue.send(task).expect("send success task");
+            success_receivers.push(rx);
+        }
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        // The panic task fails...
+        assert!(
+            matches!(
+                panic_rx.await.expect("receive panic result"),
+                Err(ActivityError::Panic { .. })
+            ),
+            "panic task must surface a panic error"
+        );
+        // ...and every concurrent success task still completes.
+        for rx in success_receivers {
+            let result = rx.await.expect("receive success result");
+            assert!(
+                result.is_ok(),
+                "concurrent task must be unaffected by panic"
+            );
+        }
 
         handle.abort();
     }
