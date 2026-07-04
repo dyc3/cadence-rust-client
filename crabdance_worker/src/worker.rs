@@ -358,13 +358,28 @@ impl Worker for CadenceWorker {
             .clone()
             .unwrap_or_else(crate::config::binary_checksum);
 
+        // The worker's sticky task list, when sticky execution is enabled. The
+        // same name is used to poll the sticky list (below) and to advertise the
+        // sticky attributes on decision completions (#117), so the server routes
+        // follow-up decision tasks back to this worker.
+        let sticky_task_list = (!self.options.disable_sticky_execution)
+            .then(|| format!("{}-{}-sticky", self.task_list, self.options.identity));
+
         // Create decision handler
-        let decision_handler = Arc::new(DecisionTaskHandler::new(
+        let mut decision_handler = DecisionTaskHandler::new(
             self.service.clone(),
             executor,
             self.options.identity.clone(),
             binary_checksum,
-        ));
+        );
+        if let Some(sticky_task_list) = sticky_task_list.clone() {
+            decision_handler =
+                decision_handler.with_sticky(crate::handlers::decision::StickyConfig {
+                    task_list: sticky_task_list,
+                    schedule_to_start_timeout: self.options.sticky_schedule_to_start_timeout,
+                });
+        }
+        let decision_handler = Arc::new(decision_handler);
 
         // The session environment (token bucket + resource task list) for the session
         // worker, if enabled. The resource id defaults to the worker identity so each
@@ -455,9 +470,7 @@ impl Worker for CadenceWorker {
                     decision_handler.clone(),
                 );
 
-                if !self.options.disable_sticky_execution {
-                    let sticky_task_list =
-                        format!("{}-{}-sticky", self.task_list, self.options.identity);
+                if let Some(sticky_task_list) = sticky_task_list.clone() {
                     poller = poller.with_sticky_task_list(sticky_task_list);
                 }
 

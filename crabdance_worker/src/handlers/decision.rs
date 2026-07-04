@@ -1,23 +1,58 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt;
 use tracing::{error, info};
 
 use crabdance_core::{CadenceError, TransportError};
-use crabdance_proto::shared::DecisionTaskFailedCause;
+use crabdance_proto::shared::{DecisionTaskFailedCause, TaskList, TaskListKind};
 use crabdance_proto::workflow_service::*;
 
 use crate::executor::workflow::WorkflowExecutor;
 
+/// Sticky execution parameters attached to decision completions when sticky
+/// execution is enabled (Go's `StickyExecutionAttributes`). When present, the
+/// server routes follow-up decision tasks for this execution to the worker's
+/// sticky task list so it can resume from the cached dispatcher state instead of
+/// replaying the full history.
+#[derive(Clone, Debug)]
+pub struct StickyConfig {
+    /// The worker's sticky task list the server should route follow-up decision
+    /// tasks to. Must match the task list the decision poller polls.
+    pub task_list: String,
+    /// Schedule-to-start timeout for tasks dispatched to the sticky task list.
+    pub schedule_to_start_timeout: Duration,
+}
+
+impl StickyConfig {
+    fn to_attributes(&self) -> StickyExecutionAttributes {
+        StickyExecutionAttributes {
+            worker_task_list: Some(TaskList {
+                name: self.task_list.clone(),
+                kind: TaskListKind::Sticky,
+            }),
+            // Round up to whole seconds like Go's `common.Int32Ceil`.
+            schedule_to_start_timeout_seconds: self.schedule_to_start_timeout.as_secs_f64().ceil()
+                as i32,
+        }
+    }
+}
+
 /// Build the `RespondDecisionTaskCompleted` request, threading the worker binary
-/// checksum (#118) into the response.
+/// checksum (#118) and, when sticky execution is enabled, the sticky execution
+/// attributes (#117) into the response.
+///
+/// End-to-end sticky routing (server dispatching the next decision task to the
+/// sticky task list) should be verified against a real Cadence server; this only
+/// populates the request the client sends.
 fn build_completed_request(
     task_token: Vec<u8>,
     decisions: Vec<crabdance_proto::shared::Decision>,
     identity: String,
     binary_checksum: String,
     query_results: HashMap<String, WorkflowQueryResult>,
+    sticky: Option<&StickyConfig>,
 ) -> RespondDecisionTaskCompletedRequest {
     RespondDecisionTaskCompletedRequest {
         task_token,
@@ -27,7 +62,7 @@ fn build_completed_request(
         binary_checksum,
         query_results: Some(query_results),
         force_create_new_decision_task: false,
-        sticky_attributes: None,
+        sticky_attributes: sticky.map(StickyConfig::to_attributes),
         return_new_decision_task: false,
         complete_execution_signal_decision_task: false,
     }
@@ -59,6 +94,9 @@ pub struct DecisionTaskHandler {
     /// Worker binary checksum sent on decision-task responses (Go's per-decision
     /// binary checksum).
     binary_checksum: String,
+    /// Sticky execution parameters, `Some` when sticky execution is enabled.
+    /// When set, decision completions carry `StickyExecutionAttributes` (#117).
+    sticky: Option<StickyConfig>,
 }
 
 impl DecisionTaskHandler {
@@ -73,7 +111,15 @@ impl DecisionTaskHandler {
             executor,
             identity,
             binary_checksum,
+            sticky: None,
         }
+    }
+
+    /// Enable sticky execution so decision completions carry
+    /// `StickyExecutionAttributes` routing follow-up tasks to `config.task_list`.
+    pub fn with_sticky(mut self, config: StickyConfig) -> Self {
+        self.sticky = Some(config);
+        self
     }
 
     pub async fn handle(
@@ -127,6 +173,7 @@ impl DecisionTaskHandler {
                         self.identity.clone(),
                         self.binary_checksum.clone(),
                         query_results,
+                        self.sticky.as_ref(),
                     ))
                     .await;
 
@@ -175,9 +222,55 @@ mod tests {
             "worker-identity".to_string(),
             "abc123checksum".to_string(),
             HashMap::new(),
+            None,
         );
         assert_eq!(req.binary_checksum, "abc123checksum");
         assert_eq!(req.identity, "worker-identity");
+    }
+
+    #[test]
+    fn test_completed_request_carries_sticky_attributes_when_enabled() {
+        let sticky = StickyConfig {
+            task_list: "tasklist-worker1-sticky".to_string(),
+            schedule_to_start_timeout: Duration::from_secs(5),
+        };
+        let req = build_completed_request(
+            vec![1],
+            Vec::new(),
+            "id".to_string(),
+            "cs".to_string(),
+            HashMap::new(),
+            Some(&sticky),
+        );
+        let attrs = req
+            .sticky_attributes
+            .expect("sticky attributes should be set when sticky is enabled");
+        let task_list = attrs.worker_task_list.expect("worker task list");
+        assert_eq!(task_list.name, "tasklist-worker1-sticky");
+        assert_eq!(task_list.kind, TaskListKind::Sticky);
+        assert_eq!(attrs.schedule_to_start_timeout_seconds, 5);
+    }
+
+    #[test]
+    fn test_sticky_schedule_to_start_timeout_rounds_up() {
+        let sticky = StickyConfig {
+            task_list: "sticky".to_string(),
+            schedule_to_start_timeout: Duration::from_millis(2500),
+        };
+        assert_eq!(sticky.to_attributes().schedule_to_start_timeout_seconds, 3);
+    }
+
+    #[test]
+    fn test_completed_request_omits_sticky_attributes_when_disabled() {
+        let req = build_completed_request(
+            vec![1],
+            Vec::new(),
+            "id".to_string(),
+            "cs".to_string(),
+            HashMap::new(),
+            None,
+        );
+        assert!(req.sticky_attributes.is_none());
     }
 
     #[test]
