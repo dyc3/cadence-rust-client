@@ -81,6 +81,14 @@ pub struct ReplayEngine {
     /// activity id, different activity type). Cleared per task by
     /// `prepare_decision_task`.
     replay_attribute_mismatches: Vec<(HistoryEvent, Decision)>,
+    /// Whether claim-time attribute comparison also checks the payload-level
+    /// fields Go's `isDecisionMatchEvent` only compares under its `strictMode`
+    /// flag (task lists, inputs, timer durations, ...). Defaults to `false` —
+    /// live-worker matching stays non-strict, like Go; the offline replayer's
+    /// strict-mode option flips it via [`set_replay_strict_mode`].
+    ///
+    /// [`set_replay_strict_mode`]: ReplayEngine::set_replay_strict_mode
+    replay_strict_mode: bool,
     // Version markers cache for workflow versioning
     pub change_versions: HashMap<String, i32>,
     // Local activity results cache for replay (shared with workflow context)
@@ -111,6 +119,13 @@ impl ReplayEngine {
     /// The configured payload converter (defaults to [`JsonDataConverter`]).
     fn converter(&self) -> &dyn DataConverter {
         self.converter.0.as_ref()
+    }
+
+    /// Enable/disable strict replay matching (Go's `isDecisionMatchEvent`
+    /// `strictMode` flag) for claim-time attribute comparison. Defaults to
+    /// `false`; the offline replayer sets it from its strict-mode option.
+    pub fn set_replay_strict_mode(&mut self, strict: bool) {
+        self.replay_strict_mode = strict;
     }
 
     /// Position this engine at the start of a decision task: build the
@@ -146,7 +161,11 @@ impl ReplayEngine {
             return;
         };
         self.claimed_replay_decisions.insert(decision_id.clone());
-        if !crate::replay_verifier::is_decision_match_event(decision, event) {
+        if !crate::replay_verifier::is_decision_match_event(
+            decision,
+            event,
+            self.replay_strict_mode,
+        ) {
             self.replay_attribute_mismatches
                 .push((event.clone(), decision.clone()));
         }
@@ -2101,6 +2120,43 @@ mod tests {
         // Claimed (not missing), but the attribute drift is captured.
         assert!(engine.unclaimed_replay_events().is_empty());
         let mismatches = engine.take_replay_attribute_mismatches();
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].0.event_id, 10);
+    }
+
+    #[test]
+    fn test_claim_input_drift_flagged_only_in_strict_mode() {
+        // The recorded activity has no input; the re-emitted decision carries
+        // one. Go's isDecisionMatchEvent compares inputs only under strictMode,
+        // so the default (non-strict) claim pass must not flag it while a
+        // strict engine must.
+        let mut decision = schedule_activity_decision("0", "TestActivity");
+        if let Some(DecisionAttributes::ScheduleActivityTaskDecisionAttributes(attrs)) =
+            &mut decision.attributes
+        {
+            attrs.input = Some(vec![42]);
+        }
+
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[activity_scheduled_event(10, "0")])
+            .unwrap();
+        engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::Activity, "0"),
+            &decision,
+        );
+        assert!(engine.take_replay_attribute_mismatches().is_empty());
+
+        let mut strict_engine = ReplayEngine::new();
+        strict_engine.set_replay_strict_mode(true);
+        strict_engine
+            .replay_history(&[activity_scheduled_event(10, "0")])
+            .unwrap();
+        strict_engine.claim_replay_decision(
+            &DecisionId::new(StateMachineDecisionType::Activity, "0"),
+            &decision,
+        );
+        let mismatches = strict_engine.take_replay_attribute_mismatches();
         assert_eq!(mismatches.len(), 1);
         assert_eq!(mismatches[0].0.event_id, 10);
     }

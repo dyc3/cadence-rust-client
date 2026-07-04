@@ -1006,6 +1006,14 @@ pub struct WorkflowExecutor {
     /// The domain this worker is registered under. Mirrors Go's `wth.domain`,
     /// which `createWorkflowContext` copies into `WorkflowInfo.Domain`.
     domain: String,
+    /// Strict replay matching (Go's `isDecisionMatchEvent` `strictMode` flag):
+    /// when set, engines built by this executor also compare payload-level
+    /// decision/event fields at claim time. Defaults to `false` so live-worker
+    /// behavior is unchanged; the offline replayer threads its strict-mode
+    /// option through [`with_replay_strict_mode`].
+    ///
+    /// [`with_replay_strict_mode`]: WorkflowExecutor::with_replay_strict_mode
+    replay_strict_mode: bool,
     /// In-flight local-activity result receivers carried across a heartbeated
     /// decision task, keyed by execution then by activity id (Go's laResultCh
     /// continuation via the worker-global laTunnel).
@@ -1090,9 +1098,21 @@ impl WorkflowExecutor {
             resources,
             data_converter: Arc::new(JsonDataConverter),
             domain: String::new(),
+            replay_strict_mode: false,
             live_local_activities: LiveLocalActivities::new(),
             service: None,
         }
+    }
+
+    /// Enable/disable strict replay matching (Go's `isDecisionMatchEvent`
+    /// `strictMode` flag) on the engines this executor builds. Defaults to
+    /// non-strict, matching the live worker; the offline replayer sets it from
+    /// [`WorkflowReplayer::with_strict_mode`].
+    ///
+    /// [`WorkflowReplayer::with_strict_mode`]: crate::replayer::WorkflowReplayer::with_strict_mode
+    pub fn with_replay_strict_mode(mut self, strict: bool) -> Self {
+        self.replay_strict_mode = strict;
+        self
     }
 
     /// Inject the workflow service used to fetch full history on a sticky cache
@@ -1130,6 +1150,7 @@ impl WorkflowExecutor {
     fn new_engine(&self) -> Arc<Mutex<ReplayEngine>> {
         let mut engine = ReplayEngine::new();
         engine.set_converter(self.data_converter.clone());
+        engine.set_replay_strict_mode(self.replay_strict_mode);
         Arc::new(Mutex::new(engine))
     }
 
