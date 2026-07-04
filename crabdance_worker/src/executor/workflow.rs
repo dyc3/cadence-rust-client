@@ -825,24 +825,14 @@ impl CommandSink for ReplayCommandSink {
 
                     if let Some(marker_data) = already_completed {
                         debug!(activity_id = %cmd.activity_id, "local activity completed from replay cache");
-                        // Return cached result from replay
-                        if let Some(result) = marker_data.result_json {
-                            return Ok(result);
-                        } else if let Some(reason) = marker_data.err_reason {
-                            return Err(WorkflowError::ActivityFailed(ActivityFailureInfo {
-                                failure_type: ActivityFailureType::ExecutionFailed,
-                                message: reason,
-                                details: marker_data.err_json,
-                                retryable: false,
-                            }));
-                        } else {
-                            return Err(WorkflowError::ActivityFailed(ActivityFailureInfo {
-                                failure_type: ActivityFailureType::ExecutionFailed,
-                                message: "Unknown error".to_string(),
-                                details: None,
-                                retryable: false,
-                            }));
-                        }
+                        // Return the cached result from replay. Failed markers carry
+                        // the Go-scheme (errReason, errJson) pair, from which the
+                        // typed error is reconstructed (Go's `constructError`) so the
+                        // failure round-trips to the same `ActivityFailureInfo` the
+                        // live execution produced (issue #126).
+                        return crabdance_workflow::local_activity::marker_data_to_result(
+                            marker_data,
+                        );
                     }
 
                     // Not in replay cache - record this as a pending submission
@@ -1635,15 +1625,38 @@ impl WorkflowExecutor {
                                     replay_time,
                                     attempt,
                                 ),
-                                Err(err) => LocalActivityMarkerData::failure(
-                                    submission.activity_id.clone(),
-                                    submission.activity_type.clone(),
-                                    err.to_string(),
-                                    None,
-                                    replay_time,
-                                    attempt,
-                                    backoff,
-                                ),
+                                Err(err) => {
+                                    // Encode the failure into the Go-scheme
+                                    // (errReason, errJson) pair so the marker carries
+                                    // structured error details, mirroring Go's
+                                    // `getErrorDetails` into
+                                    // `localActivityMarkerData.ErrReason`/`ErrJSON`
+                                    // (issue #126). Replay reconstructs the typed error
+                                    // from this pair (Go's `constructError`).
+                                    let cadence_error =
+                                        crate::error_encoding_bridge::activity_error_to_cadence(
+                                            err,
+                                        );
+                                    let (err_reason, err_details) =
+                                        crabdance_core::encode_error_details(&cadence_error)
+                                            .map_err(|e| {
+                                                CadenceError::Other(format!(
+                                                    "failed to encode local activity error details: {e}"
+                                                ))
+                                            })?;
+                                    // Go omits `ErrJSON` when empty (`omitempty`); keep
+                                    // parity by storing `None` rather than an empty blob.
+                                    let err_json = (!err_details.is_empty()).then_some(err_details);
+                                    LocalActivityMarkerData::failure(
+                                        submission.activity_id.clone(),
+                                        submission.activity_type.clone(),
+                                        err_reason,
+                                        err_json,
+                                        replay_time,
+                                        attempt,
+                                        backoff,
+                                    )
+                                }
                             };
 
                             // Encode and record marker through the configured
@@ -5033,5 +5046,79 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "a normal decision task settles well within the 1s budget, took {elapsed:?}"
         );
+    }
+
+    /// Record-then-replay round-trip for a *failing* local activity: a marker is
+    /// built exactly the way the decision loop records it on failure (Go-scheme
+    /// `errReason`/`errJson` via `getErrorDetails`), encoded, decoded, and then
+    /// reconstructed on replay. The reconstructed `ActivityFailureInfo` must match
+    /// what the live execution path (`activity_error_to_failure_info`) produced,
+    /// so the error's reason and structured details survive replay (issue #126).
+    #[test]
+    fn test_failed_local_activity_marker_error_round_trips_on_replay() {
+        use crabdance_workflow::future::WorkflowError;
+        use crabdance_workflow::local_activity::{
+            decode_local_activity_marker_with, encode_local_activity_marker, marker_data_to_result,
+            LocalActivityMarkerData,
+        };
+
+        let converter = crabdance_core::JsonDataConverter::new();
+
+        // Recreate the decision loop's failure-marker recording for a given error,
+        // then round-trip it through encode → decode → replay reconstruction.
+        let round_trip = |err: &crate::registry::ActivityError| -> ActivityFailureInfo {
+            let cadence_error = crate::error_encoding_bridge::activity_error_to_cadence(err);
+            let (err_reason, err_details) =
+                crabdance_core::encode_error_details(&cadence_error).expect("encode details");
+            let err_json = (!err_details.is_empty()).then_some(err_details);
+
+            let marker = LocalActivityMarkerData::failure(
+                "la-1".to_string(),
+                "MyLocalActivity".to_string(),
+                err_reason,
+                err_json,
+                chrono::DateTime::from_timestamp(7, 0).unwrap(),
+                2,
+                None,
+            );
+
+            let bytes = encode_local_activity_marker(&converter, &marker).expect("encode marker");
+            let decoded =
+                decode_local_activity_marker_with(&converter, &bytes).expect("decode marker");
+
+            match marker_data_to_result(decoded) {
+                Err(WorkflowError::ActivityFailed(info)) => info,
+                other => panic!("expected an activity failure on replay, got {other:?}"),
+            }
+        };
+
+        // A custom error with structured details: reason and JSON details survive.
+        let custom = crate::registry::ActivityError::custom(
+            "BizRuleViolated",
+            &serde_json::json!({"code": 42, "why": "nope"}),
+        );
+        let replayed = round_trip(&custom);
+        let live = activity_error_to_failure_info(&custom);
+        assert_eq!(replayed.failure_type, ActivityFailureType::Application);
+        assert_eq!(replayed.message, "BizRuleViolated");
+        assert!(replayed.details.is_some(), "custom details must survive");
+        assert_eq!(replayed.message, live.message);
+        assert_eq!(replayed.details, live.details);
+        assert_eq!(replayed.failure_type, live.failure_type);
+
+        // A plain execution failure: the message round-trips (generic-error path);
+        // Go carries the raw error string in `errJson` and rebuilds the message.
+        let generic = crate::registry::ActivityError::execution_failed("boom happened");
+        let replayed = round_trip(&generic);
+        let live = activity_error_to_failure_info(&generic);
+        assert_eq!(replayed.failure_type, ActivityFailureType::ExecutionFailed);
+        assert!(
+            replayed.message.contains("boom happened"),
+            "generic message must survive replay, got {:?}",
+            replayed.message
+        );
+        assert_eq!(replayed.message, live.message);
+        assert_eq!(replayed.details, live.details);
+        assert_eq!(replayed.failure_type, live.failure_type);
     }
 }
