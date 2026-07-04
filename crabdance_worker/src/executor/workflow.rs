@@ -238,6 +238,11 @@ struct PendingLocalActivitySubmission {
     activity_type: String,
     args: Option<Vec<u8>>,
     options: crabdance_workflow::LocalActivityOptions,
+    /// Outbound propagation header snapshotted when the workflow scheduled the
+    /// local activity (Go keeps the workflow header on `localActivityTask.header`),
+    /// so the local activity's `ActivityContext` observes the same trace context /
+    /// baggage a regular activity would.
+    header: Option<crabdance_proto::shared::Header>,
 }
 
 /// If a genuinely new decision (`added`) was emitted while execution was still
@@ -952,6 +957,10 @@ impl CommandSink for ReplayCommandSink {
                             activity_type: cmd.activity_type.clone(),
                             args: cmd.args.clone(),
                             options: cmd.options.clone(),
+                            // Snapshot of the live propagation context at schedule
+                            // time, carried to the in-process executor the same way
+                            // a regular activity's schedule decision carries it.
+                            header: outbound_header.clone(),
                         });
 
                         // Store the result sender so we can signal when complete
@@ -2190,7 +2199,7 @@ impl WorkflowExecutor {
                         args: submission.args,
                         options: submission.options,
                         workflow_info: workflow_info.clone(),
-                        header: None,
+                        header: submission.header,
                         attempt: 0,
                         scheduled_time: std::time::SystemTime::now(),
                         result_sender: result_tx,
@@ -2537,6 +2546,57 @@ mod tests {
                     )
                     .await?;
                 Ok(res)
+            })
+        }
+    }
+
+    /// Runs a single local activity — used to assert the started-event header's
+    /// propagation context reaches the local activity's `ActivityContext`.
+    #[derive(Clone)]
+    struct LocalActivityPropagationWorkflow;
+
+    impl Workflow for LocalActivityPropagationWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let options = crabdance_workflow::LocalActivityOptions {
+                    schedule_to_close_timeout: std::time::Duration::from_secs(10),
+                    retry_policy: None,
+                };
+                ctx.execute_local_activity("la_propagation_probe", None, options)
+                    .await?;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// Local activity that records the `traceparent` its `ActivityContext`
+    /// observed, so the test can assert the workflow's propagation context
+    /// reached it.
+    #[derive(Clone)]
+    struct PropagationProbeActivity {
+        observed: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl crate::registry::Activity for PropagationProbeActivity {
+        fn execute(
+            &self,
+            ctx: &crabdance_activity::ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::ActivityError>> + Send>>
+        {
+            let observed = self.observed.clone();
+            let value = ctx
+                .propagation_context()
+                .get(crabdance_core::TRACEPARENT_HEADER)
+                .map(|v| v.to_vec());
+            Box::pin(async move {
+                *observed.lock().unwrap() = value;
+                Ok(Vec::new())
             })
         }
     }
@@ -3316,6 +3376,163 @@ mod tests {
         assert!(
             !header.fields.contains_key("x-unrelated"),
             "keys no propagator understands must not propagate"
+        );
+    }
+
+    /// End-to-end (executor-level) propagation into a *local* activity: a
+    /// `traceparent` on the started event's `header` is extracted into the
+    /// workflow's propagation context, snapshotted onto the local-activity
+    /// task's header when the workflow schedules it, and extracted again into
+    /// the local `ActivityContext` — so `ctx.propagation_context()` works inside
+    /// local activities like regular ones (issue #152; Go carries the workflow
+    /// header on `localActivityTask.header`).
+    #[tokio::test]
+    async fn test_started_event_header_flows_to_local_activity_context() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "LocalActivityPropagationWorkflow",
+            Box::new(LocalActivityPropagationWorkflow),
+        );
+        let observed = Arc::new(Mutex::new(None));
+        registry.register_activity(
+            "la_propagation_probe",
+            Box::new(PropagationProbeActivity {
+                observed: observed.clone(),
+            }),
+        );
+
+        // Local activity executor draining the shared queue in the background,
+        // configured with the same propagators as the workflow worker.
+        let local_activity_queue = LocalActivityQueue::new();
+        let la_executor = crate::executor::local_activity::LocalActivityExecutor::new(
+            registry.clone(),
+            local_activity_queue.clone(),
+            None,
+        )
+        .with_context_propagators(vec![Arc::new(crabdance_core::W3CTraceContextPropagator)]);
+        tokio::spawn(async move { la_executor.run().await });
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let options = WorkerOptions {
+            context_propagators: vec![Arc::new(crabdance_core::W3CTraceContextPropagator)],
+            ..Default::default()
+        };
+        let executor = WorkflowExecutor::new(
+            registry,
+            cache,
+            options,
+            "test-list".to_string(),
+            local_activity_queue,
+            None,
+        );
+
+        let mut header_fields = HashMap::new();
+        header_fields.insert(
+            crabdance_core::TRACEPARENT_HEADER.to_string(),
+            b"00-la-trace-01".to_vec(),
+        );
+
+        let t0 = 1_000_000_000_000i64;
+        let events = vec![
+            HistoryEvent {
+                event_id: 1,
+                event_type: EventType::WorkflowExecutionStarted,
+                attributes: Some(EventAttributes::WorkflowExecutionStartedEventAttributes(
+                    Box::new(WorkflowExecutionStartedEventAttributes {
+                        workflow_type: Some(WorkflowType {
+                            name: "LocalActivityPropagationWorkflow".to_string(),
+                        }),
+                        task_list: Some(crabdance_proto::shared::TaskList {
+                            name: "test-list".to_string(),
+                            kind: crabdance_proto::shared::TaskListKind::Normal,
+                        }),
+                        execution_start_to_close_timeout_seconds: 10,
+                        task_start_to_close_timeout_seconds: 10,
+                        identity: "test-identity".to_string(),
+                        header: Some(crabdance_proto::shared::Header {
+                            fields: header_fields,
+                        }),
+                        ..Default::default()
+                    }),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+            HistoryEvent {
+                event_id: 2,
+                event_type: EventType::DecisionTaskScheduled,
+                attributes: Some(EventAttributes::DecisionTaskScheduledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::DecisionTaskScheduledEventAttributes {
+                            task_list: Some(crabdance_proto::shared::TaskList {
+                                name: "test-list".to_string(),
+                                kind: crabdance_proto::shared::TaskListKind::Normal,
+                            }),
+                            start_to_close_timeout_seconds: 10,
+                            ..Default::default()
+                        },
+                    ),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+            HistoryEvent {
+                event_id: 3,
+                event_type: EventType::DecisionTaskStarted,
+                attributes: Some(EventAttributes::DecisionTaskStartedEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::DecisionTaskStartedEventAttributes {
+                            scheduled_event_id: 2,
+                            ..Default::default()
+                        },
+                    ),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+        ];
+
+        let task = PollForDecisionTaskResponse {
+            task_token: vec![1],
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: "la-header-wf".to_string(),
+                run_id: "la-header-run".to_string(),
+            }),
+            workflow_type: Some(WorkflowType {
+                name: "LocalActivityPropagationWorkflow".to_string(),
+            }),
+            history: Some(History { events }),
+            previous_started_event_id: 0,
+            started_event_id: 3,
+            attempt: 0,
+            backlog_count_hint: 0,
+            queries: None,
+            next_page_token: Some(vec![]),
+            query: None,
+            workflow_execution_task_list: None,
+            scheduled_timestamp: Some(t0),
+            started_timestamp: Some(t0),
+            next_event_id: 0,
+            total_history_bytes: 0,
+        };
+
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        // The local activity ran to completion within this decision task, so the
+        // workflow completed — sanity that the whole flow actually executed.
+        assert!(
+            decisions.iter().any(|d| d.decision_type
+                == crabdance_proto::shared::DecisionType::CompleteWorkflowExecution),
+            "workflow should complete after its local activity, got {decisions:?}"
+        );
+
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some(&b"00-la-trace-01"[..]),
+            "the local activity must observe the traceparent propagated from the started event"
         );
     }
 
