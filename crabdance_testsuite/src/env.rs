@@ -20,8 +20,14 @@
 //! [`register_workflow`](WorkflowTestEnv::register_workflow) implementations when no
 //! mock matches, lifecycle listeners,
 //! [`register_delayed_callback`](WorkflowTestEnv::register_delayed_callback)
-//! that fires at workflow time, cron `last_completion_result`, and per-attempt
-//! activity results for retry simulation.
+//! that fires at workflow time, cron `last_completion_result`, per-attempt
+//! activity results for retry simulation, and a header/propagation seam
+//! ([`set_start_header`](WorkflowTestEnv::set_start_header) +
+//! [`set_context_propagators`](WorkflowTestEnv::set_context_propagators), Go's
+//! `SetHeader`): the start header is extracted into the workflow's propagation
+//! context before it runs, and every outbound activity/child invocation's injected
+//! header is observable via
+//! [`activity_outbound_header`](TestRunResult::activity_outbound_header).
 //!
 //! ```ignore
 //! let mut env = WorkflowTestEnv::new();
@@ -51,7 +57,10 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
-use crabdance_core::{WorkflowExecution, WorkflowInfo, WorkflowType};
+use crabdance_core::{
+    ContextPropagator, PropagationCarrier, PropagationContext, WorkflowExecution, WorkflowInfo,
+    WorkflowType,
+};
 use crabdance_workflow::commands::{StartChildWorkflowCommand, WorkflowCommand};
 use crabdance_workflow::context::{QueryError, WorkflowContext};
 use crabdance_workflow::future::{
@@ -210,6 +219,13 @@ pub struct WorkflowTestEnv {
     last_completion_result: Option<Vec<u8>>,
     /// Callbacks to fire at workflow-time offsets (drained on `execute`).
     delayed_callbacks: Mutex<Vec<DelayedEntry>>,
+    /// The workflow's start header (Go's `SetHeader`): extracted through the
+    /// configured propagators into the workflow's propagation context before it runs.
+    start_header: PropagationCarrier,
+    /// Propagators run against the start header on the way in and against the live
+    /// propagation context on every outbound activity/child scheduling (the worker's
+    /// `context_propagators` seam).
+    context_propagators: Vec<Arc<dyn ContextPropagator>>,
 }
 
 /// Fluent configuration for a single mock call, returned by
@@ -465,6 +481,42 @@ impl WorkflowTestEnv {
         self
     }
 
+    /// Set the workflow's start header (Go's `SetHeader`). Before the workflow runs
+    /// it is extracted through the configured
+    /// [`context propagators`](Self::set_context_propagators) into the workflow's
+    /// propagation context — mirroring how the worker seeds the context from the
+    /// started event's header. Without propagators nothing is extracted.
+    pub fn set_start_header(&mut self, header: PropagationCarrier) -> &mut Self {
+        self.start_header = header;
+        self
+    }
+
+    /// Set a single start-header field (convenience over
+    /// [`set_start_header`](Self::set_start_header)).
+    pub fn set_start_header_field(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<Vec<u8>>,
+    ) -> &mut Self {
+        self.start_header.insert(key.into(), value.into());
+        self
+    }
+
+    /// Configure the `ContextPropagator`s the environment runs at the header
+    /// boundaries (the worker's `context_propagators` option): extracting the start
+    /// header into the workflow's propagation context on the way in, and injecting
+    /// the live propagation context into every outbound activity / child-workflow
+    /// header — observable via
+    /// [`TestRunResult::activity_outbound_header`] /
+    /// [`TestRunResult::child_outbound_header`].
+    pub fn set_context_propagators(
+        &mut self,
+        propagators: Vec<Arc<dyn ContextPropagator>>,
+    ) -> &mut Self {
+        self.context_propagators = propagators;
+        self
+    }
+
     /// Register a callback to fire after `delay` of workflow (mock-clock) time, e.g. to
     /// deliver a signal mid-run (Go's `RegisterDelayedCallback`). The callback receives
     /// the live [`WorkflowContext`].
@@ -573,6 +625,7 @@ impl WorkflowTestEnv {
         let executed = Arc::new(Mutex::new(Vec::new()));
         let task_lists = Arc::new(Mutex::new(HashMap::new()));
         let call_counts = Arc::new(Mutex::new(HashMap::new()));
+        let outbound_headers = Arc::new(Mutex::new(Vec::new()));
         let resolver = Arc::new(MockResolver {
             activity_mocks: Arc::new(self.activity_mocks.clone()),
             child_mocks: Arc::new(self.child_mocks.clone()),
@@ -583,14 +636,25 @@ impl WorkflowTestEnv {
             call_counts: call_counts.clone(),
             listeners: self.listeners.clone(),
             driver_context: Mutex::new(None),
+            propagators: self.context_propagators.clone(),
+            outbound_headers: outbound_headers.clone(),
         });
 
         let driver = WorkflowDriver::new(self.workflow_info(), resolver.clone());
         // The resolver needs the driving context for real child-workflow execution
-        // (current virtual time); the driver is constructed with the resolver, so the
-        // slot is filled immediately afterwards, before the workflow runs.
+        // (current virtual time) and for injecting outbound propagation headers; the
+        // driver is constructed with the resolver, so the slot is filled immediately
+        // afterwards, before the workflow runs.
         *resolver.driver_context.lock().unwrap() = Some(driver.context());
         let ctx = driver.context();
+
+        // Seed the workflow's propagation context by extracting the start header
+        // through the configured propagators — exactly what the worker does with the
+        // started event's header (Go's SetHeader + ContextPropagators).
+        ctx.set_propagation_context(extract_propagation(
+            &self.start_header,
+            &self.context_propagators,
+        ));
 
         for (name, payload) in &self.signals {
             ctx.add_signal(name, payload.clone());
@@ -621,6 +685,7 @@ impl WorkflowTestEnv {
         // around once the run finishes).
         let query_context = driver.context();
         let observed_call_counts = call_counts.lock().unwrap().clone();
+        let observed_outbound_headers = outbound_headers.lock().unwrap().clone();
         TestRunResult {
             outcome,
             executed_activities,
@@ -629,6 +694,7 @@ impl WorkflowTestEnv {
             expectations: self.collect_expectations(),
             call_counts: observed_call_counts,
             query_context,
+            outbound_headers: observed_outbound_headers,
         }
     }
 
@@ -677,8 +743,37 @@ struct MockResolver {
     listeners: Listeners,
     /// The context of the driver this resolver serves, filled right after driver
     /// construction — the source of current virtual time (and parent identity) for
-    /// real child-workflow execution.
+    /// real child-workflow execution, and of the live propagation context injected
+    /// into outbound headers.
     driver_context: Mutex<Option<WorkflowContext>>,
+    /// Propagators injecting the live propagation context into every outbound
+    /// activity / child-workflow header (the worker's outbound seam).
+    propagators: Vec<Arc<dyn ContextPropagator>>,
+    /// Every outbound header observation, in scheduling order — shared with nested
+    /// real child runs so their outbound invocations are observable too.
+    outbound_headers: Arc<Mutex<Vec<OutboundHeaderRecord>>>,
+}
+
+/// One outbound header observation: the mock table, the operation's name (activity
+/// type or child-workflow id), and the header the invocation would have been sent
+/// with (`None` when nothing is propagated — no propagators, or an empty carrier).
+type OutboundHeaderRecord = (MockKind, String, Option<PropagationCarrier>);
+
+/// Extract `header` through `propagators` into a fresh [`PropagationContext`] —
+/// the same merge the worker performs on a started event's header (no propagators
+/// means nothing is extracted).
+fn extract_propagation(
+    header: &PropagationCarrier,
+    propagators: &[Arc<dyn ContextPropagator>],
+) -> PropagationContext {
+    let mut merged = PropagationContext::new();
+    for propagator in propagators {
+        let extracted = propagator.extract(header);
+        for (key, value) in extracted.iter() {
+            merged.set(key.clone(), value.clone());
+        }
+    }
+    merged
 }
 
 /// The evaluation of a matched mock call, deferred so `.runs` closures execute at
@@ -909,7 +1004,37 @@ impl MockResolver {
             call_counts: self.call_counts.clone(),
             listeners: self.listeners.clone(),
             driver_context: Mutex::new(None),
+            propagators: self.propagators.clone(),
+            outbound_headers: self.outbound_headers.clone(),
         }
+    }
+
+    /// Build the header carrier for an outbound boundary by injecting the live
+    /// propagation context through the configured propagators, and record the
+    /// observation. Returns `None` when nothing is propagated (no propagators, or
+    /// an empty carrier) — the same semantics as the worker's outbound header.
+    fn capture_outbound_header(&self, kind: MockKind, name: &str) -> Option<PropagationCarrier> {
+        let header = if self.propagators.is_empty() {
+            None
+        } else {
+            let carrier = self
+                .driver_context
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("driver context is set before the workflow runs")
+                .inject_propagation(&self.propagators);
+            if carrier.is_empty() {
+                None
+            } else {
+                Some(carrier)
+            }
+        };
+        self.outbound_headers
+            .lock()
+            .unwrap()
+            .push((kind, name.to_string(), header.clone()));
+        header
     }
 
     /// Execute a registered *real* workflow implementation as the child (Go's
@@ -921,6 +1046,7 @@ impl MockResolver {
         &self,
         workflow: WorkflowClosure,
         c: &StartChildWorkflowCommand,
+        outbound_header: Option<PropagationCarrier>,
     ) -> Resolution {
         let parent_ctx = self
             .driver_context
@@ -936,6 +1062,12 @@ impl MockResolver {
         let child_driver = WorkflowDriver::new(child_info, child_resolver.clone());
         *child_resolver.driver_context.lock().unwrap() = Some(child_driver.context());
         let child_ctx = child_driver.context();
+
+        // The child receives the parent's outbound header the way a real worker
+        // would: extracted through the propagators into its propagation context.
+        if let Some(header) = &outbound_header {
+            child_ctx.set_propagation_context(extract_propagation(header, &self.propagators));
+        }
 
         let outcome = child_driver.run(workflow(child_ctx, c.args.clone()));
         let elapsed_nanos = child_driver.now_nanos().saturating_sub(start_nanos);
@@ -1061,6 +1193,10 @@ impl CommandResolver for MockResolver {
                 for listener in &self.listeners.activity_scheduled {
                     listener(&c.activity_type);
                 }
+                // Snapshot the outbound propagation header at schedule time — the
+                // header this invocation would have been sent with on a real worker
+                // (observable via TestRunResult::activity_outbound_header).
+                self.capture_outbound_header(MockKind::Activity, &c.activity_type);
 
                 match self.dispatch(MockKind::Activity, &c.activity_type, &c.args) {
                     Dispatched::Mock { compute, delay } => self.resolve_dispatched(
@@ -1103,6 +1239,10 @@ impl CommandResolver for MockResolver {
                 for listener in &self.listeners.child_scheduled {
                     listener(&c.workflow_id);
                 }
+                // Snapshot the outbound propagation header at schedule time (the
+                // worker injects it when emitting the schedule decision).
+                let outbound_header =
+                    self.capture_outbound_header(MockKind::ChildWorkflow, &c.workflow_id);
 
                 match self.dispatch(MockKind::ChildWorkflow, &c.workflow_id, &c.args) {
                     Dispatched::Mock { compute, delay } => self.resolve_dispatched(
@@ -1116,7 +1256,7 @@ impl CommandResolver for MockResolver {
                         // Fall through to the registered real workflow implementation
                         // (keyed by workflow *type*; mocks key by workflow id).
                         if let Some(workflow) = self.registered_workflows.get(&c.workflow_type) {
-                            self.execute_real_child(workflow.clone(), c)
+                            self.execute_real_child(workflow.clone(), c, outbound_header)
                         } else {
                             let message = self.misconfiguration_message(
                                 MockKind::ChildWorkflow,
@@ -1164,6 +1304,8 @@ pub struct TestRunResult {
     /// A context clone sharing the query-handler registry the workflow populated, so
     /// queries remain answerable after the run completes.
     query_context: WorkflowContext,
+    /// Every outbound header observation (activity and child scheduling), in order.
+    outbound_headers: Vec<OutboundHeaderRecord>,
 }
 
 impl TestRunResult {
@@ -1217,6 +1359,43 @@ impl TestRunResult {
     /// the workflow's default task list.
     pub fn activity_task_list(&self, activity_type: &str) -> Option<String> {
         self.scheduled_task_lists.get(activity_type).cloned()
+    }
+
+    /// The propagation header the *last* invocation of `activity_type` would have
+    /// been sent with — the live propagation context injected through the
+    /// environment's configured propagators at schedule time, exactly as the worker
+    /// attaches it to the schedule decision. `None` when the activity was never
+    /// invoked or nothing was propagated (no propagators, or an empty carrier).
+    pub fn activity_outbound_header(&self, activity_type: &str) -> Option<PropagationCarrier> {
+        self.last_outbound_header(MockKind::Activity, activity_type)
+    }
+
+    /// The propagation header the *last* invocation of child workflow `workflow_id`
+    /// would have been sent with (see
+    /// [`activity_outbound_header`](Self::activity_outbound_header)).
+    pub fn child_outbound_header(&self, workflow_id: &str) -> Option<PropagationCarrier> {
+        self.last_outbound_header(MockKind::ChildWorkflow, workflow_id)
+    }
+
+    /// The outbound propagation headers of every invocation of `activity_type`, in
+    /// scheduling order (`None` entries mean that invocation propagated nothing).
+    pub fn activity_outbound_headers(
+        &self,
+        activity_type: &str,
+    ) -> Vec<Option<PropagationCarrier>> {
+        self.outbound_headers
+            .iter()
+            .filter(|(kind, name, _)| *kind == MockKind::Activity && name == activity_type)
+            .map(|(_, _, header)| header.clone())
+            .collect()
+    }
+
+    fn last_outbound_header(&self, kind: MockKind, name: &str) -> Option<PropagationCarrier> {
+        self.outbound_headers
+            .iter()
+            .rev()
+            .find(|(k, n, _)| *k == kind && n == name)
+            .and_then(|(_, _, header)| header.clone())
     }
 
     /// How many times the workflow scheduled an activity of the given type.
@@ -2467,6 +2646,168 @@ mod tests {
         assert_eq!(
             *completed.lock().unwrap(),
             vec![("child-1".to_string(), true)]
+        );
+    }
+
+    // -------------------------------------------------------------------------------
+    // Issue #151: header/propagation seam (Go's SetHeader + ContextPropagators).
+    // -------------------------------------------------------------------------------
+
+    use crabdance_core::{W3CTraceContextPropagator, TRACEPARENT_HEADER};
+
+    #[test]
+    fn start_header_reaches_workflow_propagation_context() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_context_propagators(vec![Arc::new(W3CTraceContextPropagator)]);
+        env.set_start_header_field(TRACEPARENT_HEADER, b"00-abc-def-01".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            // The worker seeds the propagation context from the started event's
+            // header; the env must do the same with the configured start header.
+            let value = ctx
+                .propagation_context()
+                .get(TRACEPARENT_HEADER)
+                .map(|v| v.to_vec())
+                .unwrap_or_default();
+            Ok(value)
+        });
+
+        assert_eq!(run.unwrap_output(), b"00-abc-def-01".to_vec());
+    }
+
+    #[test]
+    fn start_header_without_propagators_extracts_nothing() {
+        let mut env = WorkflowTestEnv::new();
+        // A header alone does nothing: extraction runs through propagators, and
+        // none are configured (worker parity).
+        env.set_start_header_field(TRACEPARENT_HEADER, b"00-abc-def-01".to_vec());
+
+        let run =
+            env.execute(|ctx| async move { Ok(vec![ctx.propagation_context().is_empty() as u8]) });
+
+        assert_eq!(run.unwrap_output(), vec![1]);
+    }
+
+    #[test]
+    fn workflow_injected_context_reaches_mocked_activity_outbound_header() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_context_propagators(vec![Arc::new(W3CTraceContextPropagator)]);
+        env.on_activity("op", b"ok".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let mut pc = crabdance_core::PropagationContext::new();
+            pc.set(TRACEPARENT_HEADER, b"00-11-22-01".to_vec());
+            ctx.set_propagation_context(pc);
+            ctx.execute_activity("op", None, Default::default()).await
+        });
+
+        let header = run
+            .activity_outbound_header("op")
+            .expect("the mocked activity's outbound header must be observable");
+        assert_eq!(
+            header.get(TRACEPARENT_HEADER).map(|v| v.as_slice()),
+            Some(&b"00-11-22-01"[..]),
+            "the header carries the context the workflow injected"
+        );
+    }
+
+    #[test]
+    fn outbound_header_absent_without_propagators() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity("op", b"ok".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let mut pc = crabdance_core::PropagationContext::new();
+            pc.set(TRACEPARENT_HEADER, b"00-11-22-01".to_vec());
+            ctx.set_propagation_context(pc);
+            ctx.execute_activity("op", None, Default::default()).await
+        });
+
+        assert!(
+            run.activity_outbound_header("op").is_none(),
+            "with no propagators nothing is injected, so the header stays unset \
+             (the worker's outbound-header semantics)"
+        );
+    }
+
+    #[test]
+    fn w3c_start_header_round_trips_to_outbound_headers_and_real_child() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_context_propagators(vec![Arc::new(W3CTraceContextPropagator)]);
+        env.set_start_header_field(TRACEPARENT_HEADER, b"00-abc-def-01".to_vec());
+        env.on_activity("op", b"ok".to_vec());
+        // The real child reports what reached *its* propagation context.
+        env.register_workflow("Child", |ctx, _args| async move {
+            Ok(ctx
+                .propagation_context()
+                .get(TRACEPARENT_HEADER)
+                .map(|v| v.to_vec())
+                .unwrap_or_default())
+        });
+
+        let run = env.execute(|ctx| async move {
+            // The workflow never touches the propagation context: the start header
+            // must flow through to every outbound boundary unchanged.
+            ctx.execute_activity("op", None, Default::default()).await?;
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", None, options).await
+        });
+
+        // Outbound activity header carries the start header's trace context...
+        let activity_header = run
+            .activity_outbound_header("op")
+            .expect("activity outbound header captured");
+        assert_eq!(
+            activity_header
+                .get(TRACEPARENT_HEADER)
+                .map(|v| v.as_slice()),
+            Some(&b"00-abc-def-01"[..])
+        );
+        // ...as does the child scheduling...
+        let child_header = run
+            .child_outbound_header("child-1")
+            .expect("child outbound header captured");
+        assert_eq!(
+            child_header.get(TRACEPARENT_HEADER).map(|v| v.as_slice()),
+            Some(&b"00-abc-def-01"[..])
+        );
+        // ...and the real child extracted it into its own propagation context,
+        // completing the round trip through the W3C scaffold.
+        assert_eq!(run.unwrap_output(), b"00-abc-def-01".to_vec());
+    }
+
+    #[test]
+    fn activity_outbound_headers_lists_every_invocation_in_order() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_context_propagators(vec![Arc::new(W3CTraceContextPropagator)]);
+        env.on_activity("op", b"ok".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            // First invocation: nothing propagated yet.
+            ctx.execute_activity("op", None, Default::default()).await?;
+            // Second invocation: after the workflow injects a trace context.
+            let mut pc = crabdance_core::PropagationContext::new();
+            pc.set(TRACEPARENT_HEADER, b"00-late-ctx-01".to_vec());
+            ctx.set_propagation_context(pc);
+            ctx.execute_activity("op", None, Default::default()).await
+        });
+
+        let headers = run.activity_outbound_headers("op");
+        assert_eq!(headers.len(), 2);
+        assert!(
+            headers[0].is_none(),
+            "the first invocation propagated nothing"
+        );
+        assert_eq!(
+            headers[1]
+                .as_ref()
+                .and_then(|h| h.get(TRACEPARENT_HEADER))
+                .map(|v| v.as_slice()),
+            Some(&b"00-late-ctx-01"[..]),
+            "the second invocation carries the injected context"
         );
     }
 }
