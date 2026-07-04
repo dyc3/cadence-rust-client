@@ -86,6 +86,13 @@ pub struct WorkflowReplayer {
     data_converter: Arc<dyn DataConverter>,
     task_list: String,
     domain: String,
+    /// Strict replay matching (Go's `isDecisionMatchEvent` `strictMode` flag):
+    /// when set, decision/event verification also compares payload-level
+    /// fields (activity task list/input, timer duration, completion result,
+    /// failure reason/details, cancellation details, child workflow
+    /// domain/task list, upserted search attributes). Defaults to `false`,
+    /// matching the live worker's non-strict verification.
+    strict_mode: bool,
 }
 
 impl WorkflowReplayer {
@@ -96,7 +103,16 @@ impl WorkflowReplayer {
             data_converter: Arc::new(JsonDataConverter),
             task_list: REPLAY_TASK_LIST_NAME.to_string(),
             domain: REPLAY_DOMAIN_NAME.to_string(),
+            strict_mode: false,
         }
+    }
+
+    /// Enable strict replay matching: also compare the payload-level
+    /// decision/event fields Go's `isDecisionMatchEvent` only checks under its
+    /// `strictMode` flag. Off by default (non-strict, like the live worker).
+    pub fn with_strict_mode(mut self, strict: bool) -> Self {
+        self.strict_mode = strict;
+        self
     }
 
     pub fn with_options(mut self, options: WorkerOptions) -> Self {
@@ -151,7 +167,8 @@ impl WorkflowReplayer {
             None,
         )
         .with_domain(self.domain.clone())
-        .with_data_converter(self.data_converter.clone());
+        .with_data_converter(self.data_converter.clone())
+        .with_replay_strict_mode(self.strict_mode);
 
         let started_event_id = last_decision_started_event_id(&history);
         let task = PollForDecisionTaskResponse {
@@ -215,7 +232,12 @@ impl WorkflowReplayer {
                 // AFTER the last `DecisionTaskStarted` (the final task's own
                 // output); earlier decisions were already verified by the engine.
                 let final_task_events = events_after_last_decision_started(&history);
-                match match_replay_with_history(&decisions, final_task_events, &ctx) {
+                match match_replay_with_history(
+                    &decisions,
+                    final_task_events,
+                    &ctx,
+                    self.strict_mode,
+                ) {
                     Ok(()) => report(Ok(())),
                     Err(e) => report(Err(ReplayError::NonDeterministic(e))),
                 }
@@ -974,6 +996,36 @@ mod tests {
         assert_eq!(
             seen_task_list.lock().unwrap().as_deref(),
             Some("ReplayTaskList")
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_mode_flags_result_drift_the_default_mode_tolerates() {
+        // The recorded completion result differs from what the workflow now
+        // returns. Non-strict verification (the default, matching Go's
+        // matchReplayWithHistory) only checks the decision/event types, so the
+        // replay is deterministic; strict mode also compares the result bytes
+        // (Go's isDecisionMatchEvent strictMode) and flags the drift.
+        let mut history = minimal_history("Noop");
+        if let Some(EventAttributes::WorkflowExecutionCompletedEventAttributes(attrs)) =
+            &mut history.last_mut().unwrap().attributes
+        {
+            attrs.result = Some(vec![9, 9, 9]);
+        }
+
+        let report = replayer_with("Noop")
+            .replay_history("wf", "run", history.clone())
+            .await;
+        assert!(report.is_deterministic(), "outcome: {:?}", report.outcome);
+
+        let report = replayer_with("Noop")
+            .with_strict_mode(true)
+            .replay_history("wf", "run", history)
+            .await;
+        assert!(
+            matches!(report.outcome, Err(ReplayError::NonDeterministic(_))),
+            "outcome: {:?}",
+            report.outcome
         );
     }
 
