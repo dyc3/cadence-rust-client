@@ -79,8 +79,29 @@ impl GetVersionOptions {
     }
 }
 
-/// Type alias for query handlers
-pub type QueryHandler = Box<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
+/// Type alias for query handlers.
+///
+/// A handler receives the encoded query arguments and returns either the encoded
+/// result or a failure reason (mirroring Go's `func([]byte) ([]byte, error)`). The
+/// reason is a `String` because it is a wire/boundary value: the worker copies it
+/// into a `WorkflowQueryResult.error_message` and the test environment surfaces it as
+/// a [`QueryError::HandlerFailed`].
+pub type QueryHandler = Box<dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Why executing a workflow query failed (Go's query error semantics).
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum QueryError {
+    /// No handler is registered for the requested query type. The message lists the
+    /// known types, matching Go's "unknown queryType ... KnownQueryTypes=[...]".
+    #[error("unknown queryType {query_type}. KnownQueryTypes=[{known_types}]")]
+    UnknownQueryType {
+        query_type: String,
+        known_types: String,
+    },
+    /// The registered handler returned an error.
+    #[error("query handler for {query_type} failed: {reason}")]
+    HandlerFailed { query_type: String, reason: String },
+}
 
 /// The recorded-history seed a [`WorkflowContext`] starts from — the caches and
 /// flags a decision-task replay reconstructs before workflow code runs. The worker
@@ -979,13 +1000,57 @@ impl WorkflowContext {
         }
     }
 
-    /// Set a query handler
+    /// Set a query handler.
+    ///
+    /// The handler receives the encoded query arguments and returns either the encoded
+    /// result or a failure reason (Go's `func([]byte) ([]byte, error)`). Use `Ok(bytes)`
+    /// to answer the query and `Err(reason)` to fail it.
     pub fn set_query_handler<F>(&self, query_type: &str, handler: F)
     where
-        F: Fn(Vec<u8>) -> Vec<u8> + Send + Sync + 'static,
+        F: Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     {
         let mut handlers = self.query_handlers.lock().unwrap();
         handlers.insert(query_type.to_string(), Box::new(handler));
+    }
+
+    /// The query types with a registered handler, sorted for stable output.
+    pub fn known_query_types(&self) -> Vec<String> {
+        let handlers = self.query_handlers.lock().unwrap();
+        let mut types: Vec<String> = handlers.keys().cloned().collect();
+        types.sort();
+        types
+    }
+
+    /// Invoke the registered handler for `query_type` against the workflow's current
+    /// state, returning the handler's encoded result.
+    ///
+    /// This reads the live handler registry, so a query issued from a delayed callback
+    /// mid-execution reflects state as of that virtual time, and a query issued after
+    /// completion reflects the final state (Go keeps the workflow state around). An
+    /// unmatched type yields [`QueryError::UnknownQueryType`] listing the known types;
+    /// a handler that returns `Err` yields [`QueryError::HandlerFailed`].
+    pub fn query(&self, query_type: &str, args: Vec<u8>) -> Result<Vec<u8>, QueryError> {
+        let handler = {
+            let handlers = self.query_handlers.lock().unwrap();
+            match handlers.get(query_type) {
+                Some(handler) => handler(args),
+                None => {
+                    // Compute the known types from the guard we already hold — calling
+                    // `known_query_types()` here would re-lock the same (non-reentrant)
+                    // mutex and deadlock.
+                    let mut types: Vec<String> = handlers.keys().cloned().collect();
+                    types.sort();
+                    return Err(QueryError::UnknownQueryType {
+                        query_type: query_type.to_string(),
+                        known_types: types.join(", "),
+                    });
+                }
+            }
+        };
+        handler.map_err(|reason| QueryError::HandlerFailed {
+            query_type: query_type.to_string(),
+            reason,
+        })
     }
 
     /// Upsert (insert or update) workflow search attributes.

@@ -1729,12 +1729,19 @@ impl WorkflowExecutor {
             let handlers = query_handlers_arc.lock().unwrap();
             for (id, query) in queries {
                 if let Some(handler) = handlers.get(&query.query_type) {
-                    let result_data = handler(query.query_args.clone().unwrap_or_default());
-                    let answer = WorkflowQueryResult {
-                        query_type: Some(query.query_type.clone()),
-                        answer: Some(result_data),
-                        error_message: None,
-                        query_result_type: QueryResultType::Answered,
+                    let answer = match handler(query.query_args.clone().unwrap_or_default()) {
+                        Ok(result_data) => WorkflowQueryResult {
+                            query_type: Some(query.query_type.clone()),
+                            answer: Some(result_data),
+                            error_message: None,
+                            query_result_type: QueryResultType::Answered,
+                        },
+                        Err(reason) => WorkflowQueryResult {
+                            query_type: Some(query.query_type.clone()),
+                            answer: None,
+                            error_message: Some(reason),
+                            query_result_type: QueryResultType::Failed,
+                        },
                     };
                     query_results.insert(id.clone(), answer);
                 } else {

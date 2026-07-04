@@ -188,7 +188,7 @@ async fn test_query_handling() {
         Box::pin(async move {
             ctx.set_query_handler("get_state", |args| {
                 // Echo args
-                args
+                Ok(args)
             });
 
             // Wait forever (blocked)
