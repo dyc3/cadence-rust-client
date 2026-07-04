@@ -35,57 +35,125 @@ The project is organized as a Cargo workspace with the following crates:
 
 ### Setting up a Worker
 
-```rust
-use crabdance_worker::{CadenceWorker, WorkerOptions, WorkflowRegistry};
-use crabdance_workflow::WorkflowContext;
-use std::sync::Arc;
+> Compile-checked example: [`crabdance/examples/quick_start.rs`](crabdance/examples/quick_start.rs)
+> (run with `cargo run -p crabdance --example quick_start`).
 
-// Define a simple workflow
-fn hello_world_workflow(ctx: &mut WorkflowContext) -> Result<Vec<u8>, WorkflowError> {
-    let name = String::from_utf8(ctx.get_input().unwrap_or_default())
-        .unwrap_or_else(|_| "World".to_string());
-    
-    Ok(format!("Hello, {}!", name).into_bytes())
+Workflows and activities are trait objects. Implement `Workflow`/`Activity`,
+register them, and hand the worker a connected `WorkflowService`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crabdance_activity::ActivityContext;
+use crabdance_client::GrpcWorkflowServiceClient;
+use crabdance_core::{ActivityOptions, TransportError};
+use crabdance_proto::workflow_service::WorkflowService;
+use crabdance_worker::registry::{
+    Activity, ActivityError, Registry, Workflow, WorkflowError, WorkflowRegistry,
+};
+use crabdance_worker::{CadenceWorker, Worker, WorkerOptions};
+use crabdance_workflow::WorkflowContext;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Greeting {
+    name: String,
 }
 
-// Define an activity
-fn greet_activity(ctx: &ActivityContext) -> Result<Vec<u8>, ActivityError> {
-    let name = String::from_utf8(ctx.get_input().unwrap_or_default())
-        .unwrap_or_else(|_| "World".to_string());
-    
-    Ok(format!("Greetings, {}!", name).into_bytes())
+// An activity that builds a greeting for the supplied name.
+#[derive(Clone)]
+struct GreetActivity;
+
+impl Activity for GreetActivity {
+    fn execute(
+        &self,
+        _ctx: &ActivityContext,
+        input: Option<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+        Box::pin(async move {
+            let input = input.unwrap_or_default();
+            let greeting: Greeting =
+                serde_json::from_slice(&input).map_err(ActivityError::execution_failed_error)?;
+            let message = format!("Hello, {}!", greeting.name);
+            serde_json::to_vec(&message).map_err(ActivityError::execution_failed_error)
+        })
+    }
+}
+
+// A workflow that greets a name by scheduling the `greet` activity.
+#[derive(Clone)]
+struct GreetingWorkflow;
+
+impl Workflow for GreetingWorkflow {
+    fn execute(
+        &self,
+        ctx: WorkflowContext,
+        input: Option<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, WorkflowError>> + Send>> {
+        Box::pin(async move {
+            let options = ActivityOptions {
+                schedule_to_close_timeout: Duration::from_secs(30),
+                schedule_to_start_timeout: Duration::from_secs(30),
+                start_to_close_timeout: Duration::from_secs(30),
+                ..Default::default()
+            };
+            let result = ctx.execute_activity("greet", input, options).await?;
+            Ok(result)
+        })
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create a registry and register workflows/activities
+    // Connect to the Cadence server and expose it as a `WorkflowService`.
+    let client =
+        GrpcWorkflowServiceClient::connect("http://localhost:7833", "my-domain", None).await?;
+    let service: Arc<dyn WorkflowService<Error = TransportError> + Send + Sync> = Arc::new(client);
+
+    // Register the workflow and activity implementations.
     let registry = Arc::new(WorkflowRegistry::new());
-    registry.register_workflow("HelloWorld", Box::new(hello_world_workflow));
-    registry.register_activity("Greet", Box::new(greet_activity));
-    
-    // Configure worker options
+    registry.register_workflow("GreetingWorkflow", Box::new(GreetingWorkflow));
+    registry.register_activity("greet", Box::new(GreetActivity));
+
+    // Configure worker concurrency and identity.
     let options = WorkerOptions {
         max_concurrent_activity_execution_size: 100,
         max_concurrent_decision_task_execution_size: 100,
         identity: "my-worker".to_string(),
         ..Default::default()
     };
-    
-    // Create and start the worker
-    let worker = CadenceWorker::new("my-domain", "my-task-list", options, registry);
+
+    // Create and run the worker until Ctrl+C.
+    let worker = CadenceWorker::new("my-domain", "my-task-list", options, registry, service);
     worker.run().await?;
-    
+
     Ok(())
 }
 ```
 
 ### Macro-based Workflows and Activities
 
+> Compile-checked in [`crabdance/tests/readme_macro_worker.rs`](crabdance/tests/readme_macro_worker.rs).
+> (The `#[workflow]`/`#[activity]` macros resolve the `crabdance` crate path in a
+> way that only works from a dependent crate, so this snippet is verified as a
+> test rather than an `examples/` target.)
+
+The `#[workflow]` / `#[activity]` macros let you author plain `async fn`s and
+inject shared resources (config, connection pools, …) as typed arguments:
+
 ```rust
 use async_trait::async_trait;
 use crabdance_activity::{activity, ActivityContext};
-use crabdance_core::{FromResources, ResourceContext, ResourceError};
-use crabdance_worker::{CadenceWorker, WorkerOptions, WorkflowRegistry};
+use crabdance_client::GrpcWorkflowServiceClient;
+use crabdance_core::{
+    ActivityOptions, FromResources, ResourceContext, ResourceError, TransportError,
+};
+use crabdance_proto::workflow_service::WorkflowService;
+use crabdance_worker::{CadenceWorker, Registry, Worker, WorkerOptions, WorkflowRegistry};
 use crabdance_workflow::{call_activity, workflow, WorkflowContext};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -107,10 +175,10 @@ struct EmailRequest {
 #[activity(name = "send_email")]
 async fn send_email(
     _ctx: &ActivityContext,
-    _cfg: AppConfig,
+    cfg: AppConfig,
     input: EmailRequest,
 ) -> Result<(), crabdance_worker::ActivityError> {
-    println!("Sending to {}", input.to);
+    println!("[{}] Sending to {}", cfg.environment, input.to);
     Ok(())
 }
 
@@ -120,7 +188,7 @@ async fn welcome_flow(
     _cfg: AppConfig,
     input: WelcomeInput,
 ) -> Result<(), crabdance_worker::WorkflowError> {
-    let options = crabdance_core::ActivityOptions {
+    let options = ActivityOptions {
         schedule_to_close_timeout: Duration::from_secs(30),
         schedule_to_start_timeout: Duration::from_secs(30),
         start_to_close_timeout: Duration::from_secs(30),
@@ -138,7 +206,7 @@ async fn welcome_flow(
     Ok(())
 }
 
-fn register_all(registry: &dyn crabdance_worker::Registry) {
+fn register_all(registry: &dyn Registry) {
     welcome_flow_cadence::register(registry);
     send_email_cadence::register(registry);
 }
@@ -163,7 +231,7 @@ impl FromResources for AppConfig {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), crabdance_core::CadenceError> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(WorkflowRegistry::new());
     register_all(registry.as_ref());
 
@@ -173,14 +241,20 @@ async fn main() -> Result<(), crabdance_core::CadenceError> {
         },
     };
 
+    // Connect to the Cadence server and expose it as a `WorkflowService`.
+    let client =
+        GrpcWorkflowServiceClient::connect("http://localhost:7833", "my-domain", None).await?;
+    let service: Arc<dyn WorkflowService<Error = TransportError> + Send + Sync> = Arc::new(client);
+
     let worker = CadenceWorker::new(
         "my-domain",
         "my-task-list",
         WorkerOptions::default(),
         registry,
+        service,
     )
     .with_resources(resources);
-    worker.start()?;
+    worker.run().await?;
     Ok(())
 }
 ```
@@ -188,53 +262,70 @@ async fn main() -> Result<(), crabdance_core::CadenceError> {
 ### Starting a Workflow
 
 ```rust
-use crabdance_client::{Client, StartWorkflowOptions};
+use crabdance_client::{Client, ClientOptions, StartWorkflowOptions, WorkflowClient};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create a client
-    let client = Client::new("my-domain", client_options).await?;
-    
-    // Start a workflow
+    // Connect a client to the Cadence server for a domain.
+    let client =
+        WorkflowClient::connect("http://localhost:7833", "my-domain", ClientOptions::default())
+            .await?;
+
+    // Start a workflow. The input is opaque bytes — encode it however your
+    // workflow decodes it (JSON here).
     let options = StartWorkflowOptions {
         id: "my-workflow-123".to_string(),
         task_list: "my-task-list".to_string(),
         ..Default::default()
     };
-    
+
+    let input = serde_json::to_vec(&serde_json::json!({ "name": "Alice" }))?;
     let execution = client
-        .start_workflow(options, "HelloWorld", Some(b"Alice".to_vec()))
+        .start_workflow(options, "GreetingWorkflow", Some(&input))
         .await?;
-    
+
     println!("Started workflow: {:?}", execution);
-    
-    // Query the workflow
-    let result = client
+
+    // Query the workflow's built-in stack trace.
+    let _result = client
         .query_workflow("my-workflow-123", None, "__stack_trace", None)
         .await?;
-    
+
     Ok(())
 }
 ```
 
+`start_workflow` and `query_workflow` are methods on the `Client` trait, so it
+must be in scope.
+
 ### Testing Workflows
 
+`WorkflowTestEnv` drives the *real* `WorkflowContext` in-memory, mocking
+activities and auto-firing timers — no Cadence server required:
+
 ```rust
-use crabdance_testsuite::{TestWorkflowEnvironment, TestActivityEnvironment};
+use crabdance_testsuite::WorkflowTestEnv;
 
 #[tokio::test]
-async fn test_hello_world_workflow() {
-    let mut env = TestWorkflowEnvironment::new();
-    
-    // Register workflow
-    env.register_workflow("HelloWorld", Box::new(hello_world_workflow));
-    
-    // Execute and verify
-    let result = env.execute_workflow(|ctx| {
-        hello_world_workflow(ctx)
-    }).await;
-    
-    assert_eq!(result.unwrap(), b"Hello, World!");
+async fn test_greeting_workflow() {
+    let mut env = WorkflowTestEnv::new();
+
+    // Mock the `greet` activity the workflow schedules.
+    env.on_activity_fn("greet", |args| {
+        let greeting: serde_json::Value = serde_json::from_slice(&args.unwrap()).unwrap();
+        let name = greeting["name"].as_str().unwrap().to_string();
+        Ok(serde_json::to_vec(&format!("Hello, {name}!")).unwrap())
+    });
+
+    // Run the workflow body against the real context.
+    let run = env.execute(|ctx| async move {
+        let input = serde_json::to_vec(&serde_json::json!({ "name": "World" })).unwrap();
+        ctx.execute_activity("greet", Some(input), Default::default())
+            .await
+    });
+
+    let message: String = serde_json::from_slice(&run.unwrap_output()).unwrap();
+    assert_eq!(message, "Hello, World!");
 }
 ```
 
@@ -277,7 +368,7 @@ async fn test_hello_world_workflow() {
 ### Worker Options
 
 ```rust
-use crabdance_worker::WorkerOptions;
+use crabdance_worker::{NonDeterministicWorkflowPolicy, WorkerOptions};
 use std::time::Duration;
 
 let options = WorkerOptions {
@@ -307,13 +398,14 @@ let options = WorkerOptions {
 ### Client Options
 
 ```rust
-use crabdance_client::ClientOptions;
+use crabdance_client::{ClientOptions, FeatureFlags};
 
 let options = ClientOptions {
     identity: "my-client".to_string(),
     feature_flags: FeatureFlags {
         enable_execution_cache: true,
         enable_async_workflow_consistency: false,
+        ..Default::default()
     },
     ..Default::default()
 };
