@@ -76,7 +76,6 @@ fn test_workflow_execution_started_conversion() {
             seconds: 5,
             nanos: 0,
         }),
-        header: None,
         search_attributes: Some(pb::SearchAttributes {
             indexed_fields: HashMap::from([(
                 "sa-key".to_string(),
@@ -93,11 +92,7 @@ fn test_workflow_execution_started_conversion() {
                 },
             )]),
         }),
-        prev_auto_reset_points: None,
-        partition_config: HashMap::new(),
-        request_id: "".to_string(),
-        cron_overlap_policy: 0,
-        active_cluster_selection_policy: None,
+        ..Default::default()
     };
 
     let api_attributes = api::WorkflowExecutionStartedEventAttributes::from(pb_attributes.clone());
@@ -204,7 +199,7 @@ fn test_child_workflow_execution_started_conversion() {
             name: "child-workflow".to_string(),
         }),
         initiated_event_id: 10,
-        header: None,
+        ..Default::default()
     };
 
     let api_attributes = api::ChildWorkflowExecutionStartedEventAttributes::from(pb_attributes);

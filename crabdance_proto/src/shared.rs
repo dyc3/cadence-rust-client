@@ -1,7 +1,15 @@
 //! Shared types used across the Cadence protocol.
 //!
-//! These types are generated from Thrift definitions and represent the
-//! core data structures for workflow execution, history events, and more.
+//! These types are **hand-written mirrors** of the Thrift/proto shapes used by
+//! the Cadence Go client (pinned to upstream cadence-go-client v1.4.0) — they
+//! are *not* generated. They represent the core data structures for workflow
+//! execution, history events, and more; keep them in sync with the reference
+//! clone in `./cadence-go-client` when adding fields.
+//!
+//! [`EventType`] discriminants are pinned to the Thrift `EventType` numbering
+//! the Cadence server uses on the wire (issue #94); see the doc comment on
+//! [`EventType`] and `tests/event_type_discriminants.rs` before renumbering
+//! or reordering variants.
 
 use serde::{Deserialize, Serialize};
 

@@ -2705,7 +2705,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::WorkflowExecutionCompletedEventAttributes {
                         result: Some(result.to_vec()),
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -2728,7 +2728,7 @@ mod tests {
                     crabdance_proto::shared::WorkflowExecutionFailedEventAttributes {
                         reason: Some(reason.to_string()),
                         details,
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -2790,11 +2790,7 @@ mod tests {
             version: 0,
             task_id: 0,
             attributes: Some(EventAttributes::WorkflowExecutionTimedOutEventAttributes(
-                Box::new(
-                    crabdance_proto::shared::WorkflowExecutionTimedOutEventAttributes {
-                        timeout_type: None,
-                    },
-                ),
+                Box::default(),
             )),
         }
     }

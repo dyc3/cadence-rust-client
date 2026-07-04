@@ -310,7 +310,7 @@ impl WorkflowServiceStub for HeartbeatServer {
                         marker_name,
                         details: Some(details),
                         decision_task_completed_event_id: dt_completed_id,
-                        header: None,
+                        ..Default::default()
                     },
                 ))),
             });
