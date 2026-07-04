@@ -628,7 +628,17 @@ impl DecisionStateMachine for ChildWorkflowDecisionStateMachine {
     }
 
     fn handle_initiation_failed_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
+        // Mirrors Go's decisionStateMachineBase.handleInitiationFailedEvent:
+        // the failed event follows the Initiated event in history
+        // (StartChildWorkflowExecutionInitiated then
+        // StartChildWorkflowExecutionFailed), so the machine is normally in
+        // Initiated — not just DecisionSent — when it arrives.
+        if matches!(
+            self.base.state,
+            DecisionState::DecisionSent
+                | DecisionState::Initiated
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
@@ -892,7 +902,15 @@ impl DecisionStateMachine for SignalExternalWorkflowDecisionStateMachine {
         }
     }
     fn handle_initiation_failed_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
+        // Mirrors Go's decisionStateMachineBase.handleInitiationFailedEvent:
+        // the failed event follows the Initiated event in history, so the
+        // machine is normally in Initiated when it arrives.
+        if matches!(
+            self.base.state,
+            DecisionState::DecisionSent
+                | DecisionState::Initiated
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
@@ -978,7 +996,15 @@ impl DecisionStateMachine for RequestCancelExternalWorkflowDecisionStateMachine 
         }
     }
     fn handle_initiation_failed_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
+        // Mirrors Go's decisionStateMachineBase.handleInitiationFailedEvent:
+        // the failed event follows the Initiated event in history, so the
+        // machine is normally in Initiated when it arrives.
+        if matches!(
+            self.base.state,
+            DecisionState::DecisionSent
+                | DecisionState::Initiated
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
@@ -1323,6 +1349,19 @@ impl DecisionsHelper {
         );
         if let Some(decision) = self.decisions.get_mut(&id) {
             decision.handle_started_event();
+        }
+    }
+
+    /// Handle a `StartChildWorkflowExecutionFailed` event (the child could not
+    /// be started, e.g. its workflow id was already running). Mirrors Go's
+    /// `decisionsHelper.handleStartChildWorkflowExecutionFailed`.
+    pub fn handle_child_workflow_initiation_failed(&mut self, workflow_id: &str) {
+        let id = DecisionId::new(
+            StateMachineDecisionType::ChildWorkflow,
+            workflow_id.to_string(),
+        );
+        if let Some(decision) = self.decisions.get_mut(&id) {
+            decision.handle_initiation_failed_event();
         }
     }
 
