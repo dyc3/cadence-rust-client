@@ -1037,6 +1037,13 @@ pub struct WorkflowExecutor {
 pub struct WorkflowExecution {
     pub engine: Arc<Mutex<ReplayEngine>>,
     pub workflow_info: WorkflowInfo,
+    /// The workflow's input, decoded once from the `WorkflowExecutionStarted`
+    /// event when the execution was first built from full history. Cached so a
+    /// later sticky decision task — whose incremental history slice has no
+    /// started event — re-executes the workflow function with the same input
+    /// instead of falling back to `None` (Go keeps the input on the cached
+    /// `workflowExecutionContextImpl`).
+    pub args: Option<Vec<u8>>,
 }
 
 /// A decision that closes or restarts the workflow execution: after emitting
@@ -1566,6 +1573,14 @@ impl WorkflowExecutor {
         // - a cache miss on an incremental slice (#127) fetches full history and
         //   rebuilds against a fresh engine, instead of replaying partial history
         //   (which misexecutes and self-heals via a bogus nondeterminism failure).
+        // On a sticky cache hit the incremental slice carries no
+        // `WorkflowExecutionStarted` event, so `WorkflowInfo` and the workflow
+        // args cannot be rebuilt from it. Capture the cached execution's info and
+        // args here and reuse them below (Go reuses the cached
+        // `workflowExecutionContextImpl.workflowInfo` across decision tasks);
+        // `None` on the miss/stale/full-history rebuild paths, which reconstruct
+        // both from the started event.
+        let mut cached_state: Option<(WorkflowInfo, Option<Vec<u8>>)> = None;
         let (engine_arc, from_cache) = match self.cache.get(&key) {
             Some(cached) => {
                 // A cached engine can only fold an incremental slice, and only when
@@ -1578,6 +1593,7 @@ impl WorkflowExecutor {
                     !full_history && (is_query || first_event_id == cached.last_event_id + 1);
                 if use_cache {
                     let execution = cached.execution.lock().unwrap();
+                    cached_state = Some((execution.workflow_info.clone(), execution.args.clone()));
                     (execution.engine.clone(), true)
                 } else {
                     // Stale / unusable cached state (Go's ResetIfStale.clearState):
@@ -1769,35 +1785,56 @@ impl WorkflowExecutor {
         let history_bytes_server = task.total_history_bytes;
         let history_count = task.next_event_id.saturating_sub(1);
 
-        let workflow_info = WorkflowInfo {
-            workflow_execution: crabdance_core::WorkflowExecution {
-                workflow_id: workflow_id.clone(),
-                run_id: run_id.clone(),
-            },
-            workflow_type: crabdance_core::WorkflowType {
-                name: workflow_type.clone(),
-            },
-            task_list: self.task_list.clone(),
-            start_time,
-            execution_start_to_close_timeout,
-            task_start_to_close_timeout,
-            attempt,
-            continued_execution_run_id,
-            parent_workflow_execution,
-            cron_schedule,
-            memo: started_memo,
-            search_attributes: started_search_attributes,
-            domain: self.domain.clone(),
-            original_run_id,
-            parent_workflow_domain,
-            retry_policy,
-            first_execution_run_id,
-            binary_checksum,
-            decision_started_event_id,
-            history_bytes_server,
-            history_count,
-            total_history_bytes: 0,
-            last_completion_result,
+        let workflow_info = if let Some((cached_info, _)) = cached_state.as_ref() {
+            // Sticky cache hit: reuse the cached `WorkflowInfo` wholesale rather
+            // than rebuilding it from the incremental slice (which has no
+            // `WorkflowExecutionStarted`, so every started-event field above fell
+            // back to a default). Go reuses the cached
+            // `workflowExecutionContextImpl.workflowInfo`, refreshing only the
+            // per-task fields on each `ProcessWorkflowTask`: `HistoryBytesServer`,
+            // `HistoryCount`, `DecisionStartedEventID`, and `BinaryChecksum`.
+            let mut info = cached_info.clone();
+            info.decision_started_event_id = decision_started_event_id;
+            info.history_bytes_server = history_bytes_server;
+            info.history_count = history_count;
+            // Keep the cached checksum unless this slice carries a newer
+            // `DecisionTaskCompleted` checksum (or a configured override); the
+            // `binary_checksum` computed above already encodes that precedence.
+            if let Some(checksum) = binary_checksum {
+                info.binary_checksum = Some(checksum);
+            }
+            info
+        } else {
+            WorkflowInfo {
+                workflow_execution: crabdance_core::WorkflowExecution {
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                },
+                workflow_type: crabdance_core::WorkflowType {
+                    name: workflow_type.clone(),
+                },
+                task_list: self.task_list.clone(),
+                start_time,
+                execution_start_to_close_timeout,
+                task_start_to_close_timeout,
+                attempt,
+                continued_execution_run_id,
+                parent_workflow_execution,
+                cron_schedule,
+                memo: started_memo,
+                search_attributes: started_search_attributes,
+                domain: self.domain.clone(),
+                original_run_id,
+                parent_workflow_domain,
+                retry_policy,
+                first_execution_run_id,
+                binary_checksum,
+                decision_started_event_id,
+                history_bytes_server,
+                history_count,
+                total_history_bytes: 0,
+                last_completion_result,
+            }
         };
 
         // Create sink with workflow_info. The propagation context is shared with the
@@ -1854,8 +1891,17 @@ impl WorkflowExecutor {
             .get_workflow(&workflow_type)
             .ok_or_else(|| CadenceError::Other(format!("Workflow not found: {}", workflow_type)))?;
 
-        // Extract args from history (WorkflowExecutionStartedEventAttributes)
-        let args = if let Some(first_event) = events.first() {
+        // Determine the workflow input. On a sticky cache hit the incremental
+        // slice has no `WorkflowExecutionStarted`, so reuse the args cached when
+        // the execution was first built from full history (Go re-runs the workflow
+        // function with the same input each decision task); otherwise decode them
+        // from the started event.
+        let args = if let Some((_, cached_args)) = cached_state.as_ref() {
+            // Re-seed the cron previous-run result the same way the full-history
+            // path does, from the cached `WorkflowInfo`.
+            context.set_last_completion_result(workflow_info.last_completion_result.clone());
+            cached_args.clone()
+        } else if let Some(first_event) = events.first() {
             if let Some(
                 crabdance_proto::shared::EventAttributes::WorkflowExecutionStartedEventAttributes(
                     attrs,
@@ -1882,7 +1928,7 @@ impl WorkflowExecutor {
             None
         };
 
-        let workflow_future = workflow.execute(context.clone(), args);
+        let workflow_future = workflow.execute(context.clone(), args.clone());
 
         // Create dispatcher for managing spawned tasks
         let dispatcher = Arc::new(Mutex::new(WorkflowDispatcher::new()));
@@ -2170,6 +2216,9 @@ impl WorkflowExecutor {
         let execution = WorkflowExecution {
             engine: engine_arc.clone(),
             workflow_info,
+            // Persist the input so a later sticky decision task (whose incremental
+            // slice lacks the started event) re-executes with the same args.
+            args,
         };
 
         // Stamp the cached entry with the boundary the next sticky decision task
@@ -5347,6 +5396,7 @@ mod tests {
         let execution = super::WorkflowExecution {
             engine: Arc::new(Mutex::new(ReplayEngine::new())),
             workflow_info: info,
+            args: None,
         };
         cache.insert(
             key.clone(),
@@ -6201,6 +6251,130 @@ mod tests {
             service.calls(),
             1,
             "full history fetched to rebuild the stale entry"
+        );
+    }
+
+    /// Schedules an activity on the first decision task, then — after it completes
+    /// on a later task — reads its input and `workflow_info()`. It returns the
+    /// input concatenated with the execution start-to-close timeout (seconds), so
+    /// the completion result witnesses both. A workflow that reads these only
+    /// after the first task is exactly the case #141 regressed: on a sticky cache
+    /// hit the incremental slice has no started event, so a rebuild-from-slice
+    /// would hand the workflow `None` input and a default 3600s timeout.
+    #[derive(Clone)]
+    struct InputAndInfoAfterActivityWorkflow;
+
+    impl Workflow for InputAndInfoAfterActivityWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                // Block the first decision task on an activity; the workflow only
+                // reads its input / info after this resolves on a later task.
+                ctx.execute_activity(
+                    "test_activity",
+                    None,
+                    crabdance_core::ActivityOptions::default(),
+                )
+                .await?;
+
+                let input = input.ok_or_else(|| {
+                    crate::registry::WorkflowError::message("missing input on sticky replay")
+                })?;
+                let info = ctx.workflow_info();
+                let mut out = input;
+                out.extend_from_slice(
+                    &info
+                        .execution_start_to_close_timeout
+                        .as_secs()
+                        .to_le_bytes(),
+                );
+                out.extend_from_slice(info.workflow_execution.workflow_id.as_bytes());
+                Ok(out)
+            })
+        }
+    }
+
+    /// #141: a workflow that reads its input and `workflow_info()` only after the
+    /// first decision task must, on a sticky cache hit, see the values captured
+    /// from the started event — not the defaults a rebuild from the (started-event
+    /// -less) incremental slice would produce. The first (full-history) task
+    /// caches the execution; the second arrives as an incremental slice resuming
+    /// at the cached boundary (a genuine sticky hit, no history fetch).
+    #[tokio::test]
+    async fn test_sticky_cache_hit_reuses_cached_info_and_args() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("StickyInfoWf", Box::new(InputAndInfoAfterActivityWorkflow));
+        // A shared cache and a single executor: task 2 must hit what task 1 cached.
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        let input = vec![7u8, 8, 9];
+
+        // Task 1: full history. The workflow schedules the activity and blocks, so
+        // the engine (with its info + args) is cached at boundary event id 3.
+        let task1_events = vec![
+            started_with_input("StickyInfoWf", input.clone(), t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let task1 = decision_task("sticky-info-wf", "r1", "StickyInfoWf", task1_events, 0, 3);
+        let (decisions1, _, _) = executor
+            .execute_decision_task(task1)
+            .await
+            .expect("first task schedules the activity");
+        assert_eq!(
+            decisions1[0].decision_type,
+            crabdance_proto::shared::DecisionType::ScheduleActivityTask,
+            "first task must schedule the activity and block: {decisions1:?}"
+        );
+        let key = WorkflowExecutionKey {
+            workflow_id: "sticky-info-wf".to_string(),
+            run_id: "r1".to_string(),
+        };
+        assert!(
+            cache.get(&key).is_some(),
+            "the blocked workflow must be cached for a sticky follow-up"
+        );
+
+        // Task 2: an incremental slice (no started event) resuming at id 4 = the
+        // cached boundary 3 + 1 — a sticky cache hit. The activity completes here,
+        // so the workflow reads input + info for the first time.
+        let task2_events = vec![
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            activity_completed(6, 5, t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+        let task2 = decision_task("sticky-info-wf", "r1", "StickyInfoWf", task2_events, 3, 8);
+        let (decisions2, _, _) = executor
+            .execute_decision_task(task2)
+            .await
+            .expect("sticky hit must resume with the cached input and info");
+
+        assert_eq!(
+            decisions2[0].decision_type,
+            crabdance_proto::shared::DecisionType::CompleteWorkflowExecution,
+            "workflow completes after the activity on the sticky follow-up: {decisions2:?}"
+        );
+
+        // The result must witness the started-event values, not the defaults a
+        // rebuild from the incremental slice would produce (args = None, and a
+        // 3600s fallback timeout).
+        let mut expected = input.clone();
+        expected.extend_from_slice(&10u64.to_le_bytes());
+        expected.extend_from_slice(b"sticky-info-wf");
+        assert_eq!(
+            complete_result(&decisions2),
+            Some(expected),
+            "sticky hit must reuse the cached args (input {input:?}) and the cached \
+             WorkflowInfo (execution timeout 10s), not partial-slice defaults"
         );
     }
 }
