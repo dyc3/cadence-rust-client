@@ -272,6 +272,54 @@ pub struct WorkflowInfo {
     /// The retry policy configured for this workflow, if any (Go's
     /// `WorkflowInfo.RetryPolicy`, from the started event's `retry_policy`).
     pub retry_policy: Option<RetryPolicy>,
+    /// The run ID of the very first execution in a continue-as-new / cron / retry
+    /// chain, sourced from the started event's `first_execution_run_id`. Go carries
+    /// the same value on the started-event attributes; exposing it here lets
+    /// workflow code correlate every run in a chain back to its origin.
+    pub first_execution_run_id: Option<String>,
+    /// The identifier (an md5 checksum by default) of the worker code that made the
+    /// last completed decision, used by the auto-reset feature (Go's
+    /// `WorkflowInfo.BinaryChecksum`). Sourced from the most recent
+    /// `DecisionTaskCompleted` event in the replayed history; when no decision has
+    /// completed yet we fall back to an explicitly configured checksum
+    /// (`worker::set_binary_checksum`). Go re-derives this per decision batch during
+    /// replay; we snapshot the last completed decision.
+    ///
+    /// PARTIALLY DEFERRED: Go's `getBinaryChecksum()` fallback additionally computes
+    /// an md5 of the running executable when no checksum is configured. We do not,
+    /// because hashing the binary on the decision-task hot path is a measurable
+    /// latency regression; the computed value is available via
+    /// `worker::binary_checksum()` for callers that want it, and this field is left
+    /// `None` for a first decision with no configured checksum.
+    pub binary_checksum: Option<String>,
+    /// The event ID of the `DecisionTaskStarted` event for the decision task
+    /// currently being processed (Go's `WorkflowInfo.DecisionStartedEventID`, used
+    /// by the reset API). Sourced from `PollForDecisionTaskResponse.started_event_id`
+    /// and refreshed every decision task.
+    pub decision_started_event_id: i64,
+    /// The server-reported total history size in bytes for this execution (Go's
+    /// `WorkflowInfo.HistoryBytesServer`), sourced from
+    /// `PollForDecisionTaskResponse.total_history_bytes` and refreshed every
+    /// decision task.
+    pub history_bytes_server: i64,
+    /// The number of events in this execution's history (Go's
+    /// `WorkflowInfo.HistoryCount`), computed as
+    /// `PollForDecisionTaskResponse.next_event_id - 1` and refreshed every decision
+    /// task.
+    pub history_count: i64,
+    /// The client-side running estimate of total history size in bytes (Go's
+    /// `WorkflowInfo.TotalHistoryBytes`).
+    ///
+    /// DEFERRED: Go accumulates this by summing `estimateHistorySize` over every
+    /// replayed event (`internal_utils.go`), a per-event-type size estimator that is
+    /// not carried on the wire. Porting that estimator is out of scope for this
+    /// change, so this field is currently always `0`. It is kept on the struct for
+    /// Go parity so it can be populated once the estimator is ported.
+    pub total_history_bytes: i64,
+    /// The result of the previous run in a cron chain, sourced from the started
+    /// event's `last_completion_result` (Go's unexported `lastCompletionResult`).
+    /// Cron workflows read this to resume from the prior run's output.
+    pub last_completion_result: Option<Vec<u8>>,
 }
 
 /// Header for passing context information

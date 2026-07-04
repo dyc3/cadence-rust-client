@@ -179,6 +179,8 @@ impl WorkflowReplayer {
             workflow_execution_task_list: None,
             scheduled_timestamp: None,
             started_timestamp: None,
+            next_event_id: 0,
+            total_history_bytes: 0,
         };
 
         match executor.execute_decision_task(task).await {

@@ -177,6 +177,12 @@ pub struct PollForDecisionTaskResponse {
     pub scheduled_timestamp: Option<i64>,
     pub started_timestamp: Option<i64>,
     pub queries: Option<std::collections::HashMap<String, WorkflowQuery>>,
+    /// The ID the next history event will be assigned. `next_event_id - 1` is the
+    /// current history event count (Go's `WorkflowInfo.HistoryCount`).
+    pub next_event_id: i64,
+    /// The server-reported total history size in bytes (Go's
+    /// `WorkflowInfo.HistoryBytesServer`).
+    pub total_history_bytes: i64,
 }
 
 /// Respond decision task completed request

@@ -1338,6 +1338,40 @@ impl WorkflowExecutor {
                     run_id: exec.run_id.clone(),
                 })
         });
+        // `first_execution_run_id` and `last_completion_result` ride on the started
+        // event just like `original_run_id`; Go reads them from the same attributes
+        // (`lastCompletionResult` feeds cron workflows the prior run's output).
+        let first_execution_run_id =
+            started_attrs.and_then(|attrs| attrs.first_execution_run_id.clone());
+        let last_completion_result =
+            started_attrs.and_then(|attrs| attrs.last_completion_result.clone());
+        // Go's `WorkflowInfo.BinaryChecksum` is the identifier of the worker code
+        // that made the last completed decision (auto-reset feature). Mirror it by
+        // taking the checksum off the most recent `DecisionTaskCompleted` event in
+        // the replayed history; when none has completed yet, fall back to an
+        // explicitly configured checksum (`worker::set_binary_checksum`). Go also
+        // falls back to the *computed* local checksum (`getBinaryChecksum()`), but we
+        // deliberately do not md5-hash the executable on this hot decision path — see
+        // the field doc on `WorkflowInfo::binary_checksum`.
+        let binary_checksum = events
+            .iter()
+            .rev()
+            .find_map(|event| match event.attributes.as_ref() {
+                Some(
+                    crabdance_proto::shared::EventAttributes::DecisionTaskCompletedEventAttributes(
+                        attrs,
+                    ),
+                ) if !attrs.binary_checksum.is_empty() => Some(attrs.binary_checksum.clone()),
+                _ => None,
+            })
+            .or_else(crate::config::binary_checksum_override);
+        // Per-decision-task stats. Go refreshes these on every `ProcessWorkflowTask`:
+        // `DecisionStartedEventID` is the current task's started event id,
+        // `HistoryBytesServer`/`HistoryCount` come off the poll response
+        // (`HistoryCount == NextEventID - 1`).
+        let decision_started_event_id = task.started_event_id;
+        let history_bytes_server = task.total_history_bytes;
+        let history_count = task.next_event_id.saturating_sub(1);
 
         let workflow_info = WorkflowInfo {
             workflow_execution: crabdance_core::WorkflowExecution {
@@ -1361,6 +1395,13 @@ impl WorkflowExecutor {
             original_run_id,
             parent_workflow_domain,
             retry_policy,
+            first_execution_run_id,
+            binary_checksum,
+            decision_started_event_id,
+            history_bytes_server,
+            history_count,
+            total_history_bytes: 0,
+            last_completion_result,
         };
 
         // Create sink with workflow_info. The propagation context is shared with the
@@ -2132,6 +2173,123 @@ mod tests {
         assert_eq!(snapshot["retry_initial_interval_secs"], 5);
     }
 
+    /// Serializes the `workflow_info()` fields issue #103 wires from the decision
+    /// task and the last completed decision, so a test can assert they flow through.
+    /// Sleeps first so the workflow spans two decision tasks, exercising the
+    /// per-task refresh and a recorded `DecisionTaskCompleted` binary checksum.
+    #[derive(Clone)]
+    struct InfoTaskWorkflow;
+
+    impl Workflow for InfoTaskWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                ctx.sleep(Duration::from_secs(10)).await;
+                let info = ctx.workflow_info();
+                let snapshot = serde_json::json!({
+                    "first_execution_run_id": info.first_execution_run_id,
+                    "binary_checksum": info.binary_checksum,
+                    "decision_started_event_id": info.decision_started_event_id,
+                    "history_bytes_server": info.history_bytes_server,
+                    "history_count": info.history_count,
+                    "total_history_bytes": info.total_history_bytes,
+                    "last_completion_result": info.last_completion_result,
+                });
+                Ok(serde_json::to_vec(&snapshot).unwrap())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_workflow_info_per_task_fields_from_decision_task() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("InfoTaskWorkflow", Box::new(InfoTaskWorkflow));
+        let executor = make_executor(registry, WorkerOptions::default());
+
+        let t0 = 1_000_000_000_000i64;
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Started event carries `first_execution_run_id` and `last_completion_result`
+        // (the cron chain's prior output) — both ride the started event like
+        // `original_run_id`.
+        let started = HistoryEvent {
+            event_id: 1,
+            event_type: EventType::WorkflowExecutionStarted,
+            attributes: Some(EventAttributes::WorkflowExecutionStartedEventAttributes(
+                Box::new(WorkflowExecutionStartedEventAttributes {
+                    workflow_type: Some(WorkflowType {
+                        name: "InfoTaskWorkflow".to_string(),
+                    }),
+                    parent_workflow_execution: None,
+                    task_list: Some(crabdance_proto::shared::TaskList {
+                        name: "test-list".to_string(),
+                        kind: crabdance_proto::shared::TaskListKind::Normal,
+                    }),
+                    input: vec![],
+                    execution_start_to_close_timeout_seconds: 10,
+                    task_start_to_close_timeout_seconds: 10,
+                    identity: "test-identity".to_string(),
+                    continued_execution_run_id: None,
+                    initiator: None,
+                    continued_failure_details: None,
+                    last_completion_result: Some(b"cron-prev".to_vec()),
+                    parent_workflow_domain: None,
+                    original_execution_run_id: None,
+                    first_execution_run_id: Some("first-run".to_string()),
+                    retry_policy: None,
+                    attempt: 0,
+                    expiration_timestamp: None,
+                    cron_schedule: None,
+                    first_decision_task_backoff_seconds: 0,
+                    memo: None,
+                    search_attributes: None,
+                }),
+            )),
+            timestamp: t0,
+            version: 0,
+            task_id: 0,
+        };
+
+        // Two decision tasks: the first completed (recording binary checksum
+        // "checksum" via `decision_completed`), a timer fired, and the live decision
+        // (started event id 8) is now being processed. `binary_checksum` should
+        // surface the last completed decision's checksum, and the per-task stats come
+        // off the poll response.
+        let events = vec![
+            started,
+            decision_scheduled(2, t0),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            timer_started(5, "0", t1),
+            timer_fired(6, 5, "0", t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+        let mut task = decision_task("info-wf", "info-run", "InfoTaskWorkflow", events, 3, 8);
+        task.next_event_id = 9;
+        task.total_history_bytes = 8192;
+
+        let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+        let result = complete_result(&decisions).expect("workflow should complete");
+        let snapshot: serde_json::Value = serde_json::from_slice(&result).unwrap();
+
+        assert_eq!(snapshot["first_execution_run_id"], "first-run");
+        assert_eq!(snapshot["binary_checksum"], "checksum");
+        assert_eq!(snapshot["decision_started_event_id"], 8);
+        assert_eq!(snapshot["history_bytes_server"], 8192);
+        assert_eq!(snapshot["history_count"], 8);
+        // `total_history_bytes` is deferred (Go's client-side estimator is not ported).
+        assert_eq!(snapshot["total_history_bytes"], 0);
+        let last_completion_result: Vec<u8> =
+            serde_json::from_value(snapshot["last_completion_result"].clone()).unwrap();
+        assert_eq!(last_completion_result, b"cron-prev");
+    }
+
     #[tokio::test]
     async fn test_workflow_deterministic_time() {
         let registry = Arc::new(WorkflowRegistry::new());
@@ -2252,6 +2410,8 @@ mod tests {
             workflow_execution_task_list: None,
             scheduled_timestamp: Some(t1_nanos),
             started_timestamp: Some(t1_nanos),
+            next_event_id: 0,
+            total_history_bytes: 0,
         };
 
         let result = executor.execute_decision_task(task).await.unwrap();
@@ -2369,6 +2529,8 @@ mod tests {
             workflow_execution_task_list: None,
             scheduled_timestamp: Some(t2_nanos),
             started_timestamp: Some(t2_nanos),
+            next_event_id: 0,
+            total_history_bytes: 0,
         };
 
         let result2 = executor.execute_decision_task(task2).await.unwrap();
@@ -2519,6 +2681,8 @@ mod tests {
             workflow_execution_task_list: None,
             scheduled_timestamp: Some(t0),
             started_timestamp: Some(t0),
+            next_event_id: 0,
+            total_history_bytes: 0,
         };
 
         let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
@@ -2772,6 +2936,8 @@ mod tests {
             workflow_execution_task_list: None,
             scheduled_timestamp: Some(0),
             started_timestamp: Some(0),
+            next_event_id: 0,
+            total_history_bytes: 0,
         };
 
         let result = executor.execute_decision_task(task).await.unwrap();
@@ -3053,6 +3219,8 @@ mod tests {
             workflow_execution_task_list: None,
             scheduled_timestamp: started_timestamp,
             started_timestamp,
+            next_event_id: 0,
+            total_history_bytes: 0,
         }
     }
 
@@ -4712,6 +4880,13 @@ mod tests {
             original_run_id: None,
             parent_workflow_domain: None,
             retry_policy: None,
+            first_execution_run_id: None,
+            binary_checksum: None,
+            decision_started_event_id: 0,
+            history_bytes_server: 0,
+            history_count: 0,
+            total_history_bytes: 0,
+            last_completion_result: None,
         };
         let execution = super::WorkflowExecution {
             engine: Arc::new(Mutex::new(ReplayEngine::new())),

@@ -43,6 +43,8 @@ impl From<pb::PollForDecisionTaskResponse> for api::PollForDecisionTaskResponse 
                     .map(|(k, v)| (k, super::workflow::pb_workflow_query_to_api(v)))
                     .collect(),
             ),
+            next_event_id: resp.next_event_id,
+            total_history_bytes: resp.total_history_bytes,
         }
     }
 }

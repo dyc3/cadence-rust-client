@@ -119,6 +119,8 @@ fn decision_task(token: &[u8]) -> PollForDecisionTaskResponse {
         scheduled_timestamp: None,
         started_timestamp: None,
         queries: None,
+        next_event_id: 0,
+        total_history_bytes: 0,
     }
 }
 

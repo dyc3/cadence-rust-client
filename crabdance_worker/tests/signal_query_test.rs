@@ -159,6 +159,8 @@ async fn test_signal_handling() {
         scheduled_timestamp: None,
         started_timestamp: None,
         queries: None,
+        next_event_id: 0,
+        total_history_bytes: 0,
     };
 
     // 5. Execute
@@ -255,6 +257,8 @@ async fn test_query_handling() {
         workflow_execution_task_list: None,
         scheduled_timestamp: None,
         started_timestamp: None,
+        next_event_id: 0,
+        total_history_bytes: 0,
     };
 
     // 6. Execute
