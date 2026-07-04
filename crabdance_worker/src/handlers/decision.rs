@@ -60,6 +60,14 @@ impl StickyConfig {
 /// checksum (#118) and, when sticky execution is enabled, the sticky execution
 /// attributes (#117) into the response.
 ///
+/// When sticky execution is enabled we set `return_new_decision_task` so the
+/// server can piggyback the next decision task on the completion response,
+/// avoiding a poll round-trip (Go's `internal_task_pollers.go`
+/// `handleDecisionTaskCompletedRequest`: `newCompleteRequest` sets it `true` and
+/// only the sticky-disabled branch flips it back to `false` — net: `true` iff
+/// sticky is enabled). The inline task is consumed in
+/// [`DecisionTaskHandler::handle`].
+///
 /// End-to-end sticky routing (server dispatching the next decision task to the
 /// sticky task list) should be verified against a real Cadence server; this only
 /// populates the request the client sends.
@@ -80,7 +88,7 @@ fn build_completed_request(
         query_results: Some(query_results),
         force_create_new_decision_task: false,
         sticky_attributes: sticky.map(StickyConfig::to_attributes),
-        return_new_decision_task: false,
+        return_new_decision_task: sticky.is_some(),
         complete_execution_signal_decision_task: false,
     }
 }
@@ -143,21 +151,113 @@ impl DecisionTaskHandler {
         &self,
         task: PollForDecisionTaskResponse,
     ) -> Result<RespondDecisionTaskCompletedResponse, CadenceError> {
-        if task.task_token.is_empty() {
-            return Err(CadenceError::Other("Empty task token received".into()));
+        // Consume any decision task the server returns inline on the completion
+        // response (`return_new_decision_task`, set when sticky execution is
+        // enabled). Go's `workflowTaskPoller.processWorkflowTask` loops on
+        // `response.DecisionTask`, re-processing the piggybacked task instead of
+        // discarding it and polling again. We mirror that loop here so the sticky
+        // fast-path is actually exercised.
+        let mut task = task;
+        loop {
+            if task.task_token.is_empty() {
+                return Err(CadenceError::Other("Empty task token received".into()));
+            }
+
+            let execution_result = self.execute_with_panic_guard(task.clone()).await;
+
+            match execution_result {
+                Ok((decisions, query_results)) => {
+                    // Respond with decisions
+                    info!(
+                        decision_count = decisions.len(),
+                        "responding with decisions"
+                    );
+                    let response = self
+                        .service
+                        .respond_decision_task_completed(build_completed_request(
+                            task.task_token,
+                            decisions,
+                            self.identity.clone(),
+                            self.binary_checksum.clone(),
+                            query_results,
+                            self.sticky.as_ref(),
+                        ))
+                        .await;
+
+                    match &response {
+                        Ok(_) => {
+                            info!("successfully responded to decision task")
+                        }
+                        Err(e) => error!(
+                            error = %e,
+                            "failed to respond to decision task"
+                        ),
+                    }
+
+                    let response = response?;
+
+                    // If the server piggybacked the next decision task on the
+                    // response, execute it in-place rather than discarding it and
+                    // waiting for the next poll (Go's `processWorkflowTask` loop).
+                    if let Some(next_task) = response.decision_task {
+                        info!("consuming decision task returned inline on completion");
+                        task = next_task;
+                        continue;
+                    }
+
+                    return Ok(response);
+                }
+                Err(e) => {
+                    // Respond with failure, mapping the error to a specific cause
+                    // (#113) instead of always reporting an unhandled failure.
+                    let cause = map_failure_cause(&e);
+                    let details = Some(format!("Workflow execution failed: {}", e).into_bytes());
+                    if let Err(respond_err) = self
+                        .service
+                        .respond_decision_task_failed(build_failed_request(
+                            task.task_token,
+                            self.identity.clone(),
+                            self.binary_checksum.clone(),
+                            cause,
+                            details,
+                        ))
+                        .await
+                    {
+                        // Do not silently drop the respond error (#113): log it so a
+                        // failed RespondDecisionTaskFailed is observable.
+                        warn!(
+                            error = %respond_err,
+                            "failed to respond decision task failed"
+                        );
+                    }
+
+                    // Still return error to log/metrics
+                    return Err(e);
+                }
+            }
         }
+    }
 
-        // Execute workflow logic with panic protection
+    /// Execute a decision task under panic protection, translating a caught panic
+    /// into a `CadenceError` so the caller can fail the decision task instead of
+    /// unwinding the worker loop.
+    async fn execute_with_panic_guard(
+        &self,
+        task: PollForDecisionTaskResponse,
+    ) -> Result<
+        (
+            Vec<crabdance_proto::shared::Decision>,
+            HashMap<String, WorkflowQueryResult>,
+        ),
+        CadenceError,
+    > {
         let executor = self.executor.clone();
-        let task_clone = task.clone();
+        let result =
+            std::panic::AssertUnwindSafe(async move { executor.execute_decision_task(task).await })
+                .catch_unwind()
+                .await;
 
-        let result = std::panic::AssertUnwindSafe(async move {
-            executor.execute_decision_task(task_clone).await
-        })
-        .catch_unwind()
-        .await;
-
-        let execution_result = match result {
+        match result {
             Ok(res) => res,
             Err(panic_info) => {
                 let panic_msg = if let Some(s) = panic_info.downcast_ref::<String>() {
@@ -172,66 +272,6 @@ impl DecisionTaskHandler {
                     "Workflow panic: {}",
                     panic_msg
                 )))
-            }
-        };
-
-        match execution_result {
-            Ok((decisions, query_results)) => {
-                // Respond with decisions
-                info!(
-                    decision_count = decisions.len(),
-                    "responding with decisions"
-                );
-                let response = self
-                    .service
-                    .respond_decision_task_completed(build_completed_request(
-                        task.task_token,
-                        decisions,
-                        self.identity.clone(),
-                        self.binary_checksum.clone(),
-                        query_results,
-                        self.sticky.as_ref(),
-                    ))
-                    .await;
-
-                match &response {
-                    Ok(_) => {
-                        info!("successfully responded to decision task")
-                    }
-                    Err(e) => error!(
-                        error = %e,
-                        "failed to respond to decision task"
-                    ),
-                }
-
-                Ok(response?)
-            }
-            Err(e) => {
-                // Respond with failure, mapping the error to a specific cause
-                // (#113) instead of always reporting an unhandled failure.
-                let cause = map_failure_cause(&e);
-                let details = Some(format!("Workflow execution failed: {}", e).into_bytes());
-                if let Err(respond_err) = self
-                    .service
-                    .respond_decision_task_failed(build_failed_request(
-                        task.task_token,
-                        self.identity.clone(),
-                        self.binary_checksum.clone(),
-                        cause,
-                        details,
-                    ))
-                    .await
-                {
-                    // Do not silently drop the respond error (#113): log it so a
-                    // failed RespondDecisionTaskFailed is observable.
-                    warn!(
-                        error = %respond_err,
-                        "failed to respond decision task failed"
-                    );
-                }
-
-                // Still return error to log/metrics
-                Err(e)
             }
         }
     }
@@ -298,6 +338,38 @@ mod tests {
             None,
         );
         assert!(req.sticky_attributes.is_none());
+    }
+
+    #[test]
+    fn test_return_new_decision_task_set_when_sticky_enabled() {
+        // Go sets `ReturnNewDecisionTask` true only when sticky execution is
+        // enabled, so the server can piggyback the next task on the completion.
+        let sticky = StickyConfig {
+            task_list: "sticky".to_string(),
+            schedule_to_start_timeout: Duration::from_secs(5),
+        };
+        let req = build_completed_request(
+            vec![1],
+            Vec::new(),
+            "id".to_string(),
+            "cs".to_string(),
+            HashMap::new(),
+            Some(&sticky),
+        );
+        assert!(req.return_new_decision_task);
+    }
+
+    #[test]
+    fn test_return_new_decision_task_clear_when_sticky_disabled() {
+        let req = build_completed_request(
+            vec![1],
+            Vec::new(),
+            "id".to_string(),
+            "cs".to_string(),
+            HashMap::new(),
+            None,
+        );
+        assert!(!req.return_new_decision_task);
     }
 
     #[test]
