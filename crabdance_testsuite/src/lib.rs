@@ -7,7 +7,7 @@ pub mod env;
 pub mod replay;
 pub mod suite;
 
-pub use env::{TestRunResult, WorkflowTestEnv};
+pub use env::{ArgMatcher, MockCallBuilder, TestRunResult, WorkflowTestEnv};
 pub use replay::{RecordedEvent, RecordedHistory, RecordedOutcome, ReplayError};
 pub use suite::*;
 

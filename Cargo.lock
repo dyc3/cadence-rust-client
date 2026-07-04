@@ -449,6 +449,7 @@ dependencies = [
  "crabdance_activity",
  "crabdance_core",
  "crabdance_workflow",
+ "futures",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
