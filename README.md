@@ -146,7 +146,12 @@ The `#[workflow]` / `#[activity]` macros let you author plain `async fn`s and
 inject shared resources (config, connection pools, …) as typed arguments:
 
 ```rust
+use std::sync::Arc;
+use std::time::Duration;
+
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
 use crabdance_activity::{activity, ActivityContext};
 use crabdance_client::GrpcWorkflowServiceClient;
 use crabdance_core::{
@@ -155,9 +160,6 @@ use crabdance_core::{
 use crabdance_proto::workflow_service::WorkflowService;
 use crabdance_worker::{CadenceWorker, Registry, Worker, WorkerOptions, WorkflowRegistry};
 use crabdance_workflow::{call_activity, workflow, WorkflowContext};
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WelcomeInput {

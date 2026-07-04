@@ -53,7 +53,7 @@ fn replayer() -> WorkflowReplayer {
 }
 
 #[tokio::test]
-async fn multi_task_activity_timer_history_replays_clean() {
+async fn test_multi_task_activity_timer_history_replays_clean() {
     let report = replayer()
         .replay_from_json_file(
             "wf-1",
@@ -72,7 +72,7 @@ async fn multi_task_activity_timer_history_replays_clean() {
 }
 
 #[tokio::test]
-async fn mutated_activity_type_history_is_caught() {
+async fn test_mutated_activity_type_history_is_caught() {
     // The mutated fixture recorded a different activity type ("PayInvoice") than
     // the code schedules ("DoThing"). The divergence is in an intermediate
     // (replayed) task, so the executor's claim-based replay pass catches the

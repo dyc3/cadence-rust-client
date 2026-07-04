@@ -86,7 +86,7 @@ fn replayer_with(workflow_type: &str, workflow: Box<dyn Workflow>) -> WorkflowRe
 }
 
 #[tokio::test]
-async fn child_workflow_history_replays_clean() {
+async fn test_child_workflow_history_replays_clean() {
     let report = replayer_with("ChildWorkflowParent", Box::new(ChildWorkflowParent))
         .replay_from_json_file(
             "wf-1",
@@ -105,7 +105,7 @@ async fn child_workflow_history_replays_clean() {
 }
 
 #[tokio::test]
-async fn memo_branching_history_replays_clean() {
+async fn test_memo_branching_history_replays_clean() {
     let report = replayer_with("MemoBranchWorkflow", Box::new(MemoBranchWorkflow))
         .replay_from_json_file(
             "wf-1",
@@ -126,7 +126,7 @@ async fn memo_branching_history_replays_clean() {
 /// Guards the started-event memo fidelity directly: a memo-less loader would
 /// take the no-timer branch, dropping the recorded timer and diverging.
 #[tokio::test]
-async fn memo_is_carried_into_workflow_info() {
+async fn test_memo_is_carried_into_workflow_info() {
     let history = crabdance_worker::json_history::extract_history_from_file(
         &fixture_path("memo_branch_workflow_history.json"),
         0,

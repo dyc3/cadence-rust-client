@@ -131,7 +131,7 @@ async fn run_worker() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn welcome_flow_and_send_email_register() {
+async fn test_register_all_registers_welcome_flow_and_send_email() {
     let registry = WorkflowRegistry::new();
     register_all(&registry);
 

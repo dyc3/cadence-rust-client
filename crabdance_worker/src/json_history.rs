@@ -1812,6 +1812,72 @@ mod tests {
     }
 
     #[test]
+    fn converts_child_workflow_terminal_events() {
+        let json = r#"[
+            {"eventId":8,"eventType":"ChildWorkflowExecutionFailed",
+             "childWorkflowExecutionFailedEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},"reason":"boom","details":"AQI=",
+                "initiatedEventId":5,"startedEventId":6}},
+            {"eventId":9,"eventType":"ChildWorkflowExecutionTimedOut",
+             "childWorkflowExecutionTimedOutEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},"timeoutType":"SCHEDULE_TO_CLOSE",
+                "initiatedEventId":5,"startedEventId":6,"domain":"d"}},
+            {"eventId":10,"eventType":"ChildWorkflowExecutionCanceled",
+             "childWorkflowExecutionCanceledEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},"details":"Aw==",
+                "initiatedEventId":5,"startedEventId":6,"domain":"d"}},
+            {"eventId":11,"eventType":"ChildWorkflowExecutionTerminated",
+             "childWorkflowExecutionTerminatedEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},
+                "initiatedEventId":5,"startedEventId":6,"domain":"d"}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        assert_eq!(events.len(), 4);
+        match &events[0].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionFailedEventAttributes(a)) => {
+                assert_eq!(a.reason.as_deref(), Some("boom"));
+                assert_eq!(a.details.as_deref(), Some(&b"\x01\x02"[..]));
+                assert_eq!(a.initiated_event_id, 5);
+                assert_eq!(a.started_event_id, 6);
+                assert_eq!(a.workflow_execution.as_ref().unwrap().run_id, "child-run");
+                assert_eq!(a.workflow_type.as_ref().unwrap().name, "ChildFlow");
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[1].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionTimedOutEventAttributes(a)) => {
+                assert_eq!(a.timeout_type, TimeoutType::ScheduleToClose);
+                assert_eq!(a.domain.as_deref(), Some("d"));
+                assert_eq!(a.started_event_id, 6);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[2].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionCanceledEventAttributes(a)) => {
+                assert_eq!(a.details.as_deref(), Some(&b"\x03"[..]));
+                assert_eq!(a.domain.as_deref(), Some("d"));
+                assert_eq!(a.initiated_event_id, 5);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[3].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionTerminatedEventAttributes(a)) => {
+                assert_eq!(a.domain.as_deref(), Some("d"));
+                assert_eq!(
+                    a.workflow_execution.as_ref().unwrap().workflow_id,
+                    "child-1"
+                );
+                assert_eq!(a.started_event_id, 6);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    #[test]
     fn converts_external_signal_and_cancel_events() {
         let json = r#"[
             {"eventId":5,"eventType":"SignalExternalWorkflowExecutionInitiated",
