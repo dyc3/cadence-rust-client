@@ -30,6 +30,11 @@ async fn my_workflow(ctx: WorkflowContext, input: Job) -> Result<Out, WorkflowEr
 - `create_session` fails with **"too many outstanding sessions"** when the target
   worker is at its `max_concurrent_session_execution_size`, and with **"found
   existing open session in the context"** if the context already holds an open one.
+- If the session's worker **dies mid-session**, the session transitions to
+  `SessionState::Failed` and `execute_activity_in_session` returns the
+  session-failed error (Go's `ErrSessionFailed`) without scheduling anything —
+  match it with `is_session_failed_error(&err)`. Check `session.state()` to
+  observe the lifecycle; clones of a `SessionInfo` share it.
 
 ## Enabling the session worker
 
@@ -56,14 +61,41 @@ With it on, the worker:
 ## How it works
 
 1. `create_session` schedules the internal creation activity on the creation task
-   list. The session worker acquires a token and returns its resource task list.
+   list. The session worker acquires a token, **signals** the workflow (on a
+   channel named by the session id) with its resource task list, and then keeps
+   the creation activity **running, heartbeating** for the session's lifetime —
+   Go's long-running `sessionCreationActivity`. The heartbeat interval is a third
+   of the creation activity's heartbeat timeout (`SessionOptions.heartbeat_timeout`,
+   default 20s), capped at 10s.
 2. `execute_activity_in_session` schedules on that resource task list — only the
    session's worker polls it, so every activity runs on the same host.
-3. `complete_session` runs the completion activity, releasing the token.
+3. `complete_session` runs the completion activity on the resource task list; the
+   worker notifies the running creation activity through an in-worker completion
+   channel (Go's `doneChanMap`), the creation activity completes, and its RAII
+   guard releases the concurrency token.
 
-> **Simplification vs. Go:** the creation activity returns immediately rather than
-> long-running-heartbeating, so a session is not auto-failed if its worker dies
-> mid-session (the token would be released only on the workflow's
-> `complete_session`). The create / sticky-route / complete + bounded-concurrency
-> contract is complete; heartbeat-based worker-death detection is a tracked
-> follow-up.
+## Worker-death detection
+
+Because the creation activity heartbeats for the session's lifetime, a session
+worker dying mid-session makes the server fail that activity with a **heartbeat
+timeout**:
+
+- The workflow retains the still-pending creation-activity future after
+  establishment and checks it whenever the session's state is observed (the Rust
+  analogue of Go's coroutine watching the creation future). A non-cancellation
+  failure — heartbeat timeout, execution timeout — marks the session
+  `Failed`; a cancellation (normal teardown) does not.
+- `execute_activity_in_session` on a failed session returns the session-failed
+  error immediately (Go's `ErrSessionFailed`), and `complete_session` becomes a
+  no-op.
+- Worker-side, the token is held by an RAII guard for the lifetime of the
+  creation activity, so it is released whichever way the activity ends —
+  completion, server cancellation, heartbeat loss, worker stop, or drop. A dead
+  worker's in-memory bucket dies with it; server-side, the failed activity frees
+  the session's activity slot.
+
+The in-memory test environment (`crabdance_testsuite`) resolves the creation
+activity immediately with the `SessionCreationResponse` as its *result* — like
+Go's short-running `sessionCreationActivityForTest`, so it cannot block
+auto-fired timers. Session establishment accepts either the signal or the
+result form.

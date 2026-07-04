@@ -1283,7 +1283,7 @@ impl WorkflowContext {
         options: crate::session::SessionOptions,
     ) -> Result<crate::session::SessionInfo, DefaultWorkflowError> {
         if let Some(existing) = self.get_session_info() {
-            if existing.state == crate::session::SessionState::Open {
+            if existing.state() == crate::session::SessionState::Open {
                 return Err(WorkflowError::message(
                     "found existing open session in the context",
                 ));
@@ -1293,6 +1293,11 @@ impl WorkflowContext {
         // SideEffect-stable session id, consistent across replay.
         let session_id: String = self.side_effect(|| uuid::Uuid::new_v4().to_string()).await;
 
+        // The session worker signals the creation response on a channel named by
+        // the session id (Go's `tasklistChan`); take the channel before scheduling
+        // so the signal cannot be missed.
+        let mut response_channel = self.get_signal_channel(&session_id);
+
         let creation_options = ActivityOptions {
             task_list: creation_tasklist.to_string(),
             schedule_to_start_timeout: options.creation_timeout,
@@ -1301,32 +1306,76 @@ impl WorkflowContext {
             ..Default::default()
         };
 
-        // The creation activity acquires a session token and returns the resource
-        // task list (the session worker picks it up on the creation task list).
-        let response_bytes = self
-            .execute_activity(
-                crate::session::SESSION_CREATION_ACTIVITY,
-                Some(session_id.clone().into_bytes()),
-                creation_options,
-            )
-            .await?;
-        let response: crate::session::SessionCreationResponse =
-            serde_json::from_slice(&response_bytes)
-                .map_err(|e| WorkflowError::message(format!("invalid session response: {e}")))?;
+        // The (long-running) creation activity acquires a session token, signals
+        // the creation response, then heartbeats for the session's lifetime (Go's
+        // `sessionCreationActivity`). Race the response signal against the
+        // activity's own future — signal first, deterministically — mirroring Go's
+        // selector over `tasklistChan` and the creation future:
+        //   - signal received → the session is established; keep watching the
+        //     still-pending future for a later failure (worker death);
+        //   - future fails first → session creation failed;
+        //   - future succeeds first with a decodable response → a *short-running*
+        //     creation activity that returned the response as its result (the
+        //     in-memory test environment, like Go's
+        //     `sessionCreationActivityForTest`).
+        let creation_future: crate::session::CreationFuture = Box::pin(self.execute_activity(
+            crate::session::SESSION_CREATION_ACTIVITY,
+            Some(session_id.clone().into_bytes()),
+            creation_options,
+        ));
+        let response_future = Box::pin(async move { response_channel.recv().await });
 
-        let info = crate::session::SessionInfo {
-            session_id,
-            host_name: response.host_name,
-            resource_id: response.resource_id,
-            tasklist: response.tasklist,
-            state: crate::session::SessionState::Open,
-        };
-        self.set_current_session(Some(info.clone()));
-        Ok(info)
+        use futures::future::Either;
+        match futures::future::select(response_future, creation_future).await {
+            Either::Left((Some(payload), creation_future)) => {
+                let response: crate::session::SessionCreationResponse =
+                    serde_json::from_slice(&payload).map_err(|e| {
+                        WorkflowError::message(format!("invalid session response: {e}"))
+                    })?;
+                let info = crate::session::SessionInfo::open(
+                    session_id,
+                    response.host_name,
+                    response.resource_id,
+                    response.tasklist,
+                );
+                // Keep the pending creation future: it failing later with a
+                // non-cancellation error (heartbeat timeout on worker death) marks
+                // the session failed (Go's creation-future watcher).
+                info.attach_creation_future(creation_future);
+                self.set_current_session(Some(info.clone()));
+                Ok(info)
+            }
+            Either::Left((None, _)) => Err(WorkflowError::message(
+                "session creation response channel closed",
+            )),
+            Either::Right((Ok(response_bytes), _)) => {
+                // Short-running creation activity: the response arrived as the
+                // activity result, so there is no pending future to watch.
+                let response: crate::session::SessionCreationResponse =
+                    serde_json::from_slice(&response_bytes).map_err(|e| {
+                        WorkflowError::message(format!("invalid session response: {e}"))
+                    })?;
+                let info = crate::session::SessionInfo::open(
+                    session_id,
+                    response.host_name,
+                    response.resource_id,
+                    response.tasklist,
+                );
+                self.set_current_session(Some(info.clone()));
+                Ok(info)
+            }
+            Either::Right((Err(e), _)) => Err(e),
+        }
     }
 
     /// Execute an activity within `session`, pinning it to the session's worker by
     /// scheduling on the resource-specific task list.
+    ///
+    /// A session that is not open — in particular one that *failed* because its
+    /// worker died and the creation activity heartbeat-timed out — yields
+    /// [`SessionFailedError`](crate::session::SessionFailedError) without
+    /// scheduling anything, Go's `ErrSessionFailed` semantics (match it with
+    /// [`is_session_failed_error`](crate::session::is_session_failed_error)).
     ///
     /// Delegates to [`WorkflowContext::execute_activity`], so the activity id is
     /// drawn from the deterministic sequence at call time (when the session is
@@ -1338,11 +1387,11 @@ impl WorkflowContext {
         args: Option<Vec<u8>>,
         mut options: ActivityOptions,
     ) -> impl Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static {
-        let prepared = if session.state == crate::session::SessionState::Open {
+        let prepared = if session.state() == crate::session::SessionState::Open {
             options.task_list = session.tasklist.clone();
             Ok(self.execute_activity(activity_type, args, options))
         } else {
-            Err(WorkflowError::message("session has failed"))
+            Err(crate::session::session_failed_error())
         };
         async move {
             match prepared {
@@ -1362,7 +1411,7 @@ impl WorkflowContext {
         &self,
         session: &crate::session::SessionInfo,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let completion = if session.state == crate::session::SessionState::Open {
+        let completion = if session.state() == crate::session::SessionState::Open {
             let completion_options = ActivityOptions {
                 task_list: session.tasklist.clone(),
                 schedule_to_start_timeout: Duration::from_secs(3),
@@ -1378,9 +1427,13 @@ impl WorkflowContext {
             None
         };
         let ctx = self.clone();
+        let session = session.clone();
         async move {
             if let Some(completion) = completion {
                 let _ = completion.await;
+                // Closed: stop watching the (long-running) creation activity — the
+                // worker completes it on its own once it observes the completion.
+                session.mark_closed();
                 ctx.set_current_session(None);
             }
         }
