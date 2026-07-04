@@ -442,7 +442,7 @@ impl WorkflowContext {
                     // The marker's completion time is when the workflow originally
                     // observed this result (Go advances replay time from local
                     // activity markers too).
-                    clock.advance_time(marker_data.replay_time.saturating_mul(1_000_000_000));
+                    clock.advance_time(marker_data.replay_time.timestamp_nanos_opt().unwrap_or(0));
                     return crate::local_activity::marker_data_to_result(marker_data);
                 }
                 // If not in cache during replay, this is a non-determinism error

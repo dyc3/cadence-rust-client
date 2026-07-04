@@ -1601,11 +1601,13 @@ impl WorkflowExecutor {
                     // Wait for result
                     match result_rx.await {
                         Ok(execution_outcome) => {
-                            let result = execution_outcome.result;
-                            // The real (zero-based) attempt the activity finished on,
-                            // threaded from the retry executor so the marker records the
-                            // actual retry state (Go's `lar.task.attempt`), not a hardcoded 0.
+                            // The real (zero-based) attempt the activity finished on and
+                            // any outstanding retry backoff, threaded from the retry
+                            // executor so the marker records the actual retry state
+                            // (Go's `lar.task.attempt`/`lar.backoff`), not hardcoded 0.
                             let attempt = execution_outcome.attempt;
+                            let backoff = execution_outcome.backoff;
+                            let result = execution_outcome.result;
                             debug!(
                                 activity_id = %submission.activity_id,
                                 attempt,
@@ -1617,9 +1619,11 @@ impl WorkflowExecutor {
                             // clock (Go derives `ReplayTime` from the workflow's replay
                             // time, not the wall clock), so a recorded marker and its
                             // replay observe the same completion time.
-                            let replay_time_secs = {
+                            let replay_time = {
                                 let engine_lock = engine_arc.lock().unwrap();
-                                engine_lock.clock().now_nanos() / 1_000_000_000
+                                chrono::DateTime::from_timestamp_nanos(
+                                    engine_lock.clock().now_nanos(),
+                                )
                             };
 
                             // Record marker with result
@@ -1628,7 +1632,7 @@ impl WorkflowExecutor {
                                     submission.activity_id.clone(),
                                     submission.activity_type.clone(),
                                     result_bytes.clone(),
-                                    replay_time_secs,
+                                    replay_time,
                                     attempt,
                                 ),
                                 Err(err) => LocalActivityMarkerData::failure(
@@ -1636,8 +1640,9 @@ impl WorkflowExecutor {
                                     submission.activity_type.clone(),
                                     err.to_string(),
                                     None,
-                                    replay_time_secs,
+                                    replay_time,
                                     attempt,
+                                    backoff,
                                 ),
                             };
 
