@@ -309,9 +309,12 @@ impl Worker for CadenceWorker {
         let task_tracker = poller_manager.task_tracker();
 
         // Create cache, bounded by LRU capacity and (optionally) idle expiration.
+        // A process-wide `set_sticky_workflow_cache_size` overrides the per-worker
+        // capacity for parity with Go's shared package-level cache.
+        let cache_capacity = crate::config::sticky_workflow_cache_size()
+            .unwrap_or(self.options.max_cached_workflows);
         let cache = Arc::new(
-            WorkflowCache::new(self.options.max_cached_workflows)
-                .with_idle_ttl(self.options.sticky_cache_idle_ttl),
+            WorkflowCache::new(cache_capacity).with_idle_ttl(self.options.sticky_cache_idle_ttl),
         );
 
         // Create local activity queue and executor
@@ -610,12 +613,18 @@ impl Worker for CadenceWorker {
     }
 }
 
-/// Sets the global sticky workflow cache size
-pub fn set_sticky_workflow_cache_size(_cache_size: usize) {
-    // TODO: Implement
+/// Sets the process-wide sticky workflow cache size (Go's
+/// `SetStickyWorkflowCacheSize`). Workers started after this call size their
+/// sticky cache to `cache_size`, overriding their per-worker
+/// [`WorkerOptions::max_cached_workflows`]; already-running workers keep the
+/// cache they built. Set it before starting workers.
+pub fn set_sticky_workflow_cache_size(cache_size: usize) {
+    crate::config::set_sticky_workflow_cache_size(cache_size);
 }
 
-/// Sets the binary checksum
-pub fn set_binary_checksum(_checksum: &str) {
-    // TODO: Implement
+/// Sets the process-wide binary checksum (Go's `SetBinaryChecksum`) sent on
+/// every decision-task response by workers started afterwards. When unset, the
+/// worker falls back to a hex-encoded md5 of the running executable.
+pub fn set_binary_checksum(checksum: &str) {
+    crate::config::set_binary_checksum(checksum);
 }

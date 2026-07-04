@@ -468,6 +468,8 @@ dependencies = [
  "dyn-clone",
  "erased-serde",
  "futures",
+ "hex",
+ "md-5",
  "metrics",
  "opentelemetry",
  "opentelemetry-otlp",
