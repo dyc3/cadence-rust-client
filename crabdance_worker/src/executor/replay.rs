@@ -8,8 +8,7 @@ use crabdance_workflow::local_activity::{
 };
 use crabdance_workflow::replay_clock::ReplayClock;
 use crabdance_workflow::side_effect_serialization::{
-    decode_mutable_side_effect_details_with, decode_side_effect_details_with,
-    decode_version_details_with,
+    decode_mutable_side_effect_details, decode_side_effect_details, decode_version_details,
 };
 use crabdance_workflow::state_machine::{DecisionId, DecisionsHelper, StateMachineDecisionType};
 use tracing::{debug, warn};
@@ -707,22 +706,18 @@ impl ReplayEngine {
                     if let Some(details) = &attrs.details {
                         match marker_name {
                             crabdance_workflow::context::SIDE_EFFECT_MARKER_NAME => {
-                                // Decode side effect marker details through the
-                                // configured converter (symmetric with #99).
-                                let decoded =
-                                    decode_side_effect_details_with(self.converter(), details);
+                                // Decode side effect marker details from the Go
+                                // multi-value converter stream (#106).
+                                let decoded = decode_side_effect_details(details);
                                 if let Ok((side_effect_id, result)) = decoded {
                                     debug!(side_effect_id, "processing side effect marker");
                                     self.side_effect_results.insert(side_effect_id, result);
                                 }
                             }
                             crabdance_workflow::context::MUTABLE_SIDE_EFFECT_MARKER_NAME => {
-                                // Decode mutable side effect marker details through
-                                // the configured converter (symmetric with #99).
-                                let decoded = decode_mutable_side_effect_details_with(
-                                    self.converter(),
-                                    details,
-                                );
+                                // Decode mutable side effect marker details from
+                                // the Go multi-value converter stream (#106).
+                                let decoded = decode_mutable_side_effect_details(details);
                                 if let Ok((id, result)) = decoded {
                                     debug!(
                                         id = %id,
@@ -732,10 +727,9 @@ impl ReplayEngine {
                                 }
                             }
                             crabdance_workflow::context::VERSION_MARKER_NAME => {
-                                // Decode version marker details through the
-                                // configured converter (symmetric with #99).
-                                let decoded =
-                                    decode_version_details_with(self.converter(), details);
+                                // Decode version marker details from the Go
+                                // multi-value converter stream (#106).
+                                let decoded = decode_version_details(details);
                                 if let Ok((change_id, version)) = decoded {
                                     debug!(
                                         change_id = %change_id,
@@ -1165,7 +1159,7 @@ mod tests {
     fn test_side_effect_marker() {
         let mut engine = ReplayEngine::new();
 
-        let details = encode_side_effect_details(123, &[11, 22, 33]);
+        let details = encode_side_effect_details(123, &[11, 22, 33]).unwrap();
         let marker_event = HistoryEvent {
             event_id: 60,
             timestamp: 1000060000,
@@ -1193,7 +1187,7 @@ mod tests {
     fn test_mutable_side_effect_marker() {
         let mut engine = ReplayEngine::new();
 
-        let details = encode_mutable_side_effect_details("mut-id-1", &[44, 55, 66]);
+        let details = encode_mutable_side_effect_details("mut-id-1", &[44, 55, 66]).unwrap();
         let marker_event = HistoryEvent {
             event_id: 61,
             timestamp: 1000061000,
@@ -1222,7 +1216,7 @@ mod tests {
     fn test_version_marker() {
         let mut engine = ReplayEngine::new();
 
-        let details = encode_version_details("feature-flag-1", 3);
+        let details = encode_version_details("feature-flag-1", 3).unwrap();
         let marker_event = HistoryEvent {
             event_id: 62,
             timestamp: 1000062000,
@@ -1291,37 +1285,27 @@ mod tests {
     }
 
     #[test]
-    fn test_markers_round_trip_through_custom_converter() {
-        use crabdance_core::DataConverterExt;
+    fn test_side_effect_markers_use_fixed_framing_local_activity_uses_converter() {
+        // Side-effect / mutable / version markers now use the Go default
+        // multi-value framing unconditionally (#106) — a configured converter's
+        // outer framing is NOT applied to them, so they replay even under a
+        // custom converter. Local activity markers still route through the
+        // configured converter (separate code path).
         use crabdance_workflow::local_activity::{
             encode_local_activity_marker, LocalActivityMarkerData, LOCAL_ACTIVITY_MARKER_NAME,
-        };
-        use crabdance_workflow::side_effect_serialization::{
-            MutableSideEffectDetails, SideEffectDetails, VersionDetails,
         };
 
         let converter: Arc<dyn DataConverter> = Arc::new(FramedConverter);
 
-        // Record all four marker kinds through the custom converter, exactly as
-        // the encode side now does (#99): sentinel-framed, not plain JSON.
-        let side_effect = converter
-            .encode(&SideEffectDetails {
-                side_effect_id: 5,
-                result: vec![9, 9],
-            })
-            .unwrap();
-        let mutable = converter
-            .encode(&MutableSideEffectDetails {
-                id: "mut".to_string(),
-                result: vec![7],
-            })
-            .unwrap();
-        let version = converter
-            .encode(&VersionDetails {
-                change_id: "flag".to_string(),
-                version: 2,
-            })
-            .unwrap();
+        // Fixed Go framing — plain multi-value stream, not sentinel-framed.
+        let side_effect = encode_side_effect_details(5, &[9, 9]).unwrap();
+        let mutable = encode_mutable_side_effect_details("mut", &[7]).unwrap();
+        let version = encode_version_details("flag", 2).unwrap();
+        assert_ne!(side_effect.first(), Some(&0xFEu8));
+        assert_ne!(mutable.first(), Some(&0xFEu8));
+        assert_ne!(version.first(), Some(&0xFEu8));
+
+        // Local activity marker is sentinel-framed by the custom converter.
         let la_marker = LocalActivityMarkerData::success(
             "la-1".to_string(),
             "LA".to_string(),
@@ -1330,11 +1314,7 @@ mod tests {
             1,
         );
         let local_activity = encode_local_activity_marker(converter.as_ref(), &la_marker).unwrap();
-
-        // Every recorded marker is sentinel-framed (i.e. genuinely non-JSON).
-        for bytes in [&side_effect, &mutable, &version, &local_activity] {
-            assert_eq!(bytes.first(), Some(&0xFEu8));
-        }
+        assert_eq!(local_activity.first(), Some(&0xFEu8));
 
         let mut engine = ReplayEngine::new();
         engine.set_converter(converter.clone());
@@ -1359,7 +1339,6 @@ mod tests {
             ])
             .unwrap();
 
-        // Values decoded correctly through the same converter.
         assert_eq!(engine.get_side_effect_result(5), Some(&vec![9, 9]));
         assert_eq!(engine.get_mutable_side_effect_result("mut"), Some(&vec![7]));
         assert_eq!(engine.get_change_versions().get("flag"), Some(&2));
@@ -1369,14 +1348,17 @@ mod tests {
     }
 
     #[test]
-    fn test_default_converter_histories_still_replay_without_newline_framing() {
-        // Bytes recorded before #99 (plain compact JSON, no trailing newline)
-        // must still replay under the default converter (back-compat leniency).
-        let side_effect = encode_side_effect_details(123, &[11, 22, 33]);
-        let mutable = encode_mutable_side_effect_details("mut-id", &[44, 55]);
-        let version = encode_version_details("flag", 3);
-        // Local activity marker as an older single-value client wrote it: compact
-        // JSON with no trailing Go newline.
+    fn test_go_framed_markers_replay_end_to_end() {
+        // Markers written in the Go multi-value framing (#106) replay under the
+        // default converter, recovering the original side-effect / mutable /
+        // version values.
+        let side_effect = encode_side_effect_details(123, &[11, 22, 33]).unwrap();
+        let mutable = encode_mutable_side_effect_details("mut-id", &[44, 55]).unwrap();
+        let version = encode_version_details("flag", 3).unwrap();
+        // Every marker carries the Go trailing newline.
+        assert_eq!(side_effect.last(), Some(&b'\n'));
+        assert_eq!(mutable.last(), Some(&b'\n'));
+        assert_eq!(version.last(), Some(&b'\n'));
         let la_marker = crabdance_workflow::local_activity::LocalActivityMarkerData::success(
             "la-old".to_string(),
             "LA".to_string(),
@@ -1385,8 +1367,6 @@ mod tests {
             0,
         );
         let local_activity = serde_json::to_vec(&la_marker).unwrap();
-        assert_ne!(side_effect.last(), Some(&b'\n'));
-        assert_ne!(local_activity.last(), Some(&b'\n'));
 
         // Default engine (no custom converter injected).
         let mut engine = ReplayEngine::new();

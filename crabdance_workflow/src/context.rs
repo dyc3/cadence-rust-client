@@ -634,8 +634,16 @@ impl WorkflowContext {
                 }
             };
 
-            // Encode (side_effect_id, result) for marker
-            let details = encode_side_effect_details(side_effect_id, &encoded_result);
+            // Encode (side_effect_id, result) for marker. Go's SideEffect
+            // likewise fails the decision on an encode error; realistically
+            // unreachable for the primitive marker values.
+            let details = match encode_side_effect_details(side_effect_id, &encoded_result) {
+                Ok(bytes) => bytes,
+                Err(e) => panic!(
+                    "Failed to encode side effect marker details for id={}: {}",
+                    side_effect_id, e
+                ),
+            };
 
             // Record marker in history
             let command = RecordMarkerCommand {
@@ -729,7 +737,12 @@ impl WorkflowContext {
             // Value changed, record new marker and update cache
             let new_encoded = self.encode_side_effect_value(id, &new_value);
 
-            let details = encode_mutable_side_effect_details(id, &new_encoded);
+            let details = match encode_mutable_side_effect_details(id, &new_encoded) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    panic!("Failed to encode mutable side effect marker details for id='{id}': {e}")
+                }
+            };
             let command = RecordMarkerCommand {
                 marker_name: MUTABLE_SIDE_EFFECT_MARKER_NAME.to_string(),
                 details,
@@ -761,7 +774,12 @@ impl WorkflowContext {
         // First execution: record initial value
         let result = f();
         let encoded_result = self.encode_side_effect_value(id, &result);
-        let details = encode_mutable_side_effect_details(id, &encoded_result);
+        let details = match encode_mutable_side_effect_details(id, &encoded_result) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                panic!("Failed to encode mutable side effect marker details for id='{id}': {e}")
+            }
+        };
 
         let command = RecordMarkerCommand {
             marker_name: MUTABLE_SIDE_EFFECT_MARKER_NAME.to_string(),
@@ -876,7 +894,12 @@ impl WorkflowContext {
         if !is_replay && version != DEFAULT_VERSION {
             use crate::side_effect_serialization::encode_version_details;
 
-            let details = encode_version_details(change_id, version);
+            let details = match encode_version_details(change_id, version) {
+                Ok(bytes) => bytes,
+                Err(e) => panic!(
+                    "Failed to encode version marker details for change_id='{change_id}': {e}"
+                ),
+            };
             let command = RecordMarkerCommand {
                 marker_name: VERSION_MARKER_NAME.to_string(),
                 details,

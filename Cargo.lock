@@ -486,6 +486,7 @@ dependencies = [
 name = "crabdance_workflow"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "crabdance_core",
  "crabdance_macros",

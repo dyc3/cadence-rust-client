@@ -2985,7 +2985,8 @@ mod tests {
         let details = crabdance_workflow::side_effect_serialization::encode_side_effect_details(
             side_effect_id,
             value,
-        );
+        )
+        .expect("encode side effect marker details");
         HistoryEvent {
             event_id,
             event_type: EventType::MarkerRecorded,
