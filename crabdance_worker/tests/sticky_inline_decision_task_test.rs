@@ -55,26 +55,10 @@ fn immediate_history() -> Vec<HistoryEvent> {
             workflow_type: Some(WorkflowType {
                 name: "ImmediateWorkflow".to_string(),
             }),
-            parent_workflow_execution: None,
-            task_list: None,
-            input: vec![],
             execution_start_to_close_timeout_seconds: 10,
             task_start_to_close_timeout_seconds: 10,
             identity: "test".to_string(),
-            continued_execution_run_id: None,
-            initiator: None,
-            continued_failure_details: None,
-            last_completion_result: None,
-            parent_workflow_domain: None,
-            original_execution_run_id: None,
-            first_execution_run_id: None,
-            retry_policy: None,
-            attempt: 0,
-            expiration_timestamp: None,
-            cron_schedule: None,
-            first_decision_task_backoff_seconds: 0,
-            memo: None,
-            search_attributes: None,
+            ..Default::default()
         }),
     ));
 

@@ -78,6 +78,18 @@ pub struct HistoryEvent {
     pub attributes: Option<EventAttributes>,
 }
 
+/// History event types.
+///
+/// Discriminants are pinned to the Thrift `EventType` enum from the Cadence
+/// Go client (`.gen/go/shared/shared.go`, upstream v1.4.0), which is the
+/// wire numbering the Cadence server and CLI use. They are guarded by
+/// `test_event_type_discriminants_match_thrift` in
+/// `tests/event_type_discriminants.rs`; do not renumber without updating
+/// that pin against the Thrift IDL.
+///
+/// Note: nothing in this client currently serializes these values as
+/// integers — serde encodes the variant *names* — but the numbering is kept
+/// wire-aligned so any future numeric conversion is correct by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum EventType {
@@ -96,37 +108,38 @@ pub enum EventType {
     ActivityTaskFailed = 12,
     ActivityTaskTimedOut = 13,
     ActivityTaskCancelRequested = 14,
-    ActivityTaskCanceled = 15,
-    TimerStarted = 16,
-    TimerFired = 17,
-    TimerCanceled = 18,
-    WorkflowExecutionCancelRequested = 19,
-    WorkflowExecutionCanceled = 20,
-    RequestCancelExternalWorkflowExecutionInitiated = 21,
-    RequestCancelExternalWorkflowExecutionFailed = 22,
-    ExternalWorkflowExecutionCancelRequested = 23,
-    MarkerRecorded = 24,
-    WorkflowExecutionSignaled = 25,
-    WorkflowExecutionTerminated = 26,
-    SignalExternalWorkflowExecutionInitiated = 27,
-    SignalExternalWorkflowExecutionFailed = 28,
-    ExternalWorkflowExecutionSignaled = 29,
-    UpsertWorkflowSearchAttributes = 30,
-    WorkflowExecutionContinuedAsNew = 31,
-    StartChildWorkflowExecutionInitiated = 35,
-    ChildWorkflowExecutionStarted = 36,
-    ChildWorkflowExecutionCompleted = 37,
-    ChildWorkflowExecutionFailed = 38,
-    ChildWorkflowExecutionTimedOut = 39,
-    ChildWorkflowExecutionCanceled = 40,
-    ChildWorkflowExecutionTerminated = 41,
-    RequestCancelActivityTaskFailed = 42,
-    CancelTimerFailed = 43,
-    StartChildWorkflowExecutionFailed = 44,
+    RequestCancelActivityTaskFailed = 15,
+    ActivityTaskCanceled = 16,
+    TimerStarted = 17,
+    TimerFired = 18,
+    CancelTimerFailed = 19,
+    TimerCanceled = 20,
+    WorkflowExecutionCancelRequested = 21,
+    WorkflowExecutionCanceled = 22,
+    RequestCancelExternalWorkflowExecutionInitiated = 23,
+    RequestCancelExternalWorkflowExecutionFailed = 24,
+    ExternalWorkflowExecutionCancelRequested = 25,
+    MarkerRecorded = 26,
+    WorkflowExecutionSignaled = 27,
+    WorkflowExecutionTerminated = 28,
+    WorkflowExecutionContinuedAsNew = 29,
+    StartChildWorkflowExecutionInitiated = 30,
+    StartChildWorkflowExecutionFailed = 31,
+    ChildWorkflowExecutionStarted = 32,
+    ChildWorkflowExecutionCompleted = 33,
+    ChildWorkflowExecutionFailed = 34,
+    ChildWorkflowExecutionCanceled = 35,
+    ChildWorkflowExecutionTimedOut = 36,
+    ChildWorkflowExecutionTerminated = 37,
+    SignalExternalWorkflowExecutionInitiated = 38,
+    SignalExternalWorkflowExecutionFailed = 39,
+    ExternalWorkflowExecutionSignaled = 40,
+    UpsertWorkflowSearchAttributes = 41,
     /// Sentinel for a history-event attribute type that has no mapping in this
     /// client (e.g. an unknown or newer server event type). Surfaced explicitly
     /// so consumers can detect and reject it rather than silently mislabeling it
-    /// as `WorkflowExecutionStarted`.
+    /// as `WorkflowExecutionStarted`. This variant is client-side only and has
+    /// no Thrift counterpart (Thrift values are all non-negative).
     Unknown = -1,
 }
 
@@ -234,7 +247,7 @@ pub enum DecisionTaskFailedCause {
     BadRequestCancelWorkflowExecutionAttributes = 19,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionStartedEventAttributes {
     pub workflow_type: Option<WorkflowType>,
     pub parent_workflow_execution: Option<WorkflowExecution>,
@@ -259,20 +272,20 @@ pub struct WorkflowExecutionStartedEventAttributes {
     pub search_attributes: Option<SearchAttributes>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionCompletedEventAttributes {
     pub result: Option<Vec<u8>>,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionFailedEventAttributes {
     pub reason: Option<String>,
     pub details: Option<Vec<u8>>,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionTimedOutEventAttributes {
     pub timeout_type: Option<TimeoutType>,
 }
@@ -283,26 +296,26 @@ pub struct WorkflowExecutionTimedOutEventAttributes {
 /// result so that continue-as-new / cron / retry chains are transparently
 /// walked to their terminal run. Mirrors Go's
 /// `WorkflowExecutionContinuedAsNewEventAttributes`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionContinuedAsNewEventAttributes {
     pub new_execution_run_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskScheduledEventAttributes {
     pub task_list: Option<TaskList>,
     pub start_to_close_timeout_seconds: i32,
     pub attempt: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskStartedEventAttributes {
     pub scheduled_event_id: i64,
     pub identity: String,
     pub request_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskCompletedEventAttributes {
     pub scheduled_event_id: i64,
     pub started_event_id: i64,
@@ -310,7 +323,7 @@ pub struct DecisionTaskCompletedEventAttributes {
     pub binary_checksum: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskScheduledEventAttributes {
     pub activity_id: String,
     pub activity_type: Option<ActivityType>,
@@ -324,7 +337,7 @@ pub struct ActivityTaskScheduledEventAttributes {
     pub retry_policy: Option<RetryPolicy>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskStartedEventAttributes {
     pub scheduled_event_id: i64,
     pub identity: String,
@@ -333,7 +346,7 @@ pub struct ActivityTaskStartedEventAttributes {
     pub last_failure_details: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskCompletedEventAttributes {
     pub result: Option<Vec<u8>>,
     pub scheduled_event_id: i64,
@@ -341,7 +354,7 @@ pub struct ActivityTaskCompletedEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskFailedEventAttributes {
     pub reason: Option<String>,
     pub details: Option<Vec<u8>>,
@@ -350,7 +363,7 @@ pub struct ActivityTaskFailedEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskTimedOutEventAttributes {
     pub details: Option<Vec<u8>>,
     pub scheduled_event_id: i64,
@@ -358,13 +371,13 @@ pub struct ActivityTaskTimedOutEventAttributes {
     pub timeout_type: TimeoutType,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskCancelRequestedEventAttributes {
     pub activity_id: String,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityTaskCanceledEventAttributes {
     pub details: Option<Vec<u8>>,
     pub latest_cancel_requested_event_id: i64,
@@ -373,35 +386,47 @@ pub struct ActivityTaskCanceledEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimerStartedEventAttributes {
     pub timer_id: String,
     pub start_to_fire_timeout_seconds: i64,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimerFiredEventAttributes {
     pub timer_id: String,
     pub started_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Attributes of a `WorkflowExecutionCancelRequested` event.
+///
+/// Mirrors Thrift's `WorkflowExecutionCancelRequestedEventAttributes`
+/// (`cause`, `externalInitiatedEventId`, `externalWorkflowExecution`,
+/// `identity`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionCancelRequestedEventAttributes {
     pub cause: Option<String>,
-    pub external_initiated_execution: Option<WorkflowExecution>,
+    /// Id of the `RequestCancelExternalWorkflowExecutionInitiated` event in
+    /// the *initiating* (external) workflow's history, when the cancel was
+    /// requested by another workflow. Mirrors Thrift's
+    /// `externalInitiatedEventId` (an event id, not an execution). `0` when
+    /// the cancel came from a direct client/CLI request.
+    pub external_initiated_event_id: i64,
+    /// The external workflow execution that requested the cancel, if any.
+    /// Mirrors Thrift's `externalWorkflowExecution`.
     pub external_workflow_execution: Option<WorkflowExecution>,
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionCanceledEventAttributes {
     pub details: Option<Vec<u8>>,
     pub decision_task_completed_event_id: i64,
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MarkerRecordedEventAttributes {
     pub marker_name: String,
     pub details: Option<Vec<u8>>,
@@ -409,14 +434,14 @@ pub struct MarkerRecordedEventAttributes {
     pub header: Option<Header>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionSignaledEventAttributes {
     pub signal_name: String,
     pub input: Option<Vec<u8>>,
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartChildWorkflowExecutionInitiatedEventAttributes {
     pub domain: String,
     pub workflow_id: String,
@@ -431,17 +456,22 @@ pub struct StartChildWorkflowExecutionInitiatedEventAttributes {
     pub cron_schedule: Option<String>,
     pub header: Option<Header>,
     pub parent_close_policy: Option<ParentClosePolicy>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionStartedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
     pub initiated_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionCompletedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -450,7 +480,7 @@ pub struct ChildWorkflowExecutionCompletedEventAttributes {
     pub started_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionFailedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -469,9 +499,13 @@ pub enum ContinueAsNewInitiator {
     Workflow = 3,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum TimeoutType {
+    /// The default mirrors the Thrift zero value (`START_TO_CLOSE = 0`); it
+    /// exists so event-attribute mirrors that carry a bare `TimeoutType` can
+    /// derive `Default` for test construction.
+    #[default]
     StartToClose = 0,
     ScheduleToStart = 1,
     ScheduleToClose = 2,
@@ -632,6 +666,10 @@ pub struct CancelWorkflowExecutionDecisionAttributes {
 pub struct RequestCancelExternalWorkflowExecutionDecisionAttributes {
     pub domain: String,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String` (it only ever
+    /// generates UTF-8 ids such as `"sig-0"`) and converts it to bytes at
+    /// the wire boundary.
     pub control: Option<String>,
     pub child_workflow_only: bool,
 }
@@ -671,6 +709,10 @@ pub struct StartChildWorkflowExecutionDecisionAttributes {
     pub execution_start_to_close_timeout_seconds: Option<i32>,
     pub task_start_to_close_timeout_seconds: Option<i32>,
     pub parent_close_policy: Option<ParentClosePolicy>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String` (it only ever
+    /// generates UTF-8 ids such as `"sig-0"`) and converts it to bytes at
+    /// the wire boundary.
     pub control: Option<String>,
     pub decision_task_completed_event_id: i64,
     pub workflow_id_reuse_policy: Option<WorkflowIdReusePolicy>,
@@ -687,6 +729,10 @@ pub struct SignalExternalWorkflowExecutionDecisionAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub signal_name: String,
     pub input: Option<Vec<u8>>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String` (it only ever
+    /// generates UTF-8 ids such as `"sig-0"`) and converts it to bytes at
+    /// the wire boundary.
     pub control: Option<String>,
     pub child_workflow_only: bool,
 }
@@ -696,7 +742,7 @@ pub struct UpsertWorkflowSearchAttributesDecisionAttributes {
     pub search_attributes: Option<SearchAttributes>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpsertWorkflowSearchAttributesEventAttributes {
     pub decision_task_completed_event_id: i64,
     pub search_attributes: Option<SearchAttributes>,
@@ -729,7 +775,7 @@ pub enum HistoryEventFilterType {
     CloseEvent = 1,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimerCanceledEventAttributes {
     pub timer_id: String,
     pub started_event_id: i64,
@@ -737,61 +783,86 @@ pub struct TimerCanceledEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignalExternalWorkflowExecutionInitiatedEventAttributes {
     pub workflow_id: String,
     pub run_id: Option<String>,
     pub signal_name: String,
     pub input: Option<Vec<u8>>,
     pub decision_task_completed_event_id: i64,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
     pub child_workflow_only: bool,
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignalExternalWorkflowExecutionFailedEventAttributes {
     pub cause: Option<String>, // SignalExternalWorkflowExecutionFailedCause
     pub decision_task_completed_event_id: i64,
     pub initiated_event_id: i64,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExternalWorkflowExecutionSignaledEventAttributes {
     pub initiated_event_id: i64,
     pub domain: Option<String>,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
     pub decision_task_completed_event_id: i64,
     pub domain: Option<String>,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
     pub child_workflow_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestCancelExternalWorkflowExecutionFailedEventAttributes {
     pub cause: Option<String>, // CancelExternalWorkflowExecutionFailedCause
     pub decision_task_completed_event_id: i64,
     pub initiated_event_id: i64,
     pub workflow_execution: Option<WorkflowExecution>,
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExternalWorkflowExecutionCancelRequestedEventAttributes {
     pub initiated_event_id: i64,
     pub domain: Option<String>,
     pub workflow_execution: Option<WorkflowExecution>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionTimedOutEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -801,7 +872,7 @@ pub struct ChildWorkflowExecutionTimedOutEventAttributes {
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionCanceledEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -811,7 +882,7 @@ pub struct ChildWorkflowExecutionCanceledEventAttributes {
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowExecutionTerminatedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     pub workflow_type: Option<WorkflowType>,
@@ -820,7 +891,7 @@ pub struct ChildWorkflowExecutionTerminatedEventAttributes {
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskTimedOutEventAttributes {
     pub scheduled_event_id: i64,
     pub started_event_id: i64,
@@ -833,7 +904,7 @@ pub struct DecisionTaskTimedOutEventAttributes {
     pub request_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTaskFailedEventAttributes {
     pub scheduled_event_id: i64,
     pub started_event_id: i64,
@@ -848,14 +919,14 @@ pub struct DecisionTaskFailedEventAttributes {
     pub request_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestCancelActivityTaskFailedEventAttributes {
     pub activity_id: String,
     pub cause: Option<String>,
     pub decision_task_completed_event_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CancelTimerFailedEventAttributes {
     pub timer_id: String,
     pub cause: Option<String>,
@@ -863,19 +934,24 @@ pub struct CancelTimerFailedEventAttributes {
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionTerminatedEventAttributes {
     pub reason: Option<String>,
     pub details: Option<Vec<u8>>,
     pub identity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartChildWorkflowExecutionFailedEventAttributes {
     pub domain: String,
     pub workflow_id: String,
     pub workflow_type: Option<WorkflowType>,
     pub cause: Option<String>, // ChildWorkflowExecutionFailedCause
+    /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
+    /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
+    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
+    /// history loader passes the CLI's base64 string through opaquely
+    /// (never decoded).
     pub control: Option<String>,
     pub initiated_event_id: i64,
     pub decision_task_completed_event_id: i64,
