@@ -373,7 +373,11 @@ impl WorkflowContext {
         format!("{}", seq)
     }
 
-    /// Get the next sequence ID as u64 (for side effects)
+    /// Get the next sequence ID as u64 (for side effects).
+    ///
+    /// Stored as u64, but Go's side-effect marker carries an `int32`
+    /// `sideEffectID`, so `encode_side_effect_details` rejects ids above
+    /// `i32::MAX` with a deterministic error (#130).
     fn next_sequence_id(&self) -> u64 {
         self.sequence.fetch_add(1, Ordering::SeqCst)
     }
@@ -690,10 +694,17 @@ impl WorkflowContext {
                 }
             };
 
-            // Encode (side_effect_id, result) for marker. Go's SideEffect
-            // likewise fails the decision on an encode error; realistically
-            // unreachable for the primitive marker values.
-            let details = match encode_side_effect_details(side_effect_id, &encoded_result) {
+            // Encode (side_effect_id, result) for the marker through the
+            // configured converter's multi-value framing (#130), matching Go's
+            // `encodeArgs(dc, ...)`. Go's SideEffect likewise fails the decision
+            // on an encode error; beyond a converter bug this only fires when
+            // the deterministic sequence id exceeds Go's int32 sideEffectID
+            // range — the panic is deterministic, so replay fails the same way.
+            let details = match encode_side_effect_details(
+                converter.as_ref(),
+                side_effect_id,
+                &encoded_result,
+            ) {
                 Ok(bytes) => bytes,
                 Err(e) => panic!(
                     "Failed to encode side effect marker details for id={}: {}",
@@ -793,7 +804,11 @@ impl WorkflowContext {
             // Value changed, record new marker and update cache
             let new_encoded = self.encode_side_effect_value(id, &new_value);
 
-            let details = match encode_mutable_side_effect_details(id, &new_encoded) {
+            let details = match encode_mutable_side_effect_details(
+                self.converter(),
+                id,
+                &new_encoded,
+            ) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     panic!("Failed to encode mutable side effect marker details for id='{id}': {e}")
@@ -830,12 +845,13 @@ impl WorkflowContext {
         // First execution: record initial value
         let result = f();
         let encoded_result = self.encode_side_effect_value(id, &result);
-        let details = match encode_mutable_side_effect_details(id, &encoded_result) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                panic!("Failed to encode mutable side effect marker details for id='{id}': {e}")
-            }
-        };
+        let details =
+            match encode_mutable_side_effect_details(self.converter(), id, &encoded_result) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    panic!("Failed to encode mutable side effect marker details for id='{id}': {e}")
+                }
+            };
 
         let command = RecordMarkerCommand {
             marker_name: MUTABLE_SIDE_EFFECT_MARKER_NAME.to_string(),
@@ -950,7 +966,7 @@ impl WorkflowContext {
         if !is_replay && version != DEFAULT_VERSION {
             use crate::side_effect_serialization::encode_version_details;
 
-            let details = match encode_version_details(change_id, version) {
+            let details = match encode_version_details(self.converter(), change_id, version) {
                 Ok(bytes) => bytes,
                 Err(e) => panic!(
                     "Failed to encode version marker details for change_id='{change_id}': {e}"

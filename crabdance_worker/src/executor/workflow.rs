@@ -3576,6 +3576,7 @@ mod tests {
         ts: i64,
     ) -> HistoryEvent {
         let details = crabdance_workflow::side_effect_serialization::encode_side_effect_details(
+            &JsonDataConverter,
             side_effect_id,
             value,
         )

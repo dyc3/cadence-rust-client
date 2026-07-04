@@ -53,6 +53,57 @@ pub trait DataConverter: Send + Sync {
         data: &'de [u8],
         f: &mut dyn FnMut(&mut dyn erased_serde::Deserializer<'de>) -> erased_serde::Result<()>,
     ) -> Result<(), EncodingError>;
+
+    /// Encode multiple values into a single multi-value payload — the outer
+    /// framing of Go's variadic `DataConverter.ToData(value...)`, which
+    /// `encodeArgs` applies to side-effect / mutable-side-effect / version
+    /// marker details (`internal/internal_event_handlers.go`). Overriding this
+    /// lets a custom converter control the marker-details framing exactly as a
+    /// custom Go converter does.
+    ///
+    /// The default implementation is the Go default converter's newline-
+    /// delimited JSON stream — each value as compact JSON followed by a single
+    /// `\n` — byte-identical to [`EncodedValues::encode`].
+    fn encode_values(&self, values: &[serde_json::Value]) -> Result<Vec<u8>, EncodingError> {
+        let mut data = Vec::new();
+        for value in values {
+            go_json::write_value(&mut data, value)
+                .map_err(|e| EncodingError::Serialization(e.to_string()))?;
+            data.push(b'\n');
+        }
+        Ok(data)
+    }
+
+    /// Decode exactly `count` values from a multi-value payload — the
+    /// counterpart of Go's `DataConverter.FromData(input, ptrs...)`, where the
+    /// number of typed pointers fixes how many values are read.
+    ///
+    /// The default implementation reads the Go newline-delimited JSON stream
+    /// produced by the default [`DataConverter::encode_values`]; like
+    /// [`EncodedValues::get`], it tolerates a missing trailing newline and
+    /// ignores any values beyond `count`.
+    fn decode_values(
+        &self,
+        data: &[u8],
+        count: usize,
+    ) -> Result<Vec<serde_json::Value>, EncodingError> {
+        let mut stream =
+            serde_json::Deserializer::from_slice(data).into_iter::<serde_json::Value>();
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            match stream.next() {
+                Some(Ok(value)) => out.push(value),
+                Some(Err(e)) => return Err(EncodingError::Deserialization(e.to_string())),
+                None => {
+                    return Err(EncodingError::Deserialization(format!(
+                        "expected {count} encoded values, found {}",
+                        out.len()
+                    )))
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Generic ergonomics over any [`DataConverter`].
@@ -551,6 +602,102 @@ mod tests {
         let converter = JsonDataConverter::new();
         let decoded: serde_bytes::ByteBuf = converter.decode(&payload).unwrap();
         assert_eq!(decoded.into_vec(), payload);
+    }
+
+    #[test]
+    fn test_default_encode_values_pins_go_newline_stream() {
+        // The trait's default multi-value framing is byte-identical to
+        // `EncodedValues::encode` — the Go `encodeArgs(defaultDataConverter, ...)`
+        // newline-delimited stream.
+        let converter: &dyn DataConverter = &JsonDataConverter;
+        let values = [serde_json::json!(123), serde_json::json!("CxYh")];
+        let bytes = converter.encode_values(&values).unwrap();
+        assert_eq!(bytes, b"123\n\"CxYh\"\n");
+        assert_eq!(bytes, EncodedValues::encode(&values).unwrap().as_bytes());
+
+        // HTML escaping applies inside the stream too, matching Go.
+        let bytes = converter
+            .encode_values(&[serde_json::json!("<a>&")])
+            .unwrap();
+        assert_eq!(bytes, b"\"\\u003ca\\u003e\\u0026\"\n");
+    }
+
+    #[test]
+    fn test_default_decode_values_reads_go_stream() {
+        let converter: &dyn DataConverter = &JsonDataConverter;
+        let values = converter.decode_values(b"123\n\"CxYh\"\n", 2).unwrap();
+        assert_eq!(
+            values,
+            vec![serde_json::json!(123), serde_json::json!("CxYh")]
+        );
+
+        // Lenient about a missing trailing newline and extra trailing values.
+        let values = converter.decode_values(b"1\n2\n3", 2).unwrap();
+        assert_eq!(values, vec![serde_json::json!(1), serde_json::json!(2)]);
+
+        // Too few values is a deserialization error, not a panic.
+        let err = converter.decode_values(b"1\n", 2).unwrap_err();
+        assert!(matches!(err, EncodingError::Deserialization(_)));
+    }
+
+    /// A converter that overrides the multi-value framing (JSON array instead
+    /// of the newline stream) — the Rust analogue of a custom Go
+    /// `DataConverter.ToData(value...)`.
+    struct ArrayFramingConverter;
+
+    impl DataConverter for ArrayFramingConverter {
+        fn to_payload(
+            &self,
+            value: &dyn erased_serde::Serialize,
+        ) -> Result<Vec<u8>, EncodingError> {
+            JsonDataConverter.to_payload(value)
+        }
+
+        fn deserialize_payload<'de>(
+            &self,
+            data: &'de [u8],
+            f: &mut dyn FnMut(&mut dyn erased_serde::Deserializer<'de>) -> erased_serde::Result<()>,
+        ) -> Result<(), EncodingError> {
+            JsonDataConverter.deserialize_payload(data, f)
+        }
+
+        fn encode_values(&self, values: &[serde_json::Value]) -> Result<Vec<u8>, EncodingError> {
+            serde_json::to_vec(values).map_err(|e| EncodingError::Serialization(e.to_string()))
+        }
+
+        fn decode_values(
+            &self,
+            data: &[u8],
+            count: usize,
+        ) -> Result<Vec<serde_json::Value>, EncodingError> {
+            let values: Vec<serde_json::Value> = serde_json::from_slice(data)
+                .map_err(|e| EncodingError::Deserialization(e.to_string()))?;
+            if values.len() < count {
+                return Err(EncodingError::Deserialization(format!(
+                    "expected {count} encoded values, found {}",
+                    values.len()
+                )));
+            }
+            Ok(values.into_iter().take(count).collect())
+        }
+    }
+
+    #[test]
+    fn test_custom_converter_controls_multi_value_framing() {
+        // Stored as a trait object — the override must dispatch dynamically.
+        let converter: Arc<dyn DataConverter> = Arc::new(ArrayFramingConverter);
+        let values = [serde_json::json!("id"), serde_json::json!(7)];
+
+        let bytes = converter.encode_values(&values).unwrap();
+        assert_eq!(bytes, b"[\"id\",7]");
+
+        let decoded = converter.decode_values(&bytes, 2).unwrap();
+        assert_eq!(decoded, values);
+
+        // The default converter cannot read the custom framing — a JSON array
+        // is one value, not two.
+        let json: Arc<dyn DataConverter> = Arc::new(JsonDataConverter);
+        assert!(json.decode_values(&bytes, 2).is_err());
     }
 
     #[test]
