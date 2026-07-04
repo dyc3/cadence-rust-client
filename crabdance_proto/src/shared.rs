@@ -634,7 +634,7 @@ pub enum DecisionAttributes {
     ),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleActivityTaskDecisionAttributes {
     pub activity_id: String,
     pub activity_type: Option<ActivityType>,
@@ -648,39 +648,39 @@ pub struct ScheduleActivityTaskDecisionAttributes {
     pub header: Option<Header>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartTimerDecisionAttributes {
     pub timer_id: String,
     pub start_to_fire_timeout_seconds: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompleteWorkflowExecutionDecisionAttributes {
     pub result: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FailWorkflowExecutionDecisionAttributes {
     pub reason: Option<String>,
     pub details: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CancelTimerDecisionAttributes {
     pub timer_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestCancelActivityTaskDecisionAttributes {
     pub activity_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CancelWorkflowExecutionDecisionAttributes {
     pub details: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestCancelExternalWorkflowExecutionDecisionAttributes {
     pub domain: String,
     pub workflow_execution: Option<WorkflowExecution>,
@@ -692,14 +692,14 @@ pub struct RequestCancelExternalWorkflowExecutionDecisionAttributes {
     pub child_workflow_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecordMarkerDecisionAttributes {
     pub marker_name: String,
     pub details: Option<Vec<u8>>,
     pub header: Option<Header>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContinueAsNewWorkflowExecutionDecisionAttributes {
     pub workflow_type: Option<WorkflowType>,
     pub task_list: Option<TaskList>,
@@ -717,7 +717,7 @@ pub struct ContinueAsNewWorkflowExecutionDecisionAttributes {
     pub header: Option<Header>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartChildWorkflowExecutionDecisionAttributes {
     pub domain: String,
     pub workflow_id: String,
@@ -741,7 +741,7 @@ pub struct StartChildWorkflowExecutionDecisionAttributes {
     pub header: Option<Header>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignalExternalWorkflowExecutionDecisionAttributes {
     pub domain: String,
     pub workflow_execution: Option<WorkflowExecution>,
@@ -755,7 +755,7 @@ pub struct SignalExternalWorkflowExecutionDecisionAttributes {
     pub child_workflow_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpsertWorkflowSearchAttributesDecisionAttributes {
     pub search_attributes: Option<SearchAttributes>,
 }
