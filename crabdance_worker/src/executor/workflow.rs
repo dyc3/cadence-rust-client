@@ -5477,9 +5477,17 @@ mod tests {
         let replayed = round_trip(&generic);
         let live = activity_error_to_failure_info(&generic);
         assert_eq!(replayed.failure_type, ActivityFailureType::ExecutionFailed);
-        assert!(
-            replayed.message.contains("boom happened"),
-            "generic message must survive replay, got {:?}",
+        // The message must be the *bare* string the activity supplied, with no
+        // `GenericError: message=` boxing prefix leaking through (issue #129) —
+        // both live and on replay.
+        assert_eq!(
+            live.message, "boom happened",
+            "live message must be the bare error string, got {:?}",
+            live.message
+        );
+        assert_eq!(
+            replayed.message, "boom happened",
+            "generic message must survive replay unprefixed, got {:?}",
             replayed.message
         );
         assert_eq!(replayed.message, live.message);
