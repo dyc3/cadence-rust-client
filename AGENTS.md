@@ -5,6 +5,8 @@ This document provides guidelines for AI coding agents working on the Cadence Ru
 ## Conformance and Compatibility
 
 - This implementation is based on the golang Cadence client. It has been cloned into `./cadence-go-client` for reference. It should be used as the source of truth for behavior and API surface.
+- The reference clone is pinned to upstream `cadence-workflow/cadence-go-client` commit `66a0501` (v1.4.0, refreshed 2026-07-04). The clone is gitignored; to refresh it, fast-forward `master` from `https://github.com/cadence-workflow/cadence-go-client.git` and update this pin.
+- Note: the worker deadlock detector in this codebase has no upstream equivalent in cadence-go-client (none exists there as of v1.4.0); it follows the Temporal Go SDK's detector design instead.
 
 ## Build, Test, and Lint Commands
 
