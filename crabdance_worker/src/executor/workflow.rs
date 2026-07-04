@@ -1,4 +1,5 @@
 use crate::executor::cache::{CachedWorkflow, WorkflowCache, WorkflowExecutionKey};
+use crate::executor::live_local_activities::LiveLocalActivities;
 use crate::executor::replay::ReplayEngine;
 use crate::local_activity_queue::{LocalActivityQueue, LocalActivityResult};
 use crate::registry::Registry;
@@ -90,13 +91,6 @@ fn evaluate_query(
 /// follow-up decision task. Matches Go's `ratioToForceCompleteDecisionTaskComplete`
 /// (internal_task_pollers.go).
 const RATIO_TO_FORCE_COMPLETE_DECISION_TASK: f64 = 0.8;
-
-/// In-flight local-activity result receivers carried across a heartbeated
-/// decision task, keyed by execution then by activity id (Go's laResultCh
-/// continuation via the worker-global laTunnel).
-type LiveLocalActivities = Arc<
-    Mutex<HashMap<WorkflowExecutionKey, HashMap<String, oneshot::Receiver<LocalActivityResult>>>>,
->;
 
 /// Convert ActivityError to ActivityFailureInfo
 fn activity_error_to_failure_info(error: &crate::registry::ActivityError) -> ActivityFailureInfo {
@@ -1021,6 +1015,11 @@ pub struct WorkflowExecutor {
     /// decision task re-attaches them instead of re-submitting the activities, so
     /// a single local activity may span several decision tasks without duplicate
     /// execution or a duplicate marker.
+    ///
+    /// The store is idle-TTL bounded and evicted alongside the sticky-cache entry,
+    /// so a permanently-abandoned heartbeat (dropped follow-up task, workflow
+    /// terminated elsewhere) cannot leak the entry or the local-activity tokio
+    /// tasks its receivers keep alive (issue #135).
     live_local_activities: LiveLocalActivities,
 }
 
@@ -1062,7 +1061,7 @@ impl WorkflowExecutor {
             resources,
             data_converter: Arc::new(JsonDataConverter),
             domain: String::new(),
-            live_local_activities: Arc::new(Mutex::new(HashMap::new())),
+            live_local_activities: LiveLocalActivities::new(),
         }
     }
 
@@ -1777,12 +1776,8 @@ impl WorkflowExecutor {
         // instead of being resubmitted (Go's laResultCh continuation), so a single
         // activity may span several decision tasks without a duplicate run or
         // marker.
-        let mut carried: HashMap<String, oneshot::Receiver<LocalActivityResult>> = self
-            .live_local_activities
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .unwrap_or_default();
+        let mut carried: HashMap<String, oneshot::Receiver<LocalActivityResult>> =
+            self.live_local_activities.take(&key);
         let mut force_create_new_decision_task = false;
 
         // Main execution loop - drive the workflow, run its local activities, and
@@ -1800,7 +1795,7 @@ impl WorkflowExecutor {
                 Ok(all_done) => all_done,
                 Err(e) => {
                     self.cache.remove(&key);
-                    self.live_local_activities.lock().unwrap().remove(&key);
+                    self.live_local_activities.remove(&key);
                     return Err(e);
                 }
             };
@@ -1988,10 +1983,7 @@ impl WorkflowExecutor {
                             .drain()
                             .map(|(id, (_ty, rx))| (id, rx))
                             .collect();
-                    self.live_local_activities
-                        .lock()
-                        .unwrap()
-                        .insert(key.clone(), carry);
+                    self.live_local_activities.store(key.clone(), carry);
                     force_create_new_decision_task = true;
                     break;
                 }
@@ -2128,6 +2120,7 @@ impl WorkflowExecutor {
                         // survives and retries.
                         drop(engine);
                         self.cache.remove(&key);
+                        self.live_local_activities.remove(&key);
                         return Err(CadenceError::NonDeterministic(non_deterministic_error));
                     }
                 }
@@ -2156,6 +2149,7 @@ impl WorkflowExecutor {
         // instead of full-replaying.
         if decisions.iter().any(is_terminal_workflow_decision) {
             self.cache.remove(&key);
+            self.live_local_activities.remove(&key);
         } else {
             self.cache.insert(key, cached);
         }
