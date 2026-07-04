@@ -1600,12 +1600,27 @@ impl WorkflowExecutor {
 
                     // Wait for result
                     match result_rx.await {
-                        Ok(result) => {
+                        Ok(execution_outcome) => {
+                            let result = execution_outcome.result;
+                            // The real (zero-based) attempt the activity finished on,
+                            // threaded from the retry executor so the marker records the
+                            // actual retry state (Go's `lar.task.attempt`), not a hardcoded 0.
+                            let attempt = execution_outcome.attempt;
                             debug!(
                                 activity_id = %submission.activity_id,
+                                attempt,
                                 result_size = result.as_ref().map(|r| r.len()).ok(),
                                 "local activity completed"
                             );
+
+                            // Timestamp the marker from the workflow's deterministic
+                            // clock (Go derives `ReplayTime` from the workflow's replay
+                            // time, not the wall clock), so a recorded marker and its
+                            // replay observe the same completion time.
+                            let replay_time_secs = {
+                                let engine_lock = engine_arc.lock().unwrap();
+                                engine_lock.clock().now_nanos() / 1_000_000_000
+                            };
 
                             // Record marker with result
                             let marker_data = match &result {
@@ -1613,22 +1628,16 @@ impl WorkflowExecutor {
                                     submission.activity_id.clone(),
                                     submission.activity_type.clone(),
                                     result_bytes.clone(),
-                                    std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap()
-                                        .as_secs() as i64,
-                                    0, // attempt
+                                    replay_time_secs,
+                                    attempt,
                                 ),
                                 Err(err) => LocalActivityMarkerData::failure(
                                     submission.activity_id.clone(),
                                     submission.activity_type.clone(),
                                     err.to_string(),
                                     None,
-                                    std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap()
-                                        .as_secs() as i64,
-                                    0, // attempt
+                                    replay_time_secs,
+                                    attempt,
                                 ),
                             };
 

@@ -99,7 +99,8 @@ async fn test_local_activity_queue_and_executor() {
     let result = tokio::time::timeout(Duration::from_secs(2), rx)
         .await
         .expect("Timeout waiting for result")
-        .expect("Failed to receive result");
+        .expect("Failed to receive result")
+        .result;
 
     // Verify result
     assert!(result.is_ok(), "Activity should succeed");
@@ -177,7 +178,8 @@ async fn test_local_activity_not_found() {
     let result = tokio::time::timeout(Duration::from_secs(2), rx)
         .await
         .expect("Timeout waiting for result")
-        .expect("Failed to receive result");
+        .expect("Failed to receive result")
+        .result;
 
     // Verify error
     assert!(
@@ -298,7 +300,8 @@ async fn test_local_activity_execution_count() {
         let result = tokio::time::timeout(Duration::from_secs(2), rx)
             .await
             .expect("Timeout waiting for result")
-            .expect("Failed to receive result");
+            .expect("Failed to receive result")
+            .result;
 
         assert!(result.is_ok(), "Task {} should succeed", i);
     }

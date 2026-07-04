@@ -8,8 +8,29 @@ use crate::registry::ActivityError;
 use crabdance_core::{Header, WorkflowInfo};
 use crabdance_workflow::LocalActivityOptions;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot, Mutex};
+
+/// Outcome of a local-activity execution, delivered from the executor back to the
+/// decision loop.
+///
+/// Mirrors Go's `localActivityResultWrapper`: besides the activity's result or
+/// terminal error it carries the (zero-based) attempt the activity finished on
+/// and, when the activity ended while a retry backoff was outstanding, that
+/// backoff. The decision loop threads these into the recorded local-activity
+/// marker so replay can resume retry state (issue #115).
+#[derive(Debug)]
+pub struct LocalActivityResult {
+    /// The activity's result payload or terminal error.
+    pub result: Result<Vec<u8>, ActivityError>,
+
+    /// Zero-based attempt on which the activity finished.
+    pub attempt: i32,
+
+    /// Backoff before the next attempt would have run, when the activity ended
+    /// with a retry backoff still pending (Go's `localActivityResultWrapper.backoff`).
+    pub backoff: Option<Duration>,
+}
 
 /// A task representing a local activity execution request
 #[derive(Debug)]
@@ -39,7 +60,7 @@ pub struct LocalActivityTask {
     pub scheduled_time: SystemTime,
 
     /// Channel to send the result back to the workflow
-    pub result_sender: oneshot::Sender<Result<Vec<u8>, ActivityError>>,
+    pub result_sender: oneshot::Sender<LocalActivityResult>,
 }
 
 /// In-memory queue for local activity tasks
