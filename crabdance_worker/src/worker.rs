@@ -354,7 +354,10 @@ impl Worker for CadenceWorker {
                 self.resources.clone(),
             )
             .with_data_converter(self.data_converter.clone())
-            .with_domain(self.domain.clone()),
+            .with_domain(self.domain.clone())
+            // Full-history fetch on a sticky cache miss / stale-cache rebuild
+            // (issues #127, #139).
+            .with_service(self.service.clone()),
         );
 
         // Resolve the binary checksum sent on decision responses: per-worker
