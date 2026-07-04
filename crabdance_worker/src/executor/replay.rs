@@ -525,6 +525,30 @@ impl ReplayEngine {
                         .insert(event.event_id, decision_id);
                 }
             }
+            EventType::StartChildWorkflowExecutionFailed => {
+                if let Some(EventAttributes::StartChildWorkflowExecutionFailedEventAttributes(
+                    attrs,
+                )) = &event.attributes
+                {
+                    let initiated_id = attrs.initiated_event_id;
+                    if let Some(decision_id) =
+                        self.scheduled_event_id_to_decision_id.get(&initiated_id)
+                    {
+                        self.decisions_helper
+                            .handle_child_workflow_initiation_failed(&decision_id.id);
+                    }
+                    // Go resolves the child future with
+                    // WorkflowExecutionAlreadyStartedError ("Workflow execution
+                    // already started" — WORKFLOW_ALREADY_RUNNING is the only
+                    // cause); surface the same failure, keeping the recorded
+                    // cause for context.
+                    let error = ActivityError::execution_failed(format!(
+                        "Workflow execution already started: {:?}",
+                        attrs.cause
+                    ));
+                    self.record_event_result(initiated_id, event.event_id, Err(error));
+                }
+            }
             EventType::ChildWorkflowExecutionStarted => {
                 if let Some(EventAttributes::ChildWorkflowExecutionStartedEventAttributes(attrs)) =
                     &event.attributes
@@ -2028,6 +2052,91 @@ mod tests {
             Err(ActivityError::Timeout(got)) => assert_eq!(got, TimeoutType::Heartbeat),
             other => panic!("expected Timeout error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_start_child_workflow_failed_resolves_child_result_as_error() {
+        // A StartChildWorkflowExecutionFailed after the Initiated event must
+        // resolve the child result with the already-started failure (mirroring
+        // Go's handleStartChildWorkflowExecutionFailed) and drive the child
+        // state machine to a terminal state (#155).
+        let mut engine = ReplayEngine::new();
+
+        let initiated = HistoryEvent {
+            event_id: 10,
+            timestamp: 1000010000,
+            event_type: EventType::StartChildWorkflowExecutionInitiated,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::StartChildWorkflowExecutionInitiatedEventAttributes(Box::new(
+                    StartChildWorkflowExecutionInitiatedEventAttributes {
+                        domain: "test-domain".to_string(),
+                        workflow_id: "child-dup".to_string(),
+                        workflow_type: Some(WorkflowType {
+                            name: "ChildWorkflow".to_string(),
+                        }),
+                        decision_task_completed_event_id: 9,
+                        ..Default::default()
+                    },
+                )),
+            ),
+        };
+
+        let start_failed = HistoryEvent {
+            event_id: 11,
+            timestamp: 1000011000,
+            event_type: EventType::StartChildWorkflowExecutionFailed,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::StartChildWorkflowExecutionFailedEventAttributes(Box::new(
+                    crabdance_proto::shared::StartChildWorkflowExecutionFailedEventAttributes {
+                        domain: "test-domain".to_string(),
+                        workflow_id: "child-dup".to_string(),
+                        workflow_type: Some(WorkflowType {
+                            name: "ChildWorkflow".to_string(),
+                        }),
+                        cause: Some(
+                            "CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_RUNNING"
+                                .to_string(),
+                        ),
+                        control: None,
+                        initiated_event_id: 10,
+                        decision_task_completed_event_id: 9,
+                    },
+                )),
+            ),
+        };
+
+        engine.replay_history(&[initiated, start_failed]).unwrap();
+
+        let result = engine
+            .get_child_workflow_result("child-dup")
+            .expect("start-child failure records a result");
+        match result {
+            Err(ActivityError::ExecutionFailed(msg)) => {
+                let text = msg.to_string();
+                assert!(
+                    text.contains("already started"),
+                    "error should surface the already-started failure, got: {text}"
+                );
+                assert!(
+                    text.contains("WORKFLOW_ALREADY_RUNNING"),
+                    "error should keep the recorded cause, got: {text}"
+                );
+            }
+            other => panic!("expected ExecutionFailed error, got {other:?}"),
+        }
+
+        // The pre-initiated machine reached a terminal state, mirroring Go's
+        // base initiation-failed transition (Initiated -> Completed).
+        let decision_id = DecisionId::new(StateMachineDecisionType::ChildWorkflow, "child-dup");
+        let machine = engine
+            .decisions_helper
+            .get_decision(&decision_id)
+            .expect("child machine exists");
+        assert!(machine.is_done(), "machine state: {:?}", machine.state());
     }
 
     #[test]

@@ -992,6 +992,189 @@ mod tests {
         assert!(report.is_deterministic(), "outcome: {:?}", report.outcome);
     }
 
+    /// Signals an external workflow, then requests its cancellation, tolerating
+    /// failure of both (the recorded history carries the *Failed* events), and
+    /// completes cleanly.
+    #[derive(Clone)]
+    struct SignalCancelFailureTolerantWorkflow;
+    impl Workflow for SignalCancelFailureTolerantWorkflow {
+        fn execute(
+            &self,
+            ctx: crabdance_workflow::context::WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let _ = ctx
+                    .signal_external_workflow("target-wf", None, "go", None)
+                    .await;
+                let _ = ctx
+                    .request_cancel_external_workflow("target-wf", None)
+                    .await;
+                Ok(vec![])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_json_history_with_failed_signal_and_cancel_replays_clean() {
+        // A CLI-exported history where both the external signal and the external
+        // cancel request FAILED (SignalExternalWorkflowExecutionFailed /
+        // RequestCancelExternalWorkflowExecutionFailed) — event types the loader
+        // rejected outright before #155. Control is base64 as the CLI emits it
+        // ("MA==" == b"0", "MQ==" == b"1", the deterministic-sequence ids).
+        let json = r#"[
+            {"eventId":1,"eventType":"WorkflowExecutionStarted",
+             "workflowExecutionStartedEventAttributes":{
+                "workflowType":{"name":"SignalCancelFailureTolerantWorkflow"},
+                "taskList":{"name":"test-list"},
+                "executionStartToCloseTimeoutSeconds":60,
+                "taskStartToCloseTimeoutSeconds":10,
+                "identity":"cli"}},
+            {"eventId":2,"eventType":"DecisionTaskScheduled",
+             "decisionTaskScheduledEventAttributes":{"taskList":{"name":"test-list"},"startToCloseTimeoutSeconds":10}},
+            {"eventId":3,"eventType":"DecisionTaskStarted",
+             "decisionTaskStartedEventAttributes":{"scheduledEventId":2}},
+            {"eventId":4,"eventType":"DecisionTaskCompleted",
+             "decisionTaskCompletedEventAttributes":{"scheduledEventId":2,"startedEventId":3}},
+            {"eventId":5,"eventType":"SignalExternalWorkflowExecutionInitiated",
+             "signalExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,
+                "workflowExecution":{"workflowId":"target-wf"},
+                "signalName":"go","control":"MA=="}},
+            {"eventId":6,"eventType":"SignalExternalWorkflowExecutionFailed",
+             "signalExternalWorkflowExecutionFailedEventAttributes":{
+                "cause":"UNKNOWN_EXTERNAL_WORKFLOW_EXECUTION",
+                "decisionTaskCompletedEventId":4,
+                "workflowExecution":{"workflowId":"target-wf"},
+                "initiatedEventId":5,"control":"MA=="}},
+            {"eventId":7,"eventType":"DecisionTaskScheduled",
+             "decisionTaskScheduledEventAttributes":{"taskList":{"name":"test-list"},"startToCloseTimeoutSeconds":10}},
+            {"eventId":8,"eventType":"DecisionTaskStarted",
+             "decisionTaskStartedEventAttributes":{"scheduledEventId":7}},
+            {"eventId":9,"eventType":"DecisionTaskCompleted",
+             "decisionTaskCompletedEventAttributes":{"scheduledEventId":7,"startedEventId":8}},
+            {"eventId":10,"eventType":"RequestCancelExternalWorkflowExecutionInitiated",
+             "requestCancelExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":9,
+                "workflowExecution":{"workflowId":"target-wf"},
+                "control":"MQ=="}},
+            {"eventId":11,"eventType":"RequestCancelExternalWorkflowExecutionFailed",
+             "requestCancelExternalWorkflowExecutionFailedEventAttributes":{
+                "cause":"WORKFLOW_ALREADY_COMPLETED",
+                "decisionTaskCompletedEventId":9,
+                "workflowExecution":{"workflowId":"target-wf"},
+                "initiatedEventId":10,"control":"MQ=="}},
+            {"eventId":12,"eventType":"DecisionTaskScheduled",
+             "decisionTaskScheduledEventAttributes":{"taskList":{"name":"test-list"},"startToCloseTimeoutSeconds":10}},
+            {"eventId":13,"eventType":"DecisionTaskStarted",
+             "decisionTaskStartedEventAttributes":{"scheduledEventId":12}},
+            {"eventId":14,"eventType":"DecisionTaskCompleted",
+             "decisionTaskCompletedEventAttributes":{"scheduledEventId":12,"startedEventId":13}},
+            {"eventId":15,"eventType":"WorkflowExecutionCompleted",
+             "workflowExecutionCompletedEventAttributes":{"result":"","decisionTaskCompletedEventId":14}}
+        ]"#;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "SignalCancelFailureTolerantWorkflow",
+            Box::new(SignalCancelFailureTolerantWorkflow),
+        );
+        let replayer = WorkflowReplayer::new(registry);
+
+        let report = replayer
+            .replay_from_json_string("wf", "run", json)
+            .await
+            .expect("CLI JSON history loads");
+        assert!(report.is_deterministic(), "outcome: {:?}", report.outcome);
+    }
+
+    /// Starts a child workflow whose recorded start FAILED (the child id was
+    /// already running) and completes cleanly on the failure.
+    #[derive(Clone)]
+    struct ChildStartFailedWorkflow;
+    impl Workflow for ChildStartFailedWorkflow {
+        fn execute(
+            &self,
+            ctx: crabdance_workflow::context::WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let result = ctx
+                    .execute_child_workflow(
+                        "ChildFlow",
+                        None,
+                        crabdance_core::ChildWorkflowOptions {
+                            workflow_id: "child-1".to_string(),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                match result {
+                    Ok(_) => Err(crate::registry::WorkflowError::message(
+                        "expected the child start to fail",
+                    )),
+                    Err(_) => Ok(vec![]),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_json_history_with_start_child_failed_replays_clean() {
+        // A CLI-exported history where the child workflow could not be started
+        // (StartChildWorkflowExecutionFailed, WORKFLOW_ALREADY_RUNNING) — an
+        // event type the loader rejected outright before #155. The failure must
+        // resolve the child future as an error so the recorded completion
+        // replays clean.
+        let json = r#"[
+            {"eventId":1,"eventType":"WorkflowExecutionStarted",
+             "workflowExecutionStartedEventAttributes":{
+                "workflowType":{"name":"ChildStartFailedWorkflow"},
+                "taskList":{"name":"test-list"},
+                "executionStartToCloseTimeoutSeconds":60,
+                "taskStartToCloseTimeoutSeconds":10,
+                "identity":"cli"}},
+            {"eventId":2,"eventType":"DecisionTaskScheduled",
+             "decisionTaskScheduledEventAttributes":{"taskList":{"name":"test-list"},"startToCloseTimeoutSeconds":10}},
+            {"eventId":3,"eventType":"DecisionTaskStarted",
+             "decisionTaskStartedEventAttributes":{"scheduledEventId":2}},
+            {"eventId":4,"eventType":"DecisionTaskCompleted",
+             "decisionTaskCompletedEventAttributes":{"scheduledEventId":2,"startedEventId":3}},
+            {"eventId":5,"eventType":"StartChildWorkflowExecutionInitiated",
+             "startChildWorkflowExecutionInitiatedEventAttributes":{
+                "domain":"d","workflowId":"child-1","workflowType":{"name":"ChildFlow"},
+                "taskList":{"name":"test-list"},"decisionTaskCompletedEventId":4}},
+            {"eventId":6,"eventType":"StartChildWorkflowExecutionFailed",
+             "startChildWorkflowExecutionFailedEventAttributes":{
+                "domain":"d","workflowId":"child-1","workflowType":{"name":"ChildFlow"},
+                "cause":"WORKFLOW_ALREADY_RUNNING",
+                "initiatedEventId":5,"decisionTaskCompletedEventId":4}},
+            {"eventId":7,"eventType":"DecisionTaskScheduled",
+             "decisionTaskScheduledEventAttributes":{"taskList":{"name":"test-list"},"startToCloseTimeoutSeconds":10}},
+            {"eventId":8,"eventType":"DecisionTaskStarted",
+             "decisionTaskStartedEventAttributes":{"scheduledEventId":7}},
+            {"eventId":9,"eventType":"DecisionTaskCompleted",
+             "decisionTaskCompletedEventAttributes":{"scheduledEventId":7,"startedEventId":8}},
+            {"eventId":10,"eventType":"WorkflowExecutionCompleted",
+             "workflowExecutionCompletedEventAttributes":{"result":"","decisionTaskCompletedEventId":9}}
+        ]"#;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "ChildStartFailedWorkflow",
+            Box::new(ChildStartFailedWorkflow),
+        );
+        let replayer = WorkflowReplayer::new(registry);
+
+        let report = replayer
+            .replay_from_json_string("wf", "run", json)
+            .await
+            .expect("CLI JSON history loads");
+        assert!(report.is_deterministic(), "outcome: {:?}", report.outcome);
+    }
+
     /// Records the domain from `workflow_info()` into a shared slot so a test can
     /// assert what the workflow saw during replay. Completes with an empty result
     /// so `minimal_history` still replays deterministically.
