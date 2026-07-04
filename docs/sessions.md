@@ -30,6 +30,16 @@ async fn my_workflow(ctx: WorkflowContext, input: Job) -> Result<Out, WorkflowEr
 - `create_session` fails with **"too many outstanding sessions"** when the target
   worker is at its `max_concurrent_session_execution_size`, and with **"found
   existing open session in the context"** if the context already holds an open one.
+  A full worker is retried, not fatal: the creation activity carries Go's retry
+  policy (1s initial, ×1.1, 10s cap) bounded by `SessionOptions.creation_timeout`,
+  so creation waits for a token to free up and only fails once the creation
+  timeout expires. Genuine failures — panics, generic errors, start-to-close and
+  heartbeat timeouts — are non-retryable and surface immediately.
+- The built-in **`__open_sessions`** query (`QUERY_TYPE_OPEN_SESSIONS`) answers
+  with the workflow's currently-open sessions (`SessionID` / `HostName`, Go's
+  field names). Sessions are registered on creation and removed on completion;
+  failed sessions are pruned when the query observes the state transition —
+  Go's `AddSession` / `RemoveSession` registry.
 - If the session's worker **dies mid-session**, the session transitions to
   `SessionState::Failed` and `execute_activity_in_session` returns the
   session-failed error (Go's `ErrSessionFailed`) without scheduling anything —
@@ -66,7 +76,10 @@ With it on, the worker:
    the creation activity **running, heartbeating** for the session's lifetime —
    Go's long-running `sessionCreationActivity`. The heartbeat interval is a third
    of the creation activity's heartbeat timeout (`SessionOptions.heartbeat_timeout`,
-   default 20s), capped at 10s.
+   default 20s), capped at 10s. Within each tick, a transient heartbeat failure is
+   retried with short backoff (1s initial, 2s cap) bounded by the interval — Go's
+   `backoff.Retry` — so one flaky RPC is not heartbeat loss; non-retryable errors
+   (the task is gone server-side) end the activity immediately.
 2. `execute_activity_in_session` schedules on that resource task list — only the
    session's worker polls it, so every activity runs on the same host.
 3. `complete_session` runs the completion activity on the resource task list; the
@@ -80,11 +93,14 @@ Because the creation activity heartbeats for the session's lifetime, a session
 worker dying mid-session makes the server fail that activity with a **heartbeat
 timeout**:
 
-- The workflow retains the still-pending creation-activity future after
-  establishment and checks it whenever the session's state is observed (the Rust
-  analogue of Go's coroutine watching the creation future). A non-cancellation
-  failure — heartbeat timeout, execution timeout — marks the session
-  `Failed`; a cancellation (normal teardown) does not.
+- After establishment the workflow watches the still-running creation activity
+  whenever the session's state is observed (the Rust analogue of Go's coroutine
+  watching the creation future). The watch is *clock-gated*: the recorded
+  failure only becomes visible once the workflow's deterministic clock reaches
+  the history boundary where it landed, so a re-execution observes the
+  Open → Failed transition at the same virtual time as the original run. A
+  non-cancellation failure — heartbeat timeout, execution timeout — marks the
+  session `Failed`; a cancellation (normal teardown) does not.
 - `execute_activity_in_session` on a failed session returns the session-failed
   error immediately (Go's `ErrSessionFailed`), and `complete_session` becomes a
   no-op.
