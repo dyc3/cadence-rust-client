@@ -464,6 +464,7 @@ dependencies = [
  "crabdance_activity",
  "crabdance_core",
  "crabdance_proto",
+ "crabdance_worker",
  "crabdance_workflow",
  "dashmap",
  "dyn-clone",

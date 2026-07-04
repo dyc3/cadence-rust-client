@@ -685,6 +685,8 @@ mod tests {
     use super::*;
     use crabdance_workflow::future::boxed_error;
 
+    use crate::test_support::{Stubbed, WorkflowServiceStub};
+
     fn details_string(details: Option<Vec<u8>>) -> String {
         String::from_utf8(details.expect("expected details")).unwrap()
     }
@@ -759,8 +761,8 @@ mod tests {
     }
 
     /// A [`WorkflowService`] test double that records the activity terminal response.
-    /// Only the activity-response RPCs are meaningful; every other method is
-    /// `unimplemented!` because the activity handler never calls them here.
+    /// Only the activity-response RPCs are stubbed; every other method panics via
+    /// [`WorkflowServiceStub`] because the activity handler never calls them here.
     #[derive(Default)]
     struct RecordingService {
         last: std::sync::Mutex<Option<RecordedResponse>>,
@@ -773,13 +775,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl WorkflowService for RecordingService {
-        type Error = TransportError;
-
+    impl WorkflowServiceStub for RecordingService {
         async fn respond_activity_task_completed(
             &self,
             request: RespondActivityTaskCompletedRequest,
-        ) -> Result<RespondActivityTaskCompletedResponse, Self::Error> {
+        ) -> Result<RespondActivityTaskCompletedResponse, TransportError> {
             *self.last.lock().unwrap() = Some(RecordedResponse::Completed {
                 result: request.result,
             });
@@ -789,7 +789,7 @@ mod tests {
         async fn respond_activity_task_failed(
             &self,
             request: RespondActivityTaskFailedRequest,
-        ) -> Result<RespondActivityTaskFailedResponse, Self::Error> {
+        ) -> Result<RespondActivityTaskFailedResponse, TransportError> {
             *self.last.lock().unwrap() = Some(RecordedResponse::Failed {
                 details: request.details,
             });
@@ -799,195 +799,15 @@ mod tests {
         async fn respond_activity_task_canceled(
             &self,
             request: RespondActivityTaskCanceledRequest,
-        ) -> Result<RespondActivityTaskCanceledResponse, Self::Error> {
+        ) -> Result<RespondActivityTaskCanceledResponse, TransportError> {
             *self.last.lock().unwrap() = Some(RecordedResponse::Canceled {
                 details: request.details,
             });
             Ok(RespondActivityTaskCanceledResponse {})
         }
-
-        // Everything below is unused by the activity handler; `unimplemented!` keeps the
-        // mock focused on the activity terminal responses under test.
-        async fn start_workflow_execution(
-            &self,
-            _r: StartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn signal_workflow_execution(
-            &self,
-            _r: SignalWorkflowExecutionRequest,
-        ) -> Result<SignalWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn signal_with_start_workflow_execution(
-            &self,
-            _r: SignalWithStartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn request_cancel_workflow_execution(
-            &self,
-            _r: RequestCancelWorkflowExecutionRequest,
-        ) -> Result<RequestCancelWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn terminate_workflow_execution(
-            &self,
-            _r: TerminateWorkflowExecutionRequest,
-        ) -> Result<TerminateWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn query_workflow(
-            &self,
-            _r: QueryWorkflowRequest,
-        ) -> Result<QueryWorkflowResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_decision_task(
-            &self,
-            _r: PollForDecisionTaskRequest,
-        ) -> Result<PollForDecisionTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_completed(
-            &self,
-            _r: RespondDecisionTaskCompletedRequest,
-        ) -> Result<RespondDecisionTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_failed(
-            &self,
-            _r: RespondDecisionTaskFailedRequest,
-        ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_query_task_completed(
-            &self,
-            _r: RespondQueryTaskCompletedRequest,
-        ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_activity_task(
-            &self,
-            _r: PollForActivityTaskRequest,
-        ) -> Result<PollForActivityTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat(
-            &self,
-            _r: RecordActivityTaskHeartbeatRequest,
-        ) -> Result<RecordActivityTaskHeartbeatResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn get_workflow_execution_history(
-            &self,
-            _r: GetWorkflowExecutionHistoryRequest,
-        ) -> Result<GetWorkflowExecutionHistoryResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_workflow_execution(
-            &self,
-            _r: DescribeWorkflowExecutionRequest,
-        ) -> Result<DescribeWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_open_workflow_executions(
-            &self,
-            _r: ListOpenWorkflowExecutionsRequest,
-        ) -> Result<ListOpenWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_closed_workflow_executions(
-            &self,
-            _r: ListClosedWorkflowExecutionsRequest,
-        ) -> Result<ListClosedWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn register_domain(&self, _r: RegisterDomainRequest) -> Result<(), Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_domain(
-            &self,
-            _r: DescribeDomainRequest,
-        ) -> Result<DescribeDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn update_domain(
-            &self,
-            _r: UpdateDomainRequest,
-        ) -> Result<UpdateDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn failover_domain(
-            &self,
-            _r: FailoverDomainRequest,
-        ) -> Result<FailoverDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_completed_by_id(
-            &self,
-            _r: RespondActivityTaskCompletedByIdRequest,
-        ) -> Result<RespondActivityTaskCompletedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_failed_by_id(
-            &self,
-            _r: RespondActivityTaskFailedByIdRequest,
-        ) -> Result<RespondActivityTaskFailedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_canceled_by_id(
-            &self,
-            _r: RespondActivityTaskCanceledByIdRequest,
-        ) -> Result<RespondActivityTaskCanceledByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat_by_id(
-            &self,
-            _r: RecordActivityTaskHeartbeatByIdRequest,
-        ) -> Result<RecordActivityTaskHeartbeatByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn scan_workflow_executions(
-            &self,
-            _r: ScanWorkflowExecutionsRequest,
-        ) -> Result<ScanWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn count_workflow_executions(
-            &self,
-            _r: CountWorkflowExecutionsRequest,
-        ) -> Result<CountWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn get_search_attributes(
-            &self,
-            _r: GetSearchAttributesRequest,
-        ) -> Result<GetSearchAttributesResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn reset_workflow_execution(
-            &self,
-            _r: ResetWorkflowExecutionRequest,
-        ) -> Result<ResetWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_task_list(
-            &self,
-            _r: DescribeTaskListRequest,
-        ) -> Result<DescribeTaskListResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn refresh_workflow_tasks(
-            &self,
-            _r: RefreshWorkflowTasksRequest,
-        ) -> Result<RefreshWorkflowTasksResponse, Self::Error> {
-            unimplemented!()
-        }
     }
 
-    fn handler_with(service: Arc<RecordingService>) -> ActivityTaskHandler {
+    fn handler_with(service: Arc<Stubbed<RecordingService>>) -> ActivityTaskHandler {
         ActivityTaskHandler::new(
             service,
             Arc::new(crate::registry::WorkflowRegistry::new()),
@@ -1023,7 +843,7 @@ mod tests {
     /// preserving the cancel details — so history records `ActivityTaskCanceled`.
     #[tokio::test]
     async fn canceled_disposition_responds_canceled_with_details() {
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let handler = handler_with(service.clone());
         let task = task_with_token(b"tok-cancel");
 
@@ -1075,7 +895,7 @@ mod tests {
             }
         }
 
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let registry = crate::registry::WorkflowRegistry::new();
         registry.register_activity("TestActivity", Box::new(CancelActivity));
         let handler = ActivityTaskHandler::new(
@@ -1125,7 +945,7 @@ mod tests {
             }
         }
 
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let registry = crate::registry::WorkflowRegistry::new();
         registry.register_activity("TestActivity", Box::new(WindDownActivity));
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -1212,7 +1032,7 @@ mod tests {
                 captured: captured.clone(),
             }),
         );
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let handler = ActivityTaskHandler::new(
             service,
             Arc::new(registry),
@@ -1280,7 +1100,7 @@ mod tests {
                 captured: captured.clone(),
             }),
         );
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let handler = ActivityTaskHandler::new(
             service,
             Arc::new(registry),

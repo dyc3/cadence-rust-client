@@ -25,6 +25,8 @@ pub mod replayer;
 mod resource_tests;
 pub mod session;
 pub mod shutdown;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod worker;
 
 pub use interceptor::TimingInterceptor;
