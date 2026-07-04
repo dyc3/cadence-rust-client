@@ -2380,6 +2380,8 @@ mod tests {
     // Explicit imports above shadow any same-named glob entries.
     use crabdance_proto::workflow_service::*;
 
+    use crate::test_support::{Stubbed, WorkflowServiceStub};
+
     #[derive(Clone)]
     struct TestWorkflow;
 
@@ -5859,8 +5861,8 @@ mod tests {
     }
 
     /// A [`WorkflowService`] test double serving a canned history over one or more
-    /// pages. Only `get_workflow_execution_history` is meaningful; every other RPC
-    /// is `unimplemented!` because the executor never calls it on this path.
+    /// pages. Only `get_workflow_execution_history` is stubbed; every other RPC
+    /// panics via [`WorkflowServiceStub`] because the executor never calls it here.
     struct HistoryFetchService {
         pages: Mutex<std::collections::VecDeque<Vec<HistoryEvent>>>,
         calls: AtomicU64,
@@ -5868,16 +5870,16 @@ mod tests {
 
     impl HistoryFetchService {
         /// Serve the whole history in a single page.
-        fn full(events: Vec<HistoryEvent>) -> Arc<Self> {
+        fn full(events: Vec<HistoryEvent>) -> Arc<Stubbed<Self>> {
             Self::paged(vec![events])
         }
 
         /// Serve the history split across the given pages, one page per RPC.
-        fn paged(pages: Vec<Vec<HistoryEvent>>) -> Arc<Self> {
-            Arc::new(Self {
+        fn paged(pages: Vec<Vec<HistoryEvent>>) -> Arc<Stubbed<Self>> {
+            Arc::new(Stubbed(Self {
                 pages: Mutex::new(pages.into()),
                 calls: AtomicU64::new(0),
-            })
+            }))
         }
 
         fn calls(&self) -> u64 {
@@ -5886,13 +5888,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl WorkflowService for HistoryFetchService {
-        type Error = TransportError;
-
+    impl WorkflowServiceStub for HistoryFetchService {
         async fn get_workflow_execution_history(
             &self,
-            _r: GetWorkflowExecutionHistoryRequest,
-        ) -> Result<GetWorkflowExecutionHistoryResponse, Self::Error> {
+            _request: GetWorkflowExecutionHistoryRequest,
+        ) -> Result<GetWorkflowExecutionHistoryResponse, TransportError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut pages = self.pages.lock().unwrap();
             let events = pages.pop_front().unwrap_or_default();
@@ -5904,196 +5904,6 @@ mod tests {
                 next_page_token,
                 archived: false,
             })
-        }
-
-        async fn start_workflow_execution(
-            &self,
-            _r: StartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn signal_workflow_execution(
-            &self,
-            _r: SignalWorkflowExecutionRequest,
-        ) -> Result<SignalWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn signal_with_start_workflow_execution(
-            &self,
-            _r: SignalWithStartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn request_cancel_workflow_execution(
-            &self,
-            _r: RequestCancelWorkflowExecutionRequest,
-        ) -> Result<RequestCancelWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn terminate_workflow_execution(
-            &self,
-            _r: TerminateWorkflowExecutionRequest,
-        ) -> Result<TerminateWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn query_workflow(
-            &self,
-            _r: QueryWorkflowRequest,
-        ) -> Result<QueryWorkflowResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_decision_task(
-            &self,
-            _r: PollForDecisionTaskRequest,
-        ) -> Result<PollForDecisionTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_completed(
-            &self,
-            _r: RespondDecisionTaskCompletedRequest,
-        ) -> Result<RespondDecisionTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_failed(
-            &self,
-            _r: RespondDecisionTaskFailedRequest,
-        ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_query_task_completed(
-            &self,
-            _r: RespondQueryTaskCompletedRequest,
-        ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_activity_task(
-            &self,
-            _r: PollForActivityTaskRequest,
-        ) -> Result<PollForActivityTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat(
-            &self,
-            _r: RecordActivityTaskHeartbeatRequest,
-        ) -> Result<RecordActivityTaskHeartbeatResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_completed(
-            &self,
-            _r: RespondActivityTaskCompletedRequest,
-        ) -> Result<RespondActivityTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_failed(
-            &self,
-            _r: RespondActivityTaskFailedRequest,
-        ) -> Result<RespondActivityTaskFailedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_canceled(
-            &self,
-            _r: RespondActivityTaskCanceledRequest,
-        ) -> Result<RespondActivityTaskCanceledResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_workflow_execution(
-            &self,
-            _r: DescribeWorkflowExecutionRequest,
-        ) -> Result<DescribeWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_open_workflow_executions(
-            &self,
-            _r: ListOpenWorkflowExecutionsRequest,
-        ) -> Result<ListOpenWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_closed_workflow_executions(
-            &self,
-            _r: ListClosedWorkflowExecutionsRequest,
-        ) -> Result<ListClosedWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn register_domain(&self, _r: RegisterDomainRequest) -> Result<(), Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_domain(
-            &self,
-            _r: DescribeDomainRequest,
-        ) -> Result<DescribeDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn update_domain(
-            &self,
-            _r: UpdateDomainRequest,
-        ) -> Result<UpdateDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn failover_domain(
-            &self,
-            _r: FailoverDomainRequest,
-        ) -> Result<FailoverDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_completed_by_id(
-            &self,
-            _r: RespondActivityTaskCompletedByIdRequest,
-        ) -> Result<RespondActivityTaskCompletedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_failed_by_id(
-            &self,
-            _r: RespondActivityTaskFailedByIdRequest,
-        ) -> Result<RespondActivityTaskFailedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_canceled_by_id(
-            &self,
-            _r: RespondActivityTaskCanceledByIdRequest,
-        ) -> Result<RespondActivityTaskCanceledByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat_by_id(
-            &self,
-            _r: RecordActivityTaskHeartbeatByIdRequest,
-        ) -> Result<RecordActivityTaskHeartbeatByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn scan_workflow_executions(
-            &self,
-            _r: ScanWorkflowExecutionsRequest,
-        ) -> Result<ScanWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn count_workflow_executions(
-            &self,
-            _r: CountWorkflowExecutionsRequest,
-        ) -> Result<CountWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn get_search_attributes(
-            &self,
-            _r: GetSearchAttributesRequest,
-        ) -> Result<GetSearchAttributesResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn reset_workflow_execution(
-            &self,
-            _r: ResetWorkflowExecutionRequest,
-        ) -> Result<ResetWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_task_list(
-            &self,
-            _r: DescribeTaskListRequest,
-        ) -> Result<DescribeTaskListResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn refresh_workflow_tasks(
-            &self,
-            _r: RefreshWorkflowTasksRequest,
-        ) -> Result<RefreshWorkflowTasksResponse, Self::Error> {
-            unimplemented!()
         }
     }
 
