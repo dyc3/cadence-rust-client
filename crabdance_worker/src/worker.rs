@@ -79,7 +79,13 @@ pub struct WorkerOptions {
     pub non_deterministic_workflow_policy: NonDeterministicWorkflowPolicy,
     /// Identity
     pub identity: String,
-    /// Deadlock detection timeout
+    /// Deadlock-detection timeout for workflow-task execution. If the workflow
+    /// dispatcher does not reach an all-blocked (or completed) state within this
+    /// budget — because workflow code busy-loops or blocks the executor on a
+    /// non-workflow operation — the decision task is failed with a
+    /// [`CadenceError::PotentialDeadlock`], mirroring Go's `deadlockDetector`.
+    /// `Duration::ZERO` disables detection. default: 1s (Go's
+    /// `defaultDeadlockDetectionTimeout`).
     pub deadlock_detection_timeout: Duration,
     /// Max cached workflows
     pub max_cached_workflows: usize,
@@ -138,7 +144,7 @@ impl Default for WorkerOptions {
                 std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string()),
                 std::process::id()
             ),
-            deadlock_detection_timeout: Duration::from_secs(0), // Disabled by default
+            deadlock_detection_timeout: Duration::from_secs(1), // Go's defaultDeadlockDetectionTimeout
             max_cached_workflows: 1000,
             sticky_cache_idle_ttl: Duration::ZERO, // Idle expiration disabled by default
             enable_logging_in_replay: false,

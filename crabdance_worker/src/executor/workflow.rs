@@ -1022,6 +1022,90 @@ impl WorkflowExecutor {
         self
     }
 
+    /// Drive the workflow dispatcher to its all-blocked (or completed) state,
+    /// enforcing the configured deadlock-detection timeout (Go's
+    /// `deadlockDetector` raising `PotentialDeadlock`).
+    ///
+    /// The dispatcher pump is synchronous: it polls the workflow coroutines with
+    /// a no-op waker and only returns once every task has either completed or
+    /// yielded `Pending` on a workflow primitive (activity, timer, signal, …).
+    /// Workflow code that busy-loops, or that blocks the pump thread on a
+    /// non-workflow operation (a real blocking call / parked thread), never lets
+    /// the pump return, so a same-task `tokio::time::timeout` around the poll
+    /// loop could never fire. Running the pump on a dedicated detached OS thread
+    /// lets the timeout observe the stall; on expiry the stuck thread is
+    /// abandoned (it cannot be aborted, mirroring Go leaking the deadlocked
+    /// goroutine) and the decision task is failed with
+    /// [`CadenceError::PotentialDeadlock`]. A detached `std::thread` — not
+    /// `tokio::task::spawn_blocking` — is essential: an abandoned blocking-pool
+    /// task parked forever would block tokio runtime shutdown.
+    ///
+    /// Normally-blocking workflows are unaffected: yielding `Pending` on a
+    /// workflow primitive settles the pump well within the budget.
+    async fn drive_until_blocked(
+        &self,
+        dispatcher: &Arc<Mutex<WorkflowDispatcher>>,
+        workflow_type: &str,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> Result<bool, CadenceError> {
+        let timeout = self.options.deadlock_detection_timeout;
+
+        // Detection disabled: drive the pump inline on the current task,
+        // preserving the original behavior with no thread hop.
+        if timeout.is_zero() {
+            let mut disp = dispatcher.lock().unwrap();
+            return disp
+                .execute_until_all_blocked()
+                .map_err(|e| CadenceError::Other(format!("Dispatcher error: {}", e)));
+        }
+
+        // Run the synchronous pump on a detached OS thread so the timeout below
+        // can fire even when the pump never returns. Enter the current runtime
+        // on that thread so any tokio primitive polled by workflow code still
+        // finds its reactor. Panics are captured and re-raised on the caller so
+        // the decision-task handler's catch_unwind sees them exactly as it did
+        // when the pump ran inline.
+        let disp = dispatcher.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name(format!("wf-pump-{}", workflow_id))
+            .spawn(move || {
+                let _guard = handle.enter();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut disp = disp.lock().unwrap();
+                    disp.execute_until_all_blocked()
+                }));
+                // Receiver dropped (deadlock already reported): discard.
+                let _ = tx.send(outcome);
+            })
+            .map_err(|e| {
+                CadenceError::Other(format!("failed to spawn workflow pump thread: {}", e))
+            })?;
+
+        match tokio::time::timeout(timeout, rx).await {
+            // Pump finished within the budget (completed or all-blocked).
+            Ok(Ok(Ok(pump_result))) => {
+                pump_result.map_err(|e| CadenceError::Other(format!("Dispatcher error: {}", e)))
+            }
+            // Pump panicked: re-raise on this task so the handler's
+            // catch_unwind converts it exactly as before.
+            Ok(Ok(Err(panic_payload))) => std::panic::resume_unwind(panic_payload),
+            // Sender dropped without sending — should be unreachable.
+            Ok(Err(_recv_error)) => Err(CadenceError::Other(
+                "workflow pump thread terminated without reporting a result".to_string(),
+            )),
+            // Budget elapsed: the pump is stuck. Abandon the detached thread and
+            // fail the decision task with a Go-style deadlock error.
+            Err(_elapsed) => Err(CadenceError::PotentialDeadlock(format!(
+                "potential deadlock detected: workflow task did not reach an all-blocked \
+                 state within {:?} (workflow_type={}, workflow_id={}, run_id={})",
+                timeout, workflow_type, workflow_id, run_id
+            ))),
+        }
+    }
+
     pub async fn execute_decision_task(
         &self,
         task: PollForDecisionTaskResponse,
@@ -1390,11 +1474,20 @@ impl WorkflowExecutor {
 
         // Main execution loop - execute dispatcher and process local activities
         loop {
-            // Execute dispatcher until all tasks blocked
-            let all_done = {
-                let mut disp = dispatcher.lock().unwrap();
-                disp.execute_until_all_blocked()
-                    .map_err(|e| CadenceError::Other(format!("Dispatcher error: {}", e)))?
+            // Execute dispatcher until all tasks blocked, enforcing the
+            // deadlock-detection timeout (Go's deadlockDetector). A workflow
+            // that busy-loops or blocks the executor on a non-workflow
+            // operation never reaches the all-blocked state; on timeout this
+            // evicts the corrupted sticky entry and fails the decision task.
+            let all_done = match self
+                .drive_until_blocked(&dispatcher, &workflow_type, &workflow_id, &run_id)
+                .await
+            {
+                Ok(all_done) => all_done,
+                Err(e) => {
+                    self.cache.remove(&key);
+                    return Err(e);
+                }
             };
 
             // Check if root task (workflow) completed
@@ -4744,6 +4837,179 @@ mod tests {
         assert!(
             cache.get(&key).is_none(),
             "a terminal fail decision must evict the sticky entry"
+        );
+    }
+
+    // ---- Deadlock detection (issue #61) --------------------------------------
+
+    /// Blocks the pump thread on a non-workflow operation that never completes
+    /// and never busy-spins: a std channel receive with a live-but-silent sender
+    /// parks the thread indefinitely. The dispatcher's synchronous poll can never
+    /// return, so the workflow task never reaches an all-blocked state.
+    #[derive(Clone)]
+    struct ParkedOnNonWorkflowFutureWorkflow;
+
+    impl Workflow for ParkedOnNonWorkflowFutureWorkflow {
+        fn execute(
+            &self,
+            _ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                // Keep the sender alive so the receive never disconnects; it just
+                // parks the polling thread forever without consuming CPU.
+                let (_tx, rx) = std::sync::mpsc::channel::<()>();
+                let _ = rx.recv();
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// Busy-loops without ever yielding to the dispatcher. The bound keeps the
+    /// abandoned pump thread from spinning indefinitely once the watchdog fires;
+    /// it comfortably outlasts the short detection timeout used by the test.
+    #[derive(Clone)]
+    struct BusyLoopWorkflow;
+
+    impl Workflow for BusyLoopWorkflow {
+        fn execute(
+            &self,
+            _ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    std::hint::spin_loop();
+                }
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    fn short_deadlock_options() -> WorkerOptions {
+        WorkerOptions {
+            deadlock_detection_timeout: Duration::from_millis(200),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_deadlock_detected_when_awaiting_non_workflow_future() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("ParkedWf", Box::new(ParkedOnNonWorkflowFutureWorkflow));
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, short_deadlock_options(), cache.clone());
+
+        let ts = 1_000_000_000_000i64;
+        let events = vec![
+            history_started("ParkedWf", ts),
+            decision_scheduled(2, ts),
+            decision_started(3, ts),
+        ];
+        let task = decision_task("parked-wf", "r1", "ParkedWf", events, 0, 3);
+
+        let started = std::time::Instant::now();
+        let result = executor.execute_decision_task(task).await;
+        let elapsed = started.elapsed();
+
+        match result {
+            Err(CadenceError::PotentialDeadlock(msg)) => {
+                assert!(
+                    msg.contains("potential deadlock detected"),
+                    "message must identify a deadlock, got: {msg}"
+                );
+                assert!(
+                    msg.contains("parked-wf"),
+                    "message must identify the stuck workflow, got: {msg}"
+                );
+            }
+            other => panic!("expected PotentialDeadlock, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "detection must fire near the 200ms budget, took {elapsed:?}"
+        );
+        assert!(
+            cache
+                .get(&WorkflowExecutionKey {
+                    workflow_id: "parked-wf".to_string(),
+                    run_id: "r1".to_string(),
+                })
+                .is_none(),
+            "a deadlocked task must evict the sticky entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deadlock_detected_when_busy_looping() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("BusyLoopWf", Box::new(BusyLoopWorkflow));
+        let executor = make_executor(registry, short_deadlock_options());
+
+        let ts = 1_000_000_000_000i64;
+        let events = vec![
+            history_started("BusyLoopWf", ts),
+            decision_scheduled(2, ts),
+            decision_started(3, ts),
+        ];
+        let task = decision_task("busy-wf", "r1", "BusyLoopWf", events, 0, 3);
+
+        let started = std::time::Instant::now();
+        let result = executor.execute_decision_task(task).await;
+        let elapsed = started.elapsed();
+
+        match result {
+            Err(CadenceError::PotentialDeadlock(msg)) => {
+                assert!(
+                    msg.contains("potential deadlock detected"),
+                    "message must identify a deadlock, got: {msg}"
+                );
+            }
+            other => panic!("expected PotentialDeadlock, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "detection must fire near the 200ms budget, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_normal_blocking_workflow_unaffected_by_deadlock_detection() {
+        // Uses the default options, whose deadlock_detection_timeout is 1s. A
+        // workflow that blocks on a workflow primitive (here an activity) reaches
+        // the all-blocked state immediately, so detection never fires and the
+        // decision task completes normally with a ScheduleActivityTask decision.
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+        let executor = make_executor(registry, WorkerOptions::default());
+
+        let ts = 1_000_000_000_000i64;
+        let events = vec![
+            history_started("TestWorkflow", ts),
+            decision_scheduled(2, ts),
+            decision_started(3, ts),
+        ];
+        let task = decision_task("normal-wf", "r1", "TestWorkflow", events, 0, 3);
+
+        let started = std::time::Instant::now();
+        let (decisions, _) = executor
+            .execute_decision_task(task)
+            .await
+            .expect("a normally-blocking workflow must not be flagged as deadlocked");
+        let elapsed = started.elapsed();
+
+        assert_eq!(decisions.len(), 1, "decisions: {decisions:?}");
+        assert_eq!(
+            decisions[0].decision_type,
+            crabdance_proto::shared::DecisionType::ScheduleActivityTask,
+            "a workflow blocked on an activity emits ScheduleActivityTask"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a normal decision task settles well within the 1s budget, took {elapsed:?}"
         );
     }
 }
