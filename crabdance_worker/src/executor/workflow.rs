@@ -3,7 +3,7 @@ use crate::executor::live_local_activities::LiveLocalActivities;
 use crate::executor::replay::ReplayEngine;
 use crate::local_activity_queue::{LocalActivityQueue, LocalActivityResult};
 use crate::registry::Registry;
-use crate::replay_verifier::match_replay_with_history;
+use crate::replay_verifier::{extra_decision_error, mismatch_error, missing_decision_error};
 use crate::{NonDeterministicWorkflowPolicy, WorkerOptions};
 use crabdance_core::{
     CadenceError, DataConverter, InterceptorChain, InterceptorContext, JsonDataConverter,
@@ -2268,60 +2268,61 @@ impl WorkflowExecutor {
             // Report the most precise divergence first: a mismatch pins the
             // exact decision-event pair, an extra decision pins the emit
             // point, an unclaimed machine only says something recorded never
-            // re-ran.
-            let verification = if let Some((event, decision)) = mismatches.first() {
-                match_replay_with_history(
-                    std::slice::from_ref(decision),
-                    std::slice::from_ref(event),
-                    &replay_context,
-                )
-            } else if !divergent.is_empty() {
-                match_replay_with_history(&divergent, &[], &replay_context)
+            // re-ran. The verdicts come straight from the claim-based pass —
+            // its matching rules are `replay_verifier::is_decision_match_event`,
+            // applied at claim time — so no positional re-walk is needed here.
+            let non_deterministic_error = if let Some((event, decision)) = mismatches.first() {
+                mismatch_error(&replay_context, event, decision)
+            } else if let Some(decision) = divergent.first() {
+                extra_decision_error(&replay_context, decision)
             } else {
-                match_replay_with_history(&[], &unclaimed, &replay_context)
+                // The outer guard plus the two arms above leave `unclaimed`
+                // non-empty here.
+                missing_decision_error(
+                    &replay_context,
+                    unclaimed.first().expect("unclaimed is non-empty"),
+                )
             };
 
-            if let Err(non_deterministic_error) = verification {
-                error!(
-                    workflow_id = %workflow_id,
-                    error = %non_deterministic_error,
-                    "non-determinism detected"
-                );
+            error!(
+                workflow_id = %workflow_id,
+                error = %non_deterministic_error,
+                "non-determinism detected"
+            );
 
-                // Apply the worker's configured NonDeterministicWorkflowPolicy
-                // (Go's `nonDeterministicWorkflowPolicy` switch in
-                // `internal_task_handlers.go`).
-                match self.options.non_deterministic_workflow_policy {
-                    NonDeterministicWorkflowPolicy::FailWorkflow => {
-                        // Fail the WORKFLOW EXECUTION: emit a
-                        // FailWorkflowExecution decision that terminates the
-                        // workflow. The descriptive reason stays a custom
-                        // reason (no `cadenceInternal:` prefix), so the text
-                        // is preserved rather than collapsed into a generic
-                        // failure.
-                        engine.decisions_helper.fail_workflow_execution(
-                            format!(
-                                "Non-deterministic workflow execution: {}",
-                                non_deterministic_error
-                            ),
-                            Vec::new(),
-                        );
-                        failed_as_non_deterministic = true;
-                    }
-                    NonDeterministicWorkflowPolicy::BlockWorkflow => {
-                        // Fail the DECISION TASK, not the workflow: drop the
-                        // engine lock, evict the corrupted sticky entry so the
-                        // server's retry replays the full history against a
-                        // fresh engine, and surface the error. The
-                        // decision-task handler converts it into
-                        // RespondDecisionTaskFailed (cause
-                        // WorkflowWorkerUnhandledFailure) — the workflow
-                        // survives and retries.
-                        drop(engine);
-                        self.cache.remove(&key);
-                        self.live_local_activities.remove(&key);
-                        return Err(CadenceError::NonDeterministic(non_deterministic_error));
-                    }
+            // Apply the worker's configured NonDeterministicWorkflowPolicy
+            // (Go's `nonDeterministicWorkflowPolicy` switch in
+            // `internal_task_handlers.go`).
+            match self.options.non_deterministic_workflow_policy {
+                NonDeterministicWorkflowPolicy::FailWorkflow => {
+                    // Fail the WORKFLOW EXECUTION: emit a
+                    // FailWorkflowExecution decision that terminates the
+                    // workflow. The descriptive reason stays a custom
+                    // reason (no `cadenceInternal:` prefix), so the text
+                    // is preserved rather than collapsed into a generic
+                    // failure.
+                    engine.decisions_helper.fail_workflow_execution(
+                        format!(
+                            "Non-deterministic workflow execution: {}",
+                            non_deterministic_error
+                        ),
+                        Vec::new(),
+                    );
+                    failed_as_non_deterministic = true;
+                }
+                NonDeterministicWorkflowPolicy::BlockWorkflow => {
+                    // Fail the DECISION TASK, not the workflow: drop the
+                    // engine lock, evict the corrupted sticky entry so the
+                    // server's retry replays the full history against a
+                    // fresh engine, and surface the error. The
+                    // decision-task handler converts it into
+                    // RespondDecisionTaskFailed (cause
+                    // WorkflowWorkerUnhandledFailure) — the workflow
+                    // survives and retries.
+                    drop(engine);
+                    self.cache.remove(&key);
+                    self.live_local_activities.remove(&key);
+                    return Err(CadenceError::NonDeterministic(non_deterministic_error));
                 }
             }
         }

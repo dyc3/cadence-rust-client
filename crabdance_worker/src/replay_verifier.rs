@@ -2,6 +2,20 @@
 //!
 //! This module provides functionality to verify that replay decisions match
 //! the history events, detecting non-deterministic workflow execution.
+//!
+//! There is ONE verification model: the replay engine's claim-based pass
+//! (`ReplayEngine::claim_replay_decision` + `unclaimed_replay_events` +
+//! `note_replay_divergence`) owns decision/event verification during live
+//! execution and replay. The decision/event matching rules themselves live in
+//! a single function, [`is_decision_match_event`] (Go's `isDecisionMatchEvent`
+//! in `internal/workflow_replayer_utils.go`), which is used both at claim time
+//! and by [`match_replay_with_history`] — a thin positional walk retained for
+//! the offline replayer's final-decision-task diagnostic, where no
+//! pre-initiated state machines exist to claim (the final task's events sit
+//! past the replay boundary). The error constructors below
+//! ([`mismatch_error`], [`extra_decision_error`], [`missing_decision_error`])
+//! let the claim-based pass report its findings without re-running a
+//! positional walk over synthetic one-element slices.
 
 use crabdance_core::{NonDeterminismReason, NonDeterministicError, ReplayContext};
 use crabdance_proto::shared::{
@@ -383,6 +397,50 @@ fn is_search_attributes_matched(
 /// Strips package prefix if present (e.g., "package.Activity" -> "Activity").
 fn last_part_of_name(name: &str) -> String {
     name.rsplit('.').next().unwrap_or(name).to_string()
+}
+
+/// Build the `Mismatch` verdict for a `(recorded event, emitted decision)`
+/// pair whose attributes diverged at claim time (the claim-based pass already
+/// established the mismatch via [`is_decision_match_event`]).
+pub(crate) fn mismatch_error(
+    context: &ReplayContext,
+    event: &HistoryEvent,
+    decision: &Decision,
+) -> Box<NonDeterministicError> {
+    create_error(
+        NonDeterminismReason::Mismatch,
+        context,
+        Some(event),
+        Some(decision),
+    )
+}
+
+/// Build the `ExtraReplayDecision` verdict for a decision emitted while
+/// replaying with no pre-initiated state machine to absorb it.
+pub(crate) fn extra_decision_error(
+    context: &ReplayContext,
+    decision: &Decision,
+) -> Box<NonDeterministicError> {
+    create_error(
+        NonDeterminismReason::ExtraReplayDecision,
+        context,
+        None,
+        Some(decision),
+    )
+}
+
+/// Build the `MissingReplayDecision` verdict for a recorded event whose
+/// pre-initiated state machine no code path claimed by task end.
+pub(crate) fn missing_decision_error(
+    context: &ReplayContext,
+    event: &HistoryEvent,
+) -> Box<NonDeterministicError> {
+    create_error(
+        NonDeterminismReason::MissingReplayDecision,
+        context,
+        Some(event),
+        None,
+    )
 }
 
 /// Create a NonDeterministicError with the given context and details.
