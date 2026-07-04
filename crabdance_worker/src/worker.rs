@@ -3,6 +3,8 @@
 //! This module provides the worker for polling tasks from the Cadence server
 //! and executing workflow and activity implementations.
 
+use async_trait::async_trait;
+
 use crate::executor::cache::WorkflowCache;
 use crate::executor::local_activity::LocalActivityExecutor;
 use crate::executor::workflow::WorkflowExecutor;
@@ -20,12 +22,16 @@ use std::time::Duration;
 use tracing::{error, info};
 
 /// Worker trait for hosting workflows and activities
+#[async_trait]
 pub trait Worker: Send + Sync {
     /// Start the worker in non-blocking mode
     fn start(&self) -> Result<(), WorkerError>;
 
-    /// Run the worker (blocking)
-    fn run(&self) -> Result<(), WorkerError>;
+    /// Run the worker until an interrupt (Ctrl+C) is received, then stop it.
+    ///
+    /// Mirrors Go's `worker.Run`, which starts the worker and blocks on the
+    /// process kill signal. Awaits on the ambient Tokio runtime.
+    async fn run(&self) -> Result<(), WorkerError>;
 
     /// Stop the worker
     fn stop(&self);
@@ -299,6 +305,7 @@ impl CadenceWorker {
     }
 }
 
+#[async_trait]
 impl Worker for CadenceWorker {
     fn start(&self) -> Result<(), WorkerError> {
         let mut manager_lock = self.poller_manager.lock().unwrap();
@@ -551,61 +558,19 @@ impl Worker for CadenceWorker {
         Ok(())
     }
 
-    fn run(&self) -> Result<(), WorkerError> {
+    async fn run(&self) -> Result<(), WorkerError> {
         self.start()?;
 
-        // Create a runtime for the signal handler if we aren't in one,
-        // but typically this run() is called from main.
-        // We'll assume we are in a context where we can block on a future
-        // or we are just blocking the thread until a signal.
+        info!("Worker started. Press Ctrl+C to stop.");
 
-        // Since we need to block this thread, and we want to wait for SIGINT,
-        // we can use a simple approach:
-
-        tracing::info!("Worker started. Press Ctrl+C to stop.");
-
-        let (tx, rx) = std::sync::mpsc::channel();
-
-        // Spawn a thread to handle signals
-        std::thread::spawn(move || {
-            // This requires the signal-hook or similar crate which might not be in dependencies.
-            // Alternatively, if we are in a tokio runtime, we can spawn a task.
-            // But run() is not async.
-
-            // Let's rely on the user to stop via `stop()` if they are embedding this.
-            // But for a standalone worker, we need signal handling.
-
-            // For now, let's use a simple sleep loop with a check, but better than before.
-            // Or better: just block until we get a notification.
-
-            // If the user wants to use this in main:
-            // let worker = Worker::new(...);
-            // worker.run()?;
-
-            // We can use tokio's block_on to wait for a signal if tokio is available.
-            // Assuming tokio is a dependency (it is).
-
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-
-            rt.block_on(async {
-                match tokio::signal::ctrl_c().await {
-                    Ok(_) => {
-                        info!("Received Ctrl+C, shutting down worker...");
-                        let _ = tx.send(());
-                    }
-                    Err(err) => {
-                        error!(error = %err, "Unable to listen for shutdown signal");
-                        // don't kill, just exit signal listener
-                    }
-                }
-            });
-        });
-
-        // Block until signal received
-        let _ = rx.recv();
+        // Block on the process interrupt signal, awaiting on the ambient Tokio
+        // runtime (Go's `worker.Run` blocks on `getKillSignal()`). Either way —
+        // signal delivered or the listener failing to install — fall through to
+        // a graceful stop.
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => info!("Received Ctrl+C, shutting down worker..."),
+            Err(err) => error!(error = %err, "Unable to listen for shutdown signal"),
+        }
 
         self.stop();
 

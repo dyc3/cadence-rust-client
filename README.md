@@ -73,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     
     // Create and start the worker
     let worker = CadenceWorker::new("my-domain", "my-task-list", options, registry);
-    worker.run()?;
+    worker.run().await?;
     
     Ok(())
 }
