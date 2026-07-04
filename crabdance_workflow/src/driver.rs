@@ -134,6 +134,10 @@ impl CommandRecord {
     }
 }
 
+/// A deferred resolution body: invoked exactly once when virtual time reaches the
+/// scheduled deadline, producing the operation's result at *delivery* time.
+pub type DeferredResolution = Box<dyn FnOnce() -> Result<Vec<u8>, DefaultWorkflowError> + Send>;
+
 /// How a [`CommandResolver`] resolves a single non-timer command.
 pub enum Resolution {
     /// The command resolves immediately to this result. `Ok(bytes)` unblocks the
@@ -145,6 +149,12 @@ pub enum Resolution {
     /// delayed completions (deadline order, not scheduling order). Backs the
     /// testsuite's `.after(duration)` mock configuration.
     DelayedDone(std::time::Duration, Result<Vec<u8>, DefaultWorkflowError>),
+    /// Like [`DelayedDone`](Resolution::DelayedDone), but the result is *computed*
+    /// only when virtual time reaches the deadline: the closure runs at delivery
+    /// time, after the mock clock has advanced past the delay. Backs mock `.runs`
+    /// closures under `.after(duration)` (Go runs the mock fn after the wait) and
+    /// delivery-time completion listeners.
+    DelayedFn(std::time::Duration, DeferredResolution),
     /// The command blocks indefinitely (e.g. awaiting a signal that never arrives in
     /// this run). The driver will report [`DriverOutcome::Blocked`] once no timer can
     /// make further progress.
@@ -266,6 +276,36 @@ impl InMemoryCommandSink {
     fn set_clock_nanos(&self, new_clock_nanos: i64) {
         self.inner.lock().unwrap().clock_nanos = new_clock_nanos;
     }
+
+    /// Schedule `compute` on the mock clock: it reuses the timer table, so the
+    /// driver's auto-fire loop delivers it at its virtual deadline, interleaved
+    /// with real timers in deadline order. The closure runs when the deadline
+    /// fires (delivery time), not when the command was submitted.
+    fn schedule_deferred(
+        &self,
+        delay: std::time::Duration,
+        compute: DeferredResolution,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>> {
+        let key = {
+            let mut inner = self.inner.lock().unwrap();
+            let key = inner.next_timer_key;
+            inner.next_timer_key += 1;
+            let deadline = inner.clock_nanos.saturating_add(delay.as_nanos() as i64);
+            inner.timers.insert(
+                key,
+                TimerEntry {
+                    deadline_nanos: deadline,
+                    fired: false,
+                },
+            );
+            key
+        };
+        Box::pin(DelayedResolutionFuture {
+            inner: self.inner.clone(),
+            key,
+            compute: Some(compute),
+        })
+    }
 }
 
 impl CommandSink for InMemoryCommandSink {
@@ -328,30 +368,12 @@ impl CommandSink for InMemoryCommandSink {
             }
             other => match self.resolver.resolve(&other) {
                 Resolution::Done(result) => Box::pin(async move { result }),
-                // Schedule the completion on the mock clock: it reuses the timer
-                // table, so the driver's auto-fire loop delivers it at its virtual
-                // deadline, interleaved with real timers in deadline order.
+                // A pre-computed result delivered at its virtual deadline.
                 Resolution::DelayedDone(delay, result) => {
-                    let key = {
-                        let mut inner = self.inner.lock().unwrap();
-                        let key = inner.next_timer_key;
-                        inner.next_timer_key += 1;
-                        let deadline = inner.clock_nanos.saturating_add(delay.as_nanos() as i64);
-                        inner.timers.insert(
-                            key,
-                            TimerEntry {
-                                deadline_nanos: deadline,
-                                fired: false,
-                            },
-                        );
-                        key
-                    };
-                    Box::pin(DelayedResolutionFuture {
-                        inner: self.inner.clone(),
-                        key,
-                        result: Some(result),
-                    })
+                    self.schedule_deferred(delay, Box::new(move || result))
                 }
+                // A result computed at its virtual deadline (delivery time).
+                Resolution::DelayedFn(delay, compute) => self.schedule_deferred(delay, compute),
                 Resolution::Blocked => Box::pin(std::future::pending()),
             },
         }
@@ -376,12 +398,14 @@ impl Future for InMemoryTimerFuture {
     }
 }
 
-/// Future returned for a [`Resolution::DelayedDone`]; resolves with the stored
-/// result once the driver fires its backing mock-clock deadline.
+/// Future returned for a [`Resolution::DelayedDone`] / [`Resolution::DelayedFn`];
+/// runs the deferred body and resolves with its result once the driver fires the
+/// backing mock-clock deadline — so the body executes at *delivery* time, after
+/// the clock has advanced.
 struct DelayedResolutionFuture {
     inner: Arc<Mutex<SinkInner>>,
     key: u64,
-    result: Option<Result<Vec<u8>, DefaultWorkflowError>>,
+    compute: Option<DeferredResolution>,
 }
 
 impl Future for DelayedResolutionFuture {
@@ -394,11 +418,11 @@ impl Future for DelayedResolutionFuture {
             matches!(inner.timers.get(&this.key), Some(timer) if timer.fired)
         };
         if fired {
-            Poll::Ready(
-                this.result
-                    .take()
-                    .expect("DelayedResolutionFuture polled after completion"),
-            )
+            let compute = this
+                .compute
+                .take()
+                .expect("DelayedResolutionFuture polled after completion");
+            Poll::Ready(compute())
         } else {
             Poll::Pending
         }
@@ -726,6 +750,56 @@ mod tests {
             observed,
             start_nanos + Duration::from_secs(30).as_nanos() as i64,
             "the delayed completion must advance the mock clock by its delay"
+        );
+    }
+
+    #[test]
+    fn delayed_fn_resolution_computes_at_delivery_time_not_schedule_time() {
+        // The DelayedFn body must run when the virtual deadline fires (delivery),
+        // not when the command is scheduled: a 2s timer that logs before the 5s
+        // delayed body proves the ordering.
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_resolver = log.clone();
+        let resolver: Arc<dyn CommandResolver> =
+            Arc::new(move |command: &WorkflowCommand| match command {
+                WorkflowCommand::ScheduleActivity(_) => {
+                    let log = log_resolver.clone();
+                    Resolution::DelayedFn(
+                        Duration::from_secs(5),
+                        Box::new(move || {
+                            log.lock().unwrap().push("computed");
+                            Ok(b"late".to_vec())
+                        }),
+                    )
+                }
+                _ => Resolution::Blocked,
+            });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+
+        let log_wf = log.clone();
+        let outcome = driver.run(async move {
+            let activity = ctx.execute_activity("slow", None, Default::default());
+            let timer = ctx.sleep(Duration::from_secs(2));
+            futures::pin_mut!(activity, timer);
+            let activity = match futures::future::select(timer, activity).await {
+                futures::future::Either::Left((_, activity)) => {
+                    log_wf.lock().unwrap().push("timer");
+                    activity
+                }
+                futures::future::Either::Right(_) => panic!("5s activity must not beat 2s timer"),
+            };
+            let result = activity.await?;
+            assert_eq!(result, b"late".to_vec());
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["timer", "computed"],
+            "the deferred body must run at delivery time (after the 2s timer), \
+             not when the activity was scheduled"
         );
     }
 
