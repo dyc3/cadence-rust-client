@@ -4,16 +4,20 @@
 //! activities synchronously in the workflow worker process without
 //! scheduling through the Cadence server.
 
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use futures::FutureExt;
+use tokio::sync::Semaphore;
+use tracing::{debug, error, info, warn};
+
+use crabdance_activity::ActivityContext;
+use crabdance_core::{DataConverter, JsonDataConverter, RetryPolicy};
+
 use crate::autoscaler::{RateLimiter, UNLIMITED_RPS};
 use crate::local_activity_queue::{LocalActivityQueue, LocalActivityTask};
 use crate::registry::{ActivityError, Registry};
-use crabdance_activity::ActivityContext;
-use crabdance_core::{DataConverter, JsonDataConverter, RetryPolicy};
-use futures::FutureExt;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
-use tokio::sync::Semaphore;
-use tracing::{debug, error, info, warn};
+use crate::shutdown::TaskTracker;
 
 /// Default ceiling on concurrently-executing local activities, matching the
 /// worker option default (`max_concurrent_local_activity_execution_size`).
@@ -26,6 +30,9 @@ struct ExecutionContext {
     registry: Arc<dyn Registry>,
     resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
     data_converter: Arc<dyn DataConverter>,
+    /// Worker-stop signal threaded into each local `ActivityContext` so a
+    /// long-running local activity can observe shutdown (Go's `WorkerStopChannel`).
+    worker_stop_channel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// Local activity executor
@@ -48,6 +55,9 @@ pub struct LocalActivityExecutor {
     concurrency: Arc<Semaphore>,
     /// Paces task dispatch to `worker_local_activities_per_second`.
     rate_limiter: Arc<RateLimiter>,
+    /// When set, spawned local-activity executions are registered here so worker
+    /// stop can drain them alongside the decision/activity executions (issue #59).
+    task_tracker: Option<TaskTracker>,
 }
 
 impl LocalActivityExecutor {
@@ -62,11 +72,30 @@ impl LocalActivityExecutor {
                 registry,
                 resources,
                 data_converter: Arc::new(JsonDataConverter),
+                worker_stop_channel: None,
             }),
             queue,
             concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_LOCAL_ACTIVITIES)),
             rate_limiter: Arc::new(RateLimiter::new(UNLIMITED_RPS)),
+            task_tracker: None,
         }
+    }
+
+    /// Register spawned local-activity executions on the shared [`TaskTracker`] so
+    /// worker stop drains them within `worker_stop_timeout` (issue #59). Without a
+    /// tracker set, executions are spawned detached (unchanged behaviour).
+    pub fn with_task_tracker(mut self, tracker: TaskTracker) -> Self {
+        self.task_tracker = Some(tracker);
+        self
+    }
+
+    /// Thread the worker-stop signal into every local `ActivityContext` this
+    /// executor builds, so a long-running local activity can observe shutdown.
+    pub fn with_worker_stop_channel(mut self, channel: tokio::sync::watch::Receiver<bool>) -> Self {
+        Arc::get_mut(&mut self.ctx)
+            .expect("worker stop channel must be set before the executor is shared")
+            .worker_stop_channel = Some(channel);
+        self
     }
 
     /// Inject the worker's configured payload converter, threaded into every
@@ -136,12 +165,20 @@ impl LocalActivityExecutor {
             // panic is isolated to its own attempt: `execute_once` wraps the
             // activity in `catch_unwind` (capturing its backtrace, issue #100), so a
             // panicking activity never takes down the executor or its peers.
-            tokio::spawn(async move {
+            let execution = async move {
                 // Result is sent directly to the workflow via task.result_sender.
                 let _ = ctx.execute_with_retry(task).await;
                 // Permit released here, freeing a concurrency slot.
                 drop(permit);
-            });
+            };
+            // Register on the shared tracker (if any) so worker stop can drain the
+            // in-flight local activity; otherwise spawn detached (issue #59).
+            match &self.task_tracker {
+                Some(tracker) => tracker.spawn(execution),
+                None => {
+                    tokio::spawn(execution);
+                }
+            }
         }
 
         info!("local activity executor loop ended");
@@ -269,7 +306,7 @@ impl ExecutionContext {
             })?;
 
         // Create activity context for local activity
-        let ctx = match &self.resources {
+        let mut ctx = match &self.resources {
             Some(resources) => ActivityContext::new_for_local_activity_with_resources(
                 task.workflow_info.clone(),
                 task.activity_type.clone(),
@@ -287,6 +324,12 @@ impl ExecutionContext {
             ),
         }
         .with_converter(self.data_converter.clone());
+
+        // Thread the worker-stop signal so a long-running local activity can
+        // observe shutdown (Go's `WorkerStopChannel`).
+        if let Some(channel) = &self.worker_stop_channel {
+            ctx.set_worker_stop_channel(channel.clone());
+        }
 
         info!(
             activity_type = %task.activity_type,

@@ -3,18 +3,22 @@
 //! This module provides the pollers that continuously poll for new tasks
 //! from the Cadence server and dispatch them for processing.
 
-use crate::autoscaler::{PollerAutoScaler, RateLimiter};
-use crate::handlers::activity::ActivityTaskHandler;
-use crate::handlers::decision::DecisionTaskHandler;
-use async_trait::async_trait;
-use crabdance_core::{CadenceError, TransportError};
-use crabdance_proto::workflow_service::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use async_trait::async_trait;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::interval;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
+
+use crabdance_core::{CadenceError, TransportError};
+use crabdance_proto::workflow_service::*;
+
+use crate::autoscaler::{PollerAutoScaler, RateLimiter};
+use crate::handlers::activity::ActivityTaskHandler;
+use crate::handlers::decision::DecisionTaskHandler;
+use crate::shutdown::TaskTracker;
 
 /// Task poller trait
 #[async_trait]
@@ -349,6 +353,14 @@ pub struct PollerManager {
     decision_scaler: Option<Arc<PollerAutoScaler>>,
     activity_scaler: Option<Arc<PollerAutoScaler>>,
     join_handles: Vec<JoinHandle<()>>,
+    /// Tracks in-flight task executions (spawned by the poll loops and, when
+    /// shared, the local-activity executor) so [`Self::stop`] can drain them.
+    task_tracker: TaskTracker,
+    /// Fired on stop so activities can observe shutdown (Go's `WorkerStopChannel`).
+    worker_stop_signal: Option<watch::Sender<bool>>,
+    /// Bounded drain window: how long [`Self::stop`] waits for in-flight
+    /// executions before aborting them (Go's `WorkerStopTimeout`).
+    worker_stop_timeout: Duration,
 }
 
 impl PollerManager {
@@ -363,7 +375,27 @@ impl PollerManager {
             decision_scaler: None,
             activity_scaler: None,
             join_handles: Vec::new(),
+            task_tracker: TaskTracker::new(),
+            worker_stop_signal: None,
+            worker_stop_timeout: Duration::ZERO,
         }
+    }
+
+    /// Share tracker used to drain in-flight executions on stop. Clone it into
+    /// other subsystems (e.g. the local-activity executor) so they drain together.
+    pub fn task_tracker(&self) -> TaskTracker {
+        self.task_tracker.clone()
+    }
+
+    /// Provide the worker-stop signal fired on [`Self::stop`], letting activities
+    /// observe shutdown through their context (Go's `WorkerStopChannel`).
+    pub fn set_worker_stop_signal(&mut self, signal: watch::Sender<bool>) {
+        self.worker_stop_signal = Some(signal);
+    }
+
+    /// Set the bounded drain window used on [`Self::stop`] (Go's `WorkerStopTimeout`).
+    pub fn set_worker_stop_timeout(&mut self, timeout: Duration) {
+        self.worker_stop_timeout = timeout;
     }
 
     /// Apply per-second poll rate limits (Go's `WorkerDecisionTasksPerSecond` /
@@ -424,6 +456,7 @@ impl PollerManager {
                 self.decision_concurrency.clone(),
                 Arc::clone(&self.decision_rate_limiter),
                 self.decision_scaler.clone(),
+                self.task_tracker.clone(),
                 "decision",
             );
             self.join_handles.push(handle);
@@ -436,6 +469,7 @@ impl PollerManager {
                 self.activity_concurrency.clone(),
                 Arc::clone(&self.activity_rate_limiter),
                 self.activity_scaler.clone(),
+                self.task_tracker.clone(),
                 "activity",
             );
             self.join_handles.push(handle);
@@ -455,12 +489,45 @@ impl PollerManager {
         }
     }
 
-    /// Stop all pollers
+    /// Gracefully stop the worker (issue #59).
+    ///
+    /// 1. **Signal shutdown** so activities observing the worker-stop channel can
+    ///    wind down early (Go's `WorkerStopChannel` closure).
+    /// 2. **Stop the pollers** (and scalers / local-activity dispatch loop) by
+    ///    aborting their handles. These only fetch and hand off work, so aborting
+    ///    them halts new task intake without disturbing executions already in
+    ///    flight — those are spawned onto the shared [`TaskTracker`], not these
+    ///    handles.
+    /// 3. **Drain** the in-flight executions, waiting up to `worker_stop_timeout`
+    ///    for them to finish (Go's `AwaitWaitGroup(shutdownWG, shutdownTimeout)`).
+    /// 4. **Abort** whatever is still running once the window elapses. (Go merely
+    ///    stops waiting; tokio lets us cancel the stragglers.)
     pub async fn stop(&mut self) {
+        // 1. Tell activities the worker is stopping.
+        if let Some(signal) = &self.worker_stop_signal {
+            let _ = signal.send(true);
+        }
+
+        // 2. Stop the pollers so no new tasks are fetched.
         for handle in &self.join_handles {
             handle.abort();
         }
         self.join_handles.clear();
+
+        // 3. Drain in-flight executions within the stop timeout, then 4. abort.
+        match tokio::time::timeout(self.worker_stop_timeout, self.task_tracker.wait_idle()).await {
+            Ok(()) => {
+                debug!("worker drained all in-flight tasks before the stop timeout");
+            }
+            Err(_) => {
+                warn!(
+                    timeout_ms = self.worker_stop_timeout.as_millis(),
+                    remaining = self.task_tracker.len(),
+                    "worker graceful shutdown timed out; aborting in-flight tasks"
+                );
+                self.task_tracker.abort_all();
+            }
+        }
     }
 }
 
@@ -503,14 +570,16 @@ impl Default for PollerManager {
 /// per-execution lock. (The sticky cache's per-entry mutex is not relied on for
 /// this; it only guards the cache map.)
 ///
-/// Spawned execution tasks are detached (like the local-activity executor,
-/// issue #55); on worker stop the poll-loop handle is aborted but in-flight
-/// executions run to completion. Full graceful drain is issue #59.
+/// Spawned execution tasks are registered on the shared [`TaskTracker`] rather
+/// than left fully detached: on worker stop the poll-loop handle is aborted (no
+/// new tasks are fetched) while the tracker lets in-flight executions be drained
+/// within `worker_stop_timeout` and then aborted (issue #59).
 fn spawn_poll_loop<P>(
     poller: Arc<P>,
     concurrency: ConcurrencyLimiter,
     rate_limiter: Arc<RateLimiter>,
     scaler: Option<Arc<PollerAutoScaler>>,
+    task_tracker: TaskTracker,
     kind: &'static str,
 ) -> JoinHandle<()>
 where
@@ -552,9 +621,10 @@ where
                     // spawned task, holding the execution slot for its whole
                     // lifetime and releasing it (slot drop) when it finishes. The
                     // poll loop is then free to fetch the next task as soon as
-                    // another slot is available.
+                    // another slot is available. The execution is registered on the
+                    // shared task tracker so worker stop can drain it (issue #59).
                     let poller = Arc::clone(&poller);
-                    tokio::spawn(async move {
+                    task_tracker.spawn(async move {
                         if let Err(e) = poller.process(task).await {
                             error!(kind, error = %e, "error processing task");
                         }
@@ -684,6 +754,7 @@ mod tests {
             concurrency.clone(),
             rate_limiter,
             None,
+            TaskTracker::new(),
             "activity",
         );
 
@@ -739,6 +810,7 @@ mod tests {
                 concurrency.clone(),
                 Arc::new(RateLimiter::new(UNLIMITED_RPS)),
                 None,
+                TaskTracker::new(),
                 "decision",
             ));
         }
@@ -780,6 +852,7 @@ mod tests {
             concurrency.clone(),
             Arc::new(RateLimiter::new(UNLIMITED_RPS)),
             None,
+            TaskTracker::new(),
             "activity",
         );
 
@@ -791,5 +864,78 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    // Graceful shutdown, drain-completes path (issue #59): an in-flight execution
+    // that finishes within `worker_stop_timeout` runs to completion, while
+    // `stop()` also fires the worker-stop signal and halts the (fake) poller.
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_drains_inflight_execution_within_timeout() {
+        use std::sync::atomic::AtomicBool;
+
+        let mut manager = PollerManager::new();
+        manager.set_worker_stop_timeout(Duration::from_secs(30));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        manager.set_worker_stop_signal(stop_tx);
+
+        // A never-ending "poller" that must be aborted by stop() (otherwise the
+        // test would hang below).
+        manager.add_join_handle(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }));
+
+        // An in-flight execution that finishes well within the 30s window.
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed);
+        manager.task_tracker().spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        manager.stop().await;
+
+        assert!(*stop_rx.borrow(), "stop must fire the worker-stop signal");
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "an execution that finishes within the timeout must run to completion"
+        );
+    }
+
+    // Graceful shutdown, drain-times-out path (issue #59): an execution that
+    // outlives `worker_stop_timeout` is aborted at the deadline and never
+    // completes; stop() returns promptly rather than waiting for the execution.
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_aborts_inflight_execution_after_timeout() {
+        use std::sync::atomic::AtomicBool;
+
+        let mut manager = PollerManager::new();
+        manager.set_worker_stop_timeout(Duration::from_secs(2));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        manager.set_worker_stop_signal(stop_tx);
+
+        // An execution that runs far longer than the 2s drain window.
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed);
+        manager.task_tracker().spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let start = tokio::time::Instant::now();
+        manager.stop().await;
+        let elapsed = start.elapsed();
+
+        assert!(*stop_rx.borrow(), "stop must fire the worker-stop signal");
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "work exceeding the drain window must be aborted, not completed"
+        );
+        // stop() waited only the drain window, not the full 3600s execution.
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(60),
+            "stop must return at the drain deadline (elapsed {elapsed:?})"
+        );
     }
 }

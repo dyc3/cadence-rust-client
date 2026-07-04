@@ -31,6 +31,10 @@ pub struct ActivityTaskHandler {
     /// Set on the session worker; handles the internal session creation/completion
     /// activities (token acquire/release).
     session_environment: Option<Arc<crate::session::SessionEnvironment>>,
+    /// Worker-stop signal threaded into every `ActivityContext` this handler builds
+    /// so activities can observe shutdown (Go's `WorkerStopChannel`). `false` while
+    /// running, flipped to `true` when the worker begins stopping.
+    worker_stop_channel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 struct ActivityRuntimeImpl {
@@ -112,7 +116,16 @@ impl ActivityTaskHandler {
             interceptors: InterceptorChain::default(),
             context_propagators: Vec::new(),
             session_environment: None,
+            worker_stop_channel: None,
         }
+    }
+
+    /// Thread the worker-stop signal into every `ActivityContext` built by this
+    /// handler, so activities can observe shutdown via `worker_stopping()` /
+    /// `is_worker_stopping()` (Go's `GetWorkerStopChannel`).
+    pub fn with_worker_stop_channel(mut self, channel: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.worker_stop_channel = Some(channel);
+        self
     }
 
     /// Attach the session environment so this handler serves the internal session
@@ -412,7 +425,7 @@ impl ActivityTaskHandler {
         };
 
         // Create activity context
-        let context = match &self.resources {
+        let mut context = match &self.resources {
             Some(resources) => crabdance_activity::ActivityContext::with_resources(
                 activity_info,
                 Some(runtime),
@@ -422,7 +435,11 @@ impl ActivityTaskHandler {
         }
         .with_converter(self.data_converter.clone());
 
-        // TODO: Pass worker stop channel to context if available
+        // Thread the worker-stop signal into the context so the activity can
+        // observe shutdown and wind down early (Go's `GetWorkerStopChannel`).
+        if let Some(channel) = &self.worker_stop_channel {
+            context.set_worker_stop_channel(channel.clone());
+        }
 
         // Start heartbeat if needed
         let heartbeat_timeout =
@@ -1052,6 +1069,77 @@ mod tests {
         assert!(
             matches!(disposition, ActivityDisposition::Canceled { .. }),
             "expected Canceled disposition, got {disposition:?}"
+        );
+    }
+
+    /// A long-running activity can observe the worker-stop signal through its
+    /// context (`worker_stopping()`), wind down early, and have its result reported
+    /// through the transport (issue #59). This is the Go `GetWorkerStopChannel`
+    /// parity: the activity parks until the worker begins stopping, then returns.
+    #[tokio::test]
+    async fn activity_observes_worker_stop_signal_and_reports_result() {
+        #[derive(Clone)]
+        struct WindDownActivity;
+
+        impl crate::registry::Activity for WindDownActivity {
+            fn execute(
+                &self,
+                ctx: &crabdance_activity::ActivityContext,
+                _input: Option<Vec<u8>>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<u8>, crate::registry::ActivityErrorDefault>,
+                        > + Send,
+                >,
+            > {
+                // The returned future is `'static`, so capture what we need from the
+                // borrowed context by cloning it.
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    // Block until the worker signals shutdown, then wind down early.
+                    ctx.worker_stopping().await;
+                    Ok(b"wound-down".to_vec())
+                })
+            }
+        }
+
+        let service = Arc::new(RecordingService::default());
+        let registry = crate::registry::WorkflowRegistry::new();
+        registry.register_activity("TestActivity", Box::new(WindDownActivity));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let handler = ActivityTaskHandler::new(
+            service.clone(),
+            Arc::new(registry),
+            "test-identity".to_string(),
+            None,
+        )
+        .with_worker_stop_channel(stop_rx);
+        let task = task_with_token(b"tok-winddown");
+
+        let handle = tokio::spawn(async move { handler.handle(task).await });
+
+        // The activity is parked on the stop signal: nothing reported yet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            service.recorded().is_none(),
+            "activity must wait for the worker-stop signal before finishing"
+        );
+
+        // Signal shutdown; the activity observes it via its context and completes.
+        stop_tx.send(true).expect("send worker-stop signal");
+
+        handle
+            .await
+            .expect("join activity task")
+            .expect("activity completes after observing shutdown");
+
+        assert_eq!(
+            service.recorded(),
+            Some(RecordedResponse::Completed {
+                result: Some(b"wound-down".to_vec())
+            }),
+            "the wound-down result must be reported through the transport"
         );
     }
 }
