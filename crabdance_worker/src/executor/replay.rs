@@ -1029,6 +1029,31 @@ impl ReplayEngine {
     pub fn get_change_versions(&self) -> HashMap<String, i32> {
         self.change_versions.clone()
     }
+
+    /// The event id of the most recent `DecisionTaskStarted` this engine has
+    /// folded — the Go client's `workflowExecutionContextImpl.previousStartedEventID`
+    /// (set from `task.GetStartedEventId()`).
+    ///
+    /// This is the boundary the *next* sticky decision task's incremental history
+    /// resumes after (Go validates `history.Events[0].GetEventId() ==
+    /// previousStartedEventID + 1` before trusting the cached state), so it is the
+    /// intentional value to stamp on a cached entry.
+    ///
+    /// It is deliberately **not** the id of the last event in the batch: a decision
+    /// task's history can carry events beyond its `DecisionTaskStarted` (e.g.
+    /// buffered signals folded ahead of the boundary), and advancing the cache past
+    /// the started event would make the next task's incremental append look stale.
+    /// Grounding the value in the folded `DecisionTaskStarted` boundaries reflects
+    /// what was actually processed rather than assuming `events.last()` is it.
+    ///
+    /// Returns `0` when no decision task has started yet (a first-poll engine),
+    /// matching Go's zero-initialized `previousStartedEventID`.
+    pub fn last_decision_started_event_id(&self) -> i64 {
+        self.decision_task_boundaries
+            .last()
+            .map(|(event_id, _timestamp)| *event_id)
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -1081,6 +1106,54 @@ mod tests {
         engine.replay_history(&[event]).unwrap();
 
         assert_eq!(engine.workflow_task_time_nanos, Some(1000005000));
+    }
+
+    #[test]
+    fn test_last_decision_started_event_id_is_zero_before_any_task() {
+        let engine = ReplayEngine::new();
+        assert_eq!(engine.last_decision_started_event_id(), 0);
+    }
+
+    #[test]
+    fn test_last_decision_started_event_id_tracks_latest_started_boundary() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                create_simple_event(1, EventType::WorkflowExecutionStarted),
+                create_simple_event(2, EventType::DecisionTaskScheduled),
+                create_simple_event(3, EventType::DecisionTaskStarted),
+                create_simple_event(4, EventType::DecisionTaskCompleted),
+                create_simple_event(5, EventType::DecisionTaskScheduled),
+                create_simple_event(6, EventType::DecisionTaskStarted),
+            ])
+            .unwrap();
+
+        assert_eq!(engine.last_decision_started_event_id(), 6);
+    }
+
+    /// A batch whose events extend past the last `DecisionTaskStarted` (e.g. a
+    /// buffered signal folded ahead of the boundary) must not advance the cached
+    /// boundary past the started event — otherwise the next sticky task's
+    /// incremental append would look stale. This is the case `events.last()` got
+    /// wrong.
+    #[test]
+    fn test_last_decision_started_event_id_ignores_events_past_started() {
+        let mut engine = ReplayEngine::new();
+        engine
+            .replay_history(&[
+                create_simple_event(1, EventType::WorkflowExecutionStarted),
+                create_simple_event(2, EventType::DecisionTaskScheduled),
+                create_simple_event(3, EventType::DecisionTaskStarted),
+                create_simple_event(4, EventType::WorkflowExecutionSignaled),
+            ])
+            .unwrap();
+
+        assert_eq!(engine.last_processed_event_id, 4);
+        assert_eq!(
+            engine.last_decision_started_event_id(),
+            3,
+            "boundary stays at the started event, not the trailing signal"
+        );
     }
 
     #[test]

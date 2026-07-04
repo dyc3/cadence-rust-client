@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use std::time::Duration;
 use tracing::debug;
 
@@ -33,6 +33,12 @@ type JoinWakersSlot = Arc<Mutex<Option<JoinWakers>>>;
 /// recorded at (`i64::MAX` for signals injected at runtime, e.g. by tests), so
 /// consuming a signal can advance the [`ReplayClock`].
 type SignalQueues = Arc<Mutex<HashMap<String, Vec<(i64, Vec<u8>)>>>>;
+/// Wakers parked by a blocked [`SignalChannel::recv`], keyed by signal name. A task
+/// that finds its queue empty parks its real waker here; [`WorkflowContext::add_signal`]
+/// drains and wakes the matching name when a signal is delivered, so a task blocked on
+/// `recv` mid-pump is re-polled within the same decision task rather than only on the
+/// next one. Shared between the context and every [`SignalChannel`] it hands out.
+type SignalWakers = Arc<Mutex<HashMap<String, Vec<Waker>>>>;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -188,6 +194,10 @@ pub struct WorkflowContext {
     command_sink: Arc<dyn CommandSink>,
     sequence: Arc<AtomicU64>,
     signals: SignalQueues,
+    // Wakers parked by blocked `SignalChannel::recv`s, keyed by signal name. Woken by
+    // `add_signal` so a task blocked on `recv` is re-polled when a signal is delivered
+    // mid-pump (not just on the next decision task).
+    signal_wakers: SignalWakers,
     query_handlers: Arc<Mutex<HashMap<String, QueryHandler>>>,
     cancelled: Arc<AtomicBool>,
     // Side effect result caches for replay
@@ -268,6 +278,7 @@ impl WorkflowContext {
             command_sink: sink,
             sequence: Arc::new(AtomicU64::new(0)),
             signals: Arc::new(Mutex::new(state.signals)),
+            signal_wakers: Arc::new(Mutex::new(HashMap::new())),
             query_handlers: Arc::new(Mutex::new(HashMap::new())),
             cancelled: Arc::new(AtomicBool::new(state.cancel_requested)),
             side_effect_results: Arc::new(Mutex::new(state.side_effect_results)),
@@ -435,6 +446,7 @@ impl WorkflowContext {
             activity_id,
             sink: self.command_sink.clone(),
             canceled: Arc::new(AtomicBool::new(false)),
+            waker: Arc::new(Mutex::new(None)),
         };
         CancellableActivity {
             future,
@@ -525,7 +537,12 @@ impl WorkflowContext {
 
     /// Get a signal channel for receiving signals
     pub fn get_signal_channel(&self, signal_name: &str) -> SignalChannel {
-        SignalChannel::new(signal_name, self.signals.clone(), self.clock.clone())
+        SignalChannel::new(
+            signal_name,
+            self.signals.clone(),
+            self.signal_wakers.clone(),
+            self.clock.clone(),
+        )
     }
 
     /// Deliver a signal to the workflow (used by the worker on signal events and by the
@@ -538,6 +555,15 @@ impl WorkflowContext {
             .entry(signal_name.to_string())
             .or_default()
             .push((i64::MAX, payload));
+        // Wake any `recv` parked on this signal name so a task blocked on it is
+        // re-polled within the current pump (see `SignalWakers`). This is load-bearing
+        // under the poll-on-wake dispatcher: without it, a signal delivered to an
+        // already-blocked task would not be observed until the next decision task.
+        if let Some(wakers) = self.signal_wakers.lock().unwrap().remove(signal_name) {
+            for waker in wakers {
+                waker.wake();
+            }
+        }
     }
 
     /// Signal an external workflow
@@ -1403,6 +1429,7 @@ impl WorkflowContext {
             timer_id,
             sink: self.command_sink.clone(),
             canceled: Arc::new(AtomicBool::new(false)),
+            waker: Arc::new(Mutex::new(None)),
         };
         CancellableTimer { future, handle }
     }
@@ -1762,14 +1789,21 @@ pub struct ContinueAsNewOptions {
 pub struct SignalChannel {
     signal_name: String,
     signals: SignalQueues,
+    wakers: SignalWakers,
     clock: Arc<ReplayClock>,
 }
 
 impl SignalChannel {
-    pub fn new(signal_name: &str, signals: SignalQueues, clock: Arc<ReplayClock>) -> Self {
+    pub fn new(
+        signal_name: &str,
+        signals: SignalQueues,
+        wakers: SignalWakers,
+        clock: Arc<ReplayClock>,
+    ) -> Self {
         Self {
             signal_name: signal_name.to_string(),
             signals,
+            wakers,
             clock,
         }
     }
@@ -1789,9 +1823,19 @@ impl SignalChannel {
     }
 
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        poll_fn(|_cx| match self.pop() {
+        poll_fn(|cx| match self.pop() {
             Some(payload) => Poll::Ready(Some(payload)),
-            None => Poll::Pending,
+            None => {
+                // Park the real waker keyed by signal name so `add_signal` re-polls this
+                // task when a matching signal is delivered mid-pump. Dedup by `will_wake`
+                // so repeated polls of the same parked task don't accumulate wakers.
+                let mut wakers = self.wakers.lock().unwrap();
+                let list = wakers.entry(self.signal_name.clone()).or_default();
+                if !list.iter().any(|w| w.will_wake(cx.waker())) {
+                    list.push(cx.waker().clone());
+                }
+                Poll::Pending
+            }
         })
         .await
     }
@@ -1842,6 +1886,11 @@ pub struct TimerCancelHandle {
     timer_id: String,
     sink: Arc<dyn CommandSink>,
     canceled: Arc<AtomicBool>,
+    /// The waker of the task awaiting the paired [`CancellableTimer`], parked while the
+    /// timer is pending. [`cancel`](Self::cancel) wakes it so a cross-task cancel re-polls
+    /// the awaiting task within the same pump (see the poll-on-wake dispatcher). Shared
+    /// with the future via `Clone`.
+    waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl TimerCancelHandle {
@@ -1874,6 +1923,11 @@ impl TimerCancelHandle {
             .submit_now(WorkflowCommand::CancelTimer(CancelTimerCommand {
                 timer_id: self.timer_id.clone(),
             }));
+        // Wake the task awaiting the timer so a cross-task cancel is observed within the
+        // current pump rather than only on the next decision task.
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
     }
 }
 
@@ -1927,6 +1981,8 @@ impl Future for CancellableTimer {
                 if self.handle.canceled.load(Ordering::SeqCst) {
                     Poll::Ready(Err(TimerCanceled))
                 } else {
+                    // Park our waker so a cross-task `cancel()` re-polls us this pump.
+                    *self.handle.waker.lock().unwrap() = Some(cx.waker().clone());
                     Poll::Pending
                 }
             }
@@ -1945,6 +2001,11 @@ pub struct ActivityCancelHandle {
     activity_id: String,
     sink: Arc<dyn CommandSink>,
     canceled: Arc<AtomicBool>,
+    /// The waker of the task awaiting the paired [`CancellableActivity`], parked while the
+    /// activity is in flight. [`cancel`](Self::cancel) wakes it so a cross-task cancel
+    /// re-polls the awaiting task within the same pump (see the poll-on-wake dispatcher).
+    /// Shared with the future via `Clone`.
+    waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl ActivityCancelHandle {
@@ -1979,6 +2040,13 @@ impl ActivityCancelHandle {
                 activity_id: self.activity_id.clone(),
             },
         ));
+        // Wake the task awaiting the activity so a cross-task cancel is observed within the
+        // current pump. (When `wait_for_cancellation` is set the future stays pending until
+        // the terminal event, so the re-poll harmlessly re-parks — the wake is still
+        // required for the immediate-cancel case.)
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
     }
 }
 
@@ -2028,6 +2096,8 @@ impl Future for CancellableActivity {
                 if !self.wait_for_cancellation && self.handle.canceled.load(Ordering::SeqCst) {
                     Poll::Ready(Err(WorkflowError::cancelled()))
                 } else {
+                    // Park our waker so a cross-task `cancel()` re-polls us this pump.
+                    *self.handle.waker.lock().unwrap() = Some(cx.waker().clone());
                     Poll::Pending
                 }
             }

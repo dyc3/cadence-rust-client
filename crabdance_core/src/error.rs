@@ -271,8 +271,16 @@ impl TerminatedError {
 }
 
 /// Generic workflow error
+///
+/// `Display` yields the bare error message, with no type prefix — matching Go's
+/// `GenericError.Error()`, which returns the raw error string (`internal/error.go`).
+/// This is load-bearing: this error is the box a plain failure message is wrapped
+/// in at the activity/workflow boundary, and its `Display` becomes the
+/// user-visible failure message and the raw wire details. A prefix here (e.g.
+/// `GenericError: message=`) would leak into those strings, stacking on every
+/// re-wrap. Use the `Debug` impl when you need the typed, labelled form.
 #[derive(Debug, Clone, Error)]
-#[error("GenericError: message={message}")]
+#[error("{message}")]
 pub struct GenericError {
     pub message: String,
 }
@@ -648,6 +656,23 @@ pub fn is_non_deterministic_error(err: &CadenceError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_generic_error_display_is_bare_message() {
+        // Go's `GenericError.Error()` returns the raw error string with no type
+        // prefix. Our `Display` must match, so a plain failure message boxed into
+        // a `GenericError` surfaces (and hits the wire) unprefixed (issue #129).
+        let err = GenericError::new("boom");
+        assert_eq!(err.to_string(), "boom");
+        // The transparent `CadenceError::Generic` wrapper delegates to it, so the
+        // bare message survives one layer of wrapping...
+        let cadence = CadenceError::Generic(err);
+        assert_eq!(cadence.to_string(), "boom");
+        // ...and re-boxing the display string (as the activity->workflow boundary
+        // does) does not stack a prefix.
+        let reboxed = GenericError::new(cadence.to_string());
+        assert_eq!(reboxed.to_string(), "boom");
+    }
 
     #[test]
     fn test_transport_server_error_promotes_to_cadence_server() {

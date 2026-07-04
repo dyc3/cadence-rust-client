@@ -5,10 +5,11 @@
 //! scheduling through the Cadence server.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use futures::FutureExt;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crabdance_activity::ActivityContext;
@@ -193,11 +194,19 @@ impl ExecutionContext {
     ) -> Result<Vec<u8>, ActivityError> {
         let mut attempt = task.attempt;
         let retry_policy = task.options.retry_policy.clone();
-        let deadline = task.scheduled_time + task.options.schedule_to_close_timeout;
+        // Anchor every deadline for this retry sequence on the tokio clock so the
+        // schedule-to-close check and the retry backoff `sleep`s share one clock
+        // domain (under `start_paused` tests both advance together; under a real
+        // runtime this matches wall time). `started` mirrors Go's execution-start
+        // anchor for the schedule-to-close deadline and the `expireTime` window.
+        // The task's wall-clock `scheduled_time` is kept only for the wire-visible
+        // `ActivityContext` (Go's `ScheduledTimestamp`) — never for timing here.
+        let started = Instant::now();
+        let deadline = started + task.options.schedule_to_close_timeout;
 
         loop {
             // Check timeout before attempting execution
-            if SystemTime::now() >= deadline {
+            if Instant::now() >= deadline {
                 warn!(
                     activity_type = %task.activity_type,
                     activity_id = %task.activity_id,
@@ -214,8 +223,8 @@ impl ExecutionContext {
                 return Err(error);
             }
 
-            // Execute the activity
-            let result = self.execute_once(&task, attempt).await;
+            // Execute the activity, bounded by the shared schedule-to-close deadline.
+            let result = self.execute_once(&task, attempt, deadline).await;
 
             match result {
                 Ok(output) => {
@@ -237,30 +246,25 @@ impl ExecutionContext {
                     // backoff before it, mirroring Go's `getRetryBackoffWithNowTime`
                     // (honors `maximum_attempts`, `expiration_interval`, and
                     // non-retryable error reasons).
-                    let now = SystemTime::now();
-                    let backoff = match get_retry_backoff(
-                        &err,
-                        &retry_policy,
-                        attempt,
-                        now,
-                        task.scheduled_time,
-                    ) {
-                        None => {
-                            error!(
-                                activity_type = %task.activity_type,
-                                activity_id = %task.activity_id,
-                                error = %err,
-                                "local activity failed permanently"
-                            );
-                            let _ = task.result_sender.send(LocalActivityResult {
-                                result: Err(err.clone()),
-                                attempt,
-                                backoff: None,
-                            });
-                            return Err(err);
-                        }
-                        Some(backoff) => backoff,
-                    };
+                    let now = Instant::now();
+                    let backoff =
+                        match get_retry_backoff(&err, &retry_policy, attempt, now, started) {
+                            None => {
+                                error!(
+                                    activity_type = %task.activity_type,
+                                    activity_id = %task.activity_id,
+                                    error = %err,
+                                    "local activity failed permanently"
+                                );
+                                let _ = task.result_sender.send(LocalActivityResult {
+                                    result: Err(err.clone()),
+                                    attempt,
+                                    backoff: None,
+                                });
+                                return Err(err);
+                            }
+                            Some(backoff) => backoff,
+                        };
 
                     warn!(
                         activity_type = %task.activity_type,
@@ -312,6 +316,7 @@ impl ExecutionContext {
         &self,
         task: &LocalActivityTask,
         attempt: i32,
+        deadline: Instant,
     ) -> Result<Vec<u8>, ActivityError> {
         // Get activity from registry
         let activity = self
@@ -357,13 +362,6 @@ impl ExecutionContext {
             "executing local activity"
         );
 
-        // Calculate remaining time until deadline
-        let deadline = task.scheduled_time + task.options.schedule_to_close_timeout;
-        let now = SystemTime::now();
-        let remaining = deadline
-            .duration_since(now)
-            .unwrap_or(Duration::from_secs(0));
-
         // Clone args before moving into spawn
         let args = task.args.clone();
         let ctx_ref = &ctx;
@@ -405,7 +403,10 @@ impl ExecutionContext {
         // schedule-to-close timeout, and aborting the tokio task is the equivalent —
         // the activity is halted at its next await point (issue #110).
         let abort_handle = handle.abort_handle();
-        match tokio::time::timeout(remaining, handle).await {
+        // Bound the attempt by the shared schedule-to-close deadline on the tokio
+        // clock (`timeout_at`), so a virtual-time test drives the timeout the same
+        // way real time does — no wall-clock `SystemTime` mixed in.
+        match tokio::time::timeout_at(deadline, handle).await {
             Ok(Ok(result)) => result,
             // A `JoinError` here is not a panic (those are caught above) but a task
             // abort/cancel; surface it as a panic error with no stack.
@@ -533,14 +534,19 @@ fn calculate_backoff(retry_policy: &Option<RetryPolicy>, attempt: i32) -> Durati
 /// - The maximum-attempts cap and the non-retryable variant/reason checks are
 ///   delegated to [`should_retry`].
 /// - When the policy sets an `expiration_interval`, the next backoff'd attempt
-///   must still start before `expireTime` (`scheduled_time + expiration_interval`);
+///   must still start before `expireTime` (`started + expiration_interval`);
 ///   otherwise no further attempt is made. This is Go's `expireTime` check.
+///
+/// `now` and `started` are both [`tokio::time::Instant`]s so this check shares a
+/// single clock domain with the retry backoff `sleep`s (Go anchors `expireTime`
+/// on the scheduled time; here `started` is the execution-start anchor, which for
+/// a promptly-dispatched local activity coincides with it).
 fn get_retry_backoff(
     error: &ActivityError,
     retry_policy: &Option<RetryPolicy>,
     attempt: i32,
-    now: SystemTime,
-    scheduled_time: SystemTime,
+    now: Instant,
+    started: Instant,
 ) -> Option<Duration> {
     let policy = retry_policy.as_ref()?;
 
@@ -562,7 +568,7 @@ fn get_retry_backoff(
     // `expiration_interval` is unset (zero) Go leaves `expireTime` zero and skips
     // this check entirely.
     if !policy.expiration_interval.is_zero() {
-        let expire_time = scheduled_time + policy.expiration_interval;
+        let expire_time = started + policy.expiration_interval;
         let next_schedule_time = now.checked_add(backoff);
         if next_schedule_time.is_none_or(|next| next > expire_time) {
             debug!(
@@ -1060,23 +1066,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_get_retry_backoff_none_policy_never_retries() {
+    // These pure-function tests exercise `get_retry_backoff` on the tokio clock
+    // (`tokio::time::Instant`), the same clock the retry backoff `sleep`s use.
+    // `start_paused` freezes the clock so `Instant` arithmetic is deterministic.
+
+    #[tokio::test(start_paused = true)]
+    async fn test_get_retry_backoff_none_policy_never_retries() {
         let err = ActivityError::retryable("boom");
-        let now = SystemTime::now();
+        let now = Instant::now();
         assert!(
             get_retry_backoff(&err, &None, 0, now, now).is_none(),
             "absent retry policy must not retry"
         );
     }
 
-    #[test]
-    fn test_get_retry_backoff_zero_max_and_zero_expiration_no_retry() {
+    #[tokio::test(start_paused = true)]
+    async fn test_get_retry_backoff_zero_max_and_zero_expiration_no_retry() {
         // Go: `MaximumAttempts == 0 && ExpirationInterval == 0` => no retry, even
         // for an otherwise-retryable error. (Previously this was treated as
         // "retry forever".)
         let err = ActivityError::retryable("boom");
-        let now = SystemTime::now();
+        let now = Instant::now();
         let policy = Some(retry_policy_with_expiration(0, Duration::from_secs(0)));
         assert!(
             get_retry_backoff(&err, &policy, 0, now, now).is_none(),
@@ -1084,12 +1094,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_retry_backoff_zero_max_with_expiration_retries_within_window() {
+    #[tokio::test(start_paused = true)]
+    async fn test_get_retry_backoff_zero_max_with_expiration_retries_within_window() {
         // maximum_attempts == 0 but a non-zero expiration window means "retry
         // until the window is exhausted".
         let err = ActivityError::retryable("boom");
-        let scheduled = SystemTime::now();
+        let scheduled = Instant::now();
         // 60s window, first backoff is 10s starting now == scheduled -> fits.
         let policy = Some(retry_policy_with_expiration(0, Duration::from_secs(60)));
         let backoff = get_retry_backoff(&err, &policy, 0, scheduled, scheduled)
@@ -1097,12 +1107,12 @@ mod tests {
         assert_eq!(backoff, Duration::from_secs(10));
     }
 
-    #[test]
-    fn test_get_retry_backoff_stops_when_expiration_exhausted() {
-        // The next attempt's backoff pushes it past `scheduled + expiration`, so
+    #[tokio::test(start_paused = true)]
+    async fn test_get_retry_backoff_stops_when_expiration_exhausted() {
+        // The next attempt's backoff pushes it past `started + expiration`, so
         // Go's expireTime check stops the retry.
         let err = ActivityError::retryable("boom");
-        let scheduled = SystemTime::now();
+        let scheduled = Instant::now();
         // 5s window; first backoff is 10s -> now(=scheduled) + 10s > scheduled + 5s.
         let policy = Some(retry_policy_with_expiration(0, Duration::from_secs(5)));
         assert!(
@@ -1111,11 +1121,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_retry_backoff_expiration_measured_from_scheduled_time() {
+    #[tokio::test(start_paused = true)]
+    async fn test_get_retry_backoff_expiration_measured_from_scheduled_time() {
         // With time already elapsed since scheduling, less of the window remains.
         let err = ActivityError::retryable("boom");
-        let scheduled = SystemTime::now();
+        let scheduled = Instant::now();
         // 30s window, but 25s already elapsed -> only 5s left, 10s backoff won't fit.
         let now = scheduled + Duration::from_secs(25);
         let policy = Some(retry_policy_with_expiration(0, Duration::from_secs(30)));
@@ -1125,12 +1135,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_retry_backoff_max_attempts_without_expiration_still_retries() {
+    #[tokio::test(start_paused = true)]
+    async fn test_get_retry_backoff_max_attempts_without_expiration_still_retries() {
         // Regression: a bounded maximum_attempts with no expiration keeps retrying
         // until the attempt cap is reached.
         let err = ActivityError::retryable("boom");
-        let now = SystemTime::now();
+        let now = Instant::now();
         let policy = Some(retry_policy_with_expiration(5, Duration::from_secs(0)));
         assert!(
             get_retry_backoff(&err, &policy, 0, now, now).is_some(),
@@ -1143,12 +1153,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_retry_backoff_non_retryable_reason_stops() {
+    #[tokio::test(start_paused = true)]
+    async fn test_get_retry_backoff_non_retryable_reason_stops() {
         // A custom error whose reason is listed as non-retryable is not retried,
         // even with an open expiration window.
         let err = ActivityError::custom_with_details("BizFailure", Vec::new());
-        let now = SystemTime::now();
+        let now = Instant::now();
         let mut policy = retry_policy_with_expiration(0, Duration::from_secs(60));
         policy.non_retryable_error_types = vec!["BizFailure".to_string()];
         assert!(
@@ -1523,6 +1533,92 @@ mod tests {
             attempts.load(Ordering::SeqCst),
             1,
             "panic with no retry policy runs exactly once"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_schedule_to_close_deadline_expires_on_virtual_clock() {
+        // Regression for issue #111: the schedule-to-close deadline must live on the
+        // tokio clock so a purely virtual-time test can drive it. An always-failing
+        // retryable activity whose growing backoff would push the next attempt past
+        // the schedule-to-close deadline must surface a schedule-to-close timeout,
+        // carrying the still-pending backoff for the marker — and it must do so by
+        // *advancing virtual time via the backoff `sleep`s alone* (the activity
+        // itself returns instantly), which only works if the deadline and the
+        // backoff share the tokio clock domain.
+        //
+        // Timeline (virtual, frozen except for backoff sleeps):
+        //   started=0s, deadline=5s
+        //   attempt 0 fails instantly -> backoff 2s (0+2 < 5) -> sleep -> now=2s
+        //   attempt 1 fails instantly -> backoff 4s (2+4 = 6 >= 5) -> timeout
+        const SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(5);
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        let attempts = Arc::new(AtomicI32::new(0));
+        registry.register_activity(
+            "AlwaysRetry",
+            Box::new(CountingRetryableActivity {
+                attempts: attempts.clone(),
+            }),
+        );
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = LocalActivityTask {
+            activity_id: "sched-to-close".to_string(),
+            activity_type: "AlwaysRetry".to_string(),
+            args: None,
+            options: LocalActivityOptions {
+                schedule_to_close_timeout: SCHEDULE_TO_CLOSE,
+                retry_policy: Some(RetryPolicy {
+                    initial_interval: Duration::from_secs(2),
+                    backoff_coefficient: 2.0,
+                    maximum_interval: Duration::from_secs(100),
+                    // Bounded only by the schedule-to-close deadline, not a count
+                    // cap or an expiration window.
+                    maximum_attempts: 100,
+                    non_retryable_error_types: vec![],
+                    expiration_interval: Duration::from_secs(0),
+                }),
+            },
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            result_sender: result_tx,
+        };
+        queue.send(task).expect("send task");
+
+        let start = Instant::now();
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        let outcome = result_rx.await.expect("receive result");
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(outcome.result, Err(ActivityError::Timeout(_))),
+            "growing backoff past the schedule-to-close deadline must surface a timeout, got {:?}",
+            outcome.result
+        );
+        assert_eq!(
+            outcome.backoff,
+            Some(Duration::from_secs(4)),
+            "the outstanding backoff must be carried back for the marker"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "two attempts run before the backoff would overrun the deadline"
+        );
+        // The deadline was reached purely by advancing virtual time through the
+        // first backoff sleep (2s), never wall-clock time.
+        assert!(
+            (Duration::from_secs(2)..Duration::from_secs(3)).contains(&elapsed),
+            "deadline must be driven by the virtual clock (elapsed {elapsed:?})"
         );
 
         handle.abort();

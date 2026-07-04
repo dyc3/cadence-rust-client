@@ -236,6 +236,7 @@ mod tests {
             execution: Arc::new(Mutex::new(WorkflowExecution {
                 engine: Arc::new(Mutex::new(ReplayEngine::new())),
                 workflow_info: info,
+                args: None,
             })),
             last_event_id: 0,
         }

@@ -187,6 +187,13 @@ impl WorkflowReplayer {
         };
 
         match executor.execute_decision_task(task).await {
+            // The executor's own replay pass already verified every decision of
+            // the *replayed* (intermediate) decision tasks against recorded
+            // history using the engine's claim-based matcher (pre-initiated state
+            // machines absorb replayed decisions; a divergence surfaces as a
+            // `NonDeterministic` error). Preserve that verdict as-is rather than
+            // burying it under `ExecutionFailed`.
+            Err(CadenceError::NonDeterministic(e)) => report(Err(ReplayError::NonDeterministic(e))),
             Err(e) => report(Err(ReplayError::ExecutionFailed(e))),
             Ok((decisions, _, _)) => {
                 let ctx = ReplayContext {
@@ -196,7 +203,19 @@ impl WorkflowReplayer {
                     task_list: self.task_list.clone(),
                     domain_name: self.domain.clone(),
                 };
-                match match_replay_with_history(&decisions, &history, &ctx) {
+                // `decisions` are the pending decisions of the FINAL decision
+                // task only: the executor pre-claims (and suppresses) the
+                // decisions of every earlier task from their recorded scheduling
+                // events, so they never re-surface here. Matching them against
+                // the whole event stream would therefore compare, say, a lone
+                // `CompleteWorkflowExecution` against every `ActivityTaskScheduled`
+                // / `TimerStarted` / `MarkerRecorded` in history and spuriously
+                // report nondeterminism (#128). The events these final decisions
+                // must reproduce are exactly the decision-relevant events recorded
+                // AFTER the last `DecisionTaskStarted` (the final task's own
+                // output); earlier decisions were already verified by the engine.
+                let final_task_events = events_after_last_decision_started(&history);
+                match match_replay_with_history(&decisions, final_task_events, &ctx) {
                     Ok(()) => report(Ok(())),
                     Err(e) => report(Err(ReplayError::NonDeterministic(e))),
                 }
@@ -418,15 +437,39 @@ fn last_decision_started_event_id(events: &[HistoryEvent]) -> i64 {
         .unwrap_or(0)
 }
 
+/// The tail of `events` after the last `DecisionTaskStarted` — the events the
+/// final decision task produced. These are the only events the executor's
+/// returned (final-task) decisions are responsible for reproducing; everything
+/// earlier was pre-claimed and verified by the engine's replay pass. History is
+/// in ascending `eventId` order, so the last `DecisionTaskStarted` by position
+/// is also the last by id. With no `DecisionTaskStarted` at all, the whole slice
+/// is returned (there is no boundary to trim to).
+fn events_after_last_decision_started(events: &[HistoryEvent]) -> &[HistoryEvent] {
+    match events
+        .iter()
+        .rposition(|e| e.event_type == EventType::DecisionTaskStarted)
+    {
+        Some(idx) => &events[idx + 1..],
+        None => events,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
     use std::pin::Pin;
 
+    use std::time::Duration;
+
     use crabdance_proto::shared::{
-        DecisionTaskScheduledEventAttributes, DecisionTaskStartedEventAttributes, TaskList,
-        TaskListKind, WorkflowExecutionStartedEventAttributes,
+        ActivityTaskCompletedEventAttributes, ActivityTaskScheduledEventAttributes, ActivityType,
+        DecisionTaskCompletedEventAttributes, DecisionTaskScheduledEventAttributes,
+        DecisionTaskStartedEventAttributes, MarkerRecordedEventAttributes, TaskList, TaskListKind,
+        TimerFiredEventAttributes, TimerStartedEventAttributes,
+        WorkflowExecutionCompletedEventAttributes, WorkflowExecutionStartedEventAttributes,
     };
+
+    use crabdance_core::ActivityOptions;
 
     use crate::registry::{Workflow, WorkflowRegistry};
 
@@ -543,6 +586,317 @@ mod tests {
         let registry = Arc::new(WorkflowRegistry::new());
         registry.register_workflow(workflow_type, Box::new(NoopWorkflow));
         WorkflowReplayer::new(registry)
+    }
+
+    fn event(event_id: i64, event_type: EventType, attributes: EventAttributes) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type,
+            attributes: Some(attributes),
+            timestamp: event_id * 1_000_000,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    fn decision_scheduled(event_id: i64) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::DecisionTaskScheduled,
+            EventAttributes::DecisionTaskScheduledEventAttributes(Box::new(
+                DecisionTaskScheduledEventAttributes {
+                    task_list: Some(TaskList {
+                        name: "test-list".to_string(),
+                        kind: TaskListKind::Normal,
+                    }),
+                    start_to_close_timeout_seconds: 10,
+                    attempt: 0,
+                },
+            )),
+        )
+    }
+
+    fn decision_started(event_id: i64, scheduled_event_id: i64) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::DecisionTaskStarted,
+            EventAttributes::DecisionTaskStartedEventAttributes(Box::new(
+                DecisionTaskStartedEventAttributes {
+                    scheduled_event_id,
+                    identity: "worker".to_string(),
+                    request_id: "req".to_string(),
+                },
+            )),
+        )
+    }
+
+    fn decision_completed(
+        event_id: i64,
+        scheduled_event_id: i64,
+        started_event_id: i64,
+    ) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::DecisionTaskCompleted,
+            EventAttributes::DecisionTaskCompletedEventAttributes(Box::new(
+                DecisionTaskCompletedEventAttributes {
+                    scheduled_event_id,
+                    started_event_id,
+                    identity: "worker".to_string(),
+                    binary_checksum: String::new(),
+                },
+            )),
+        )
+    }
+
+    fn activity_scheduled(
+        event_id: i64,
+        activity_id: &str,
+        activity_type: &str,
+        decision_task_completed_event_id: i64,
+    ) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::ActivityTaskScheduled,
+            EventAttributes::ActivityTaskScheduledEventAttributes(Box::new(
+                ActivityTaskScheduledEventAttributes {
+                    activity_id: activity_id.to_string(),
+                    activity_type: Some(ActivityType {
+                        name: activity_type.to_string(),
+                    }),
+                    task_list: None,
+                    input: None,
+                    schedule_to_close_timeout_seconds: None,
+                    schedule_to_start_timeout_seconds: None,
+                    start_to_close_timeout_seconds: None,
+                    heartbeat_timeout_seconds: None,
+                    retry_policy: None,
+                    decision_task_completed_event_id,
+                },
+            )),
+        )
+    }
+
+    fn activity_completed(event_id: i64, scheduled_event_id: i64, result: Vec<u8>) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::ActivityTaskCompleted,
+            EventAttributes::ActivityTaskCompletedEventAttributes(Box::new(
+                ActivityTaskCompletedEventAttributes {
+                    result: Some(result),
+                    scheduled_event_id,
+                    started_event_id: scheduled_event_id,
+                    identity: "worker".to_string(),
+                },
+            )),
+        )
+    }
+
+    fn timer_started(
+        event_id: i64,
+        timer_id: &str,
+        decision_task_completed_event_id: i64,
+    ) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::TimerStarted,
+            EventAttributes::TimerStartedEventAttributes(Box::new(TimerStartedEventAttributes {
+                timer_id: timer_id.to_string(),
+                start_to_fire_timeout_seconds: 1,
+                decision_task_completed_event_id,
+            })),
+        )
+    }
+
+    fn timer_fired(event_id: i64, timer_id: &str, started_event_id: i64) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::TimerFired,
+            EventAttributes::TimerFiredEventAttributes(Box::new(TimerFiredEventAttributes {
+                timer_id: timer_id.to_string(),
+                started_event_id,
+            })),
+        )
+    }
+
+    fn version_marker(event_id: i64, decision_task_completed_event_id: i64) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::MarkerRecorded,
+            EventAttributes::MarkerRecordedEventAttributes(Box::new(
+                MarkerRecordedEventAttributes {
+                    marker_name: "Version".to_string(),
+                    details: None,
+                    decision_task_completed_event_id,
+                    header: None,
+                },
+            )),
+        )
+    }
+
+    fn workflow_completed(
+        event_id: i64,
+        result: Vec<u8>,
+        decision_task_completed_event_id: i64,
+    ) -> HistoryEvent {
+        event(
+            event_id,
+            EventType::WorkflowExecutionCompleted,
+            EventAttributes::WorkflowExecutionCompletedEventAttributes(Box::new(
+                WorkflowExecutionCompletedEventAttributes {
+                    result: Some(result),
+                    decision_task_completed_event_id,
+                },
+            )),
+        )
+    }
+
+    /// A three-decision-task history: task 1 records a Version marker and
+    /// schedules activity `0`, task 2 starts timer `1` after the activity
+    /// completes, and task 3 completes the workflow once the timer fires. This is
+    /// the shape that previously tripped the false positive (#128): every
+    /// intermediate task emits an activity/timer/marker decision, none of which
+    /// re-surface in the final task's pending decisions.
+    fn activity_timer_marker_history(activity_type: &str) -> Vec<HistoryEvent> {
+        vec![
+            started_event("ActivityTimerWorkflow"),
+            decision_scheduled(2),
+            decision_started(3, 2),
+            decision_completed(4, 2, 3),
+            version_marker(5, 4),
+            activity_scheduled(6, "0", activity_type, 4),
+            activity_completed(7, 6, vec![9, 9]),
+            decision_scheduled(8),
+            decision_started(9, 8),
+            decision_completed(10, 8, 9),
+            timer_started(11, "1", 10),
+            timer_fired(12, "1", 11),
+            decision_scheduled(13),
+            decision_started(14, 13),
+            decision_completed(15, 13, 14),
+            workflow_completed(16, vec![9, 9], 15),
+        ]
+    }
+
+    /// Schedules activity `DoThing`, sleeps on a timer, then returns the
+    /// activity's result — reproducing [`activity_timer_marker_history`] when
+    /// replayed against a matching history.
+    #[derive(Clone)]
+    struct ActivityTimerWorkflow;
+    impl Workflow for ActivityTimerWorkflow {
+        fn execute(
+            &self,
+            ctx: crabdance_workflow::context::WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let result = ctx
+                    .execute_activity("DoThing", None, ActivityOptions::default())
+                    .await?;
+                ctx.sleep(Duration::from_secs(1)).await;
+                Ok(result)
+            })
+        }
+    }
+
+    fn activity_timer_replayer() -> WorkflowReplayer {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("ActivityTimerWorkflow", Box::new(ActivityTimerWorkflow));
+        WorkflowReplayer::new(registry)
+    }
+
+    #[tokio::test]
+    async fn multi_task_activity_timer_marker_history_replays_clean() {
+        // A deterministic multi-decision-task history whose intermediate tasks
+        // scheduled an activity, a timer, and a version marker must NOT be
+        // reported as non-deterministic (#128). The final task's only decision is
+        // CompleteWorkflowExecution, which is matched against the events after the
+        // last DecisionTaskStarted rather than the whole event stream.
+        let replayer = activity_timer_replayer();
+        let report = replayer
+            .replay_history("wf", "run", activity_timer_marker_history("DoThing"))
+            .await;
+        assert!(report.is_deterministic(), "outcome: {:?}", report.outcome);
+    }
+
+    #[tokio::test]
+    async fn intermediate_task_activity_divergence_is_reported() {
+        // The recorded history scheduled a *different* activity type under the
+        // same deterministic id than the current code produces. The divergence is
+        // in an intermediate (replayed) task, so the executor's own claim-based
+        // replay pass catches the attribute mismatch and surfaces it as a
+        // non-determinism verdict naming the recorded activity.
+        let replayer = activity_timer_replayer();
+        let report = replayer
+            .replay_history("wf", "run", activity_timer_marker_history("SomethingElse"))
+            .await;
+        let err = report
+            .outcome
+            .as_ref()
+            .expect_err("a changed activity type must be caught as non-determinism");
+        let details = match err {
+            ReplayError::NonDeterministic(inner) => inner,
+            other => panic!("expected NonDeterministic, got {other:?}"),
+        };
+        let history_event_text = details
+            .history_event_text
+            .as_deref()
+            .expect("mismatch names the history event");
+        assert!(
+            history_event_text.contains("SomethingElse"),
+            "error should name the recorded activity type, got: {history_event_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_task_completion_divergence_is_reported() {
+        // Same recorded history, but the registered code now *fails* after the
+        // timer instead of completing. The divergence is in the FINAL task, so it
+        // is caught positionally against the events after the last
+        // DecisionTaskStarted.
+        #[derive(Clone)]
+        struct FailingAfterTimerWorkflow;
+        impl Workflow for FailingAfterTimerWorkflow {
+            fn execute(
+                &self,
+                ctx: crabdance_workflow::context::WorkflowContext,
+                _input: Option<Vec<u8>>,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+            {
+                Box::pin(async move {
+                    let _ = ctx
+                        .execute_activity("DoThing", None, ActivityOptions::default())
+                        .await?;
+                    ctx.sleep(Duration::from_secs(1)).await;
+                    Err(crate::registry::WorkflowError::message("divergent failure"))
+                })
+            }
+        }
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("ActivityTimerWorkflow", Box::new(FailingAfterTimerWorkflow));
+        let replayer = WorkflowReplayer::new(registry);
+
+        let report = replayer
+            .replay_history("wf", "run", activity_timer_marker_history("DoThing"))
+            .await;
+        let err = report
+            .outcome
+            .as_ref()
+            .expect_err("failing code must diverge from the completed history");
+        let details = match err {
+            ReplayError::NonDeterministic(inner) => inner,
+            other => panic!("expected NonDeterministic, got {other:?}"),
+        };
+        let decision_text = details
+            .decision_text
+            .as_deref()
+            .expect("mismatch names the emitted decision");
+        assert!(
+            decision_text.contains("FailWorkflowExecution"),
+            "error should name the divergent decision, got: {decision_text}"
+        );
     }
 
     /// Records the domain from `workflow_info()` into a shared slot so a test can

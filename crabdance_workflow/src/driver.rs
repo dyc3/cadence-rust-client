@@ -1371,4 +1371,166 @@ mod tests {
         let encoded = converter.encoded.lock().unwrap();
         assert!(encoded.iter().any(|e| *e == go_framed(&42u64)));
     }
+
+    // ---------------------------------------------------------------------------------
+    // Issue #131: wake-wiring under the poll-on-wake dispatcher.
+    //
+    // These tests drive a *single* `execute_until_all_blocked` directly against the
+    // dispatcher, deliberately bypassing `WorkflowDriver::run`'s per-iteration
+    // `rearm_all()`. That isolates the intra-pump wake path: a blocked task can only be
+    // re-polled within one pump if the primitive that unblocks it woke its real waker.
+    // Before the fix these pumps would settle with the awaiting task still blocked, so
+    // `all_done` would be `false` and the observed value would be missing.
+    // ---------------------------------------------------------------------------------
+
+    /// Run `root` through exactly one dispatcher pump (no `rearm_all`) and report whether
+    /// every task completed. Used to prove that an intra-pump wake actually re-polls the
+    /// awaiting task within the same decision task.
+    fn run_single_pump<F>(driver: &WorkflowDriver, root: F) -> bool
+    where
+        F: Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static,
+    {
+        let mut dispatcher = driver.dispatcher.lock().unwrap();
+        dispatcher.spawn_task(WorkflowTask::new(0, "root".to_string(), root));
+        dispatcher
+            .execute_until_all_blocked()
+            .expect("dispatcher should not already be executing")
+    }
+
+    #[test]
+    fn signal_delivered_mid_pump_wakes_blocked_recv_within_one_pump() {
+        // Task A blocks on `signal.recv()` (parks its waker); task B delivers the signal
+        // via `add_signal` in the same pump. A can only observe the payload this pump if
+        // `add_signal` woke A's parked waker.
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let observed_root = observed.clone();
+
+        let root = async move {
+            let mut signal = ctx.get_signal_channel("go");
+            let ctx_deliver = ctx.clone();
+
+            let obs = observed_root.clone();
+            // Task A (id 1): block on recv, then record what it received.
+            let a = ctx.spawn(async move {
+                *obs.lock().unwrap() = signal.recv().await;
+            });
+
+            // Task B (id 2): deliver the signal mid-pump.
+            ctx.spawn(async move {
+                ctx_deliver.add_signal("go", vec![7, 7, 7]);
+            });
+
+            // Await A so its completion is observable within this single pump.
+            a.join().await.ok();
+            Ok(Vec::new())
+        };
+
+        let all_done = run_single_pump(&driver, root);
+        assert!(
+            all_done,
+            "a signal delivered mid-pump must wake the blocked recv and complete all \
+             tasks within one pump"
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(vec![7, 7, 7]),
+            "the blocked recv must observe the mid-pump signal payload"
+        );
+    }
+
+    #[test]
+    fn cross_task_timer_cancel_wakes_awaiting_task_within_one_pump() {
+        // Task A awaits a cancellable timer (parks); task B cancels it in the same pump.
+        // A can only resolve as cancelled this pump if `cancel()` woke A's parked waker.
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_root = observed.clone();
+
+        let root = async move {
+            let timer = ctx.new_timer(Duration::from_secs(30));
+            let handle = timer.cancel_handle();
+
+            let obs = observed_root.clone();
+            // Task A (id 1): await the timer, recording whether it resolved as cancelled.
+            let a = ctx.spawn(async move {
+                *obs.lock().unwrap() = Some(timer.await.is_err());
+            });
+
+            // Task B (id 2): cancel A's timer mid-pump.
+            ctx.spawn(async move {
+                handle.cancel();
+            });
+
+            a.join().await.ok();
+            Ok(Vec::new())
+        };
+
+        let all_done = run_single_pump(&driver, root);
+        assert!(
+            all_done,
+            "a cross-task timer cancel must wake the awaiting task and complete all \
+             tasks within one pump"
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
+            "the awaiting task must observe the timer as cancelled"
+        );
+    }
+
+    #[test]
+    fn cross_task_activity_cancel_wakes_awaiting_task_within_one_pump() {
+        // Task A awaits a cancellable activity (`wait_for_cancellation: false`, parks);
+        // task B cancels it in the same pump. A can only resolve as cancelled this pump
+        // if `cancel()` woke A's parked waker.
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_root = observed.clone();
+
+        let root = async move {
+            let activity = ctx.execute_activity_cancellable(
+                "slow",
+                None,
+                crabdance_core::ActivityOptions {
+                    wait_for_cancellation: false,
+                    ..Default::default()
+                },
+            );
+            let handle = activity.cancel_handle();
+
+            let obs = observed_root.clone();
+            // Task A (id 1): await the activity, recording whether it resolved cancelled.
+            let a = ctx.spawn(async move {
+                *obs.lock().unwrap() =
+                    Some(matches!(activity.await, Err(ref e) if e.is_cancelled()));
+            });
+
+            // Task B (id 2): cancel A's activity mid-pump.
+            ctx.spawn(async move {
+                handle.cancel();
+            });
+
+            a.join().await.ok();
+            Ok(Vec::new())
+        };
+
+        let all_done = run_single_pump(&driver, root);
+        assert!(
+            all_done,
+            "a cross-task activity cancel must wake the awaiting task and complete all \
+             tasks within one pump"
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
+            "the awaiting task must observe the activity as cancelled"
+        );
+    }
 }

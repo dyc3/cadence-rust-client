@@ -24,12 +24,22 @@ use serde::Deserialize;
 use crabdance_proto::shared::{
     ActivityTaskCompletedEventAttributes, ActivityTaskFailedEventAttributes,
     ActivityTaskScheduledEventAttributes, ActivityTaskStartedEventAttributes, ActivityType,
-    DecisionTaskCompletedEventAttributes, DecisionTaskScheduledEventAttributes,
-    DecisionTaskStartedEventAttributes, EventAttributes, EventType, Header, HistoryEvent,
-    MarkerRecordedEventAttributes, TaskList, TaskListKind, TimerFiredEventAttributes,
-    TimerStartedEventAttributes, WorkflowExecutionCompletedEventAttributes,
-    WorkflowExecutionContinuedAsNewEventAttributes, WorkflowExecutionFailedEventAttributes,
-    WorkflowExecutionSignaledEventAttributes, WorkflowExecutionStartedEventAttributes,
+    ChildWorkflowExecutionCanceledEventAttributes, ChildWorkflowExecutionCompletedEventAttributes,
+    ChildWorkflowExecutionFailedEventAttributes, ChildWorkflowExecutionStartedEventAttributes,
+    ChildWorkflowExecutionTerminatedEventAttributes, ChildWorkflowExecutionTimedOutEventAttributes,
+    ContinueAsNewInitiator, DecisionTaskCompletedEventAttributes,
+    DecisionTaskScheduledEventAttributes, DecisionTaskStartedEventAttributes, EventAttributes,
+    EventType, ExternalWorkflowExecutionCancelRequestedEventAttributes,
+    ExternalWorkflowExecutionSignaledEventAttributes, Header, HistoryEvent,
+    MarkerRecordedEventAttributes, Memo,
+    RequestCancelExternalWorkflowExecutionInitiatedEventAttributes, RetryPolicy, SearchAttributes,
+    SignalExternalWorkflowExecutionInitiatedEventAttributes,
+    StartChildWorkflowExecutionInitiatedEventAttributes, TaskList, TaskListKind, TimeoutType,
+    TimerFiredEventAttributes, TimerStartedEventAttributes, WorkflowExecution,
+    WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
+    WorkflowExecutionCompletedEventAttributes, WorkflowExecutionContinuedAsNewEventAttributes,
+    WorkflowExecutionFailedEventAttributes, WorkflowExecutionSignaledEventAttributes,
+    WorkflowExecutionStartedEventAttributes, WorkflowExecutionTerminatedEventAttributes,
     WorkflowType,
 };
 
@@ -164,6 +174,44 @@ struct RawEvent {
     timer_fired_event_attributes: Option<RawTimerFired>,
     #[serde(default)]
     marker_recorded_event_attributes: Option<RawMarkerRecorded>,
+
+    // Child-workflow lifecycle events.
+    #[serde(default)]
+    start_child_workflow_execution_initiated_event_attributes:
+        Option<RawStartChildWorkflowInitiated>,
+    #[serde(default)]
+    child_workflow_execution_started_event_attributes: Option<RawChildWorkflowStarted>,
+    #[serde(default)]
+    child_workflow_execution_completed_event_attributes: Option<RawChildWorkflowCompleted>,
+    #[serde(default)]
+    child_workflow_execution_failed_event_attributes: Option<RawChildWorkflowFailed>,
+    #[serde(default)]
+    child_workflow_execution_timed_out_event_attributes: Option<RawChildWorkflowTimedOut>,
+    #[serde(default)]
+    child_workflow_execution_canceled_event_attributes: Option<RawChildWorkflowCanceled>,
+    #[serde(default)]
+    child_workflow_execution_terminated_event_attributes: Option<RawChildWorkflowTerminated>,
+
+    // External signal / cancel events.
+    #[serde(default)]
+    signal_external_workflow_execution_initiated_event_attributes:
+        Option<RawSignalExternalInitiated>,
+    #[serde(default)]
+    external_workflow_execution_signaled_event_attributes: Option<RawExternalWorkflowSignaled>,
+    #[serde(default)]
+    request_cancel_external_workflow_execution_initiated_event_attributes:
+        Option<RawRequestCancelExternalInitiated>,
+    #[serde(default)]
+    external_workflow_execution_cancel_requested_event_attributes:
+        Option<RawExternalWorkflowCancelRequested>,
+
+    // Workflow cancel / terminate events.
+    #[serde(default)]
+    workflow_execution_cancel_requested_event_attributes: Option<RawWorkflowCancelRequested>,
+    #[serde(default)]
+    workflow_execution_canceled_event_attributes: Option<RawWorkflowCanceled>,
+    #[serde(default)]
+    workflow_execution_terminated_event_attributes: Option<RawWorkflowTerminated>,
 }
 
 impl RawEvent {
@@ -305,6 +353,178 @@ impl RawEvent {
                         .map(|c| EventAttributes::MarkerRecordedEventAttributes(Box::new(c)))
                 })?,
             ),
+            "StartChildWorkflowExecutionInitiated" => (
+                EventType::StartChildWorkflowExecutionInitiated,
+                convert_opt(
+                    &self.start_child_workflow_execution_initiated_event_attributes,
+                    |a| {
+                        a.convert(id).map(|c| {
+                            EventAttributes::StartChildWorkflowExecutionInitiatedEventAttributes(
+                                Box::new(c),
+                            )
+                        })
+                    },
+                )?,
+            ),
+            "ChildWorkflowExecutionStarted" => (
+                EventType::ChildWorkflowExecutionStarted,
+                convert_opt(
+                    &self.child_workflow_execution_started_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::ChildWorkflowExecutionStartedEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
+            "ChildWorkflowExecutionCompleted" => (
+                EventType::ChildWorkflowExecutionCompleted,
+                convert_opt(
+                    &self.child_workflow_execution_completed_event_attributes,
+                    |a| {
+                        a.convert(id).map(|c| {
+                            EventAttributes::ChildWorkflowExecutionCompletedEventAttributes(
+                                Box::new(c),
+                            )
+                        })
+                    },
+                )?,
+            ),
+            "ChildWorkflowExecutionFailed" => (
+                EventType::ChildWorkflowExecutionFailed,
+                convert_opt(
+                    &self.child_workflow_execution_failed_event_attributes,
+                    |a| {
+                        a.convert(id).map(|c| {
+                            EventAttributes::ChildWorkflowExecutionFailedEventAttributes(Box::new(
+                                c,
+                            ))
+                        })
+                    },
+                )?,
+            ),
+            "ChildWorkflowExecutionTimedOut" => (
+                EventType::ChildWorkflowExecutionTimedOut,
+                convert_opt(
+                    &self.child_workflow_execution_timed_out_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::ChildWorkflowExecutionTimedOutEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
+            "ChildWorkflowExecutionCanceled" => (
+                EventType::ChildWorkflowExecutionCanceled,
+                convert_opt(
+                    &self.child_workflow_execution_canceled_event_attributes,
+                    |a| {
+                        a.convert(id).map(|c| {
+                            EventAttributes::ChildWorkflowExecutionCanceledEventAttributes(
+                                Box::new(c),
+                            )
+                        })
+                    },
+                )?,
+            ),
+            "ChildWorkflowExecutionTerminated" => (
+                EventType::ChildWorkflowExecutionTerminated,
+                convert_opt(
+                    &self.child_workflow_execution_terminated_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::ChildWorkflowExecutionTerminatedEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
+            "SignalExternalWorkflowExecutionInitiated" => (
+                EventType::SignalExternalWorkflowExecutionInitiated,
+                convert_opt(
+                    &self.signal_external_workflow_execution_initiated_event_attributes,
+                    |a| {
+                        a.convert(id).map(|c| {
+                            EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(
+                                Box::new(c),
+                            )
+                        })
+                    },
+                )?,
+            ),
+            "ExternalWorkflowExecutionSignaled" => (
+                EventType::ExternalWorkflowExecutionSignaled,
+                convert_opt(
+                    &self.external_workflow_execution_signaled_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::ExternalWorkflowExecutionSignaledEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
+            "RequestCancelExternalWorkflowExecutionInitiated" => (
+                EventType::RequestCancelExternalWorkflowExecutionInitiated,
+                convert_opt(
+                    &self.request_cancel_external_workflow_execution_initiated_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
+            "ExternalWorkflowExecutionCancelRequested" => (
+                EventType::ExternalWorkflowExecutionCancelRequested,
+                convert_opt(
+                    &self.external_workflow_execution_cancel_requested_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::ExternalWorkflowExecutionCancelRequestedEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
+            "WorkflowExecutionCancelRequested" => (
+                EventType::WorkflowExecutionCancelRequested,
+                convert_opt(
+                    &self.workflow_execution_cancel_requested_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::WorkflowExecutionCancelRequestedEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
+            "WorkflowExecutionCanceled" => (
+                EventType::WorkflowExecutionCanceled,
+                convert_opt(&self.workflow_execution_canceled_event_attributes, |a| {
+                    a.convert(id).map(|c| {
+                        EventAttributes::WorkflowExecutionCanceledEventAttributes(Box::new(c))
+                    })
+                })?,
+            ),
+            "WorkflowExecutionTerminated" => (
+                EventType::WorkflowExecutionTerminated,
+                convert_opt(&self.workflow_execution_terminated_event_attributes, |a| {
+                    a.convert(id).map(|c| {
+                        EventAttributes::WorkflowExecutionTerminatedEventAttributes(Box::new(c))
+                    })
+                })?,
+            ),
             other => {
                 return Err(JsonHistoryError::UnsupportedEventType {
                     event_type: other.to_string(),
@@ -410,6 +630,127 @@ impl RawHeader {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawWorkflowExecution {
+    #[serde(default)]
+    workflow_id: String,
+    #[serde(default)]
+    run_id: String,
+}
+
+impl RawWorkflowExecution {
+    fn convert(&self) -> WorkflowExecution {
+        WorkflowExecution {
+            workflow_id: self.workflow_id.clone(),
+            run_id: self.run_id.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMemo {
+    #[serde(default)]
+    fields: std::collections::HashMap<String, String>,
+}
+
+impl RawMemo {
+    fn convert(&self, event_id: i64) -> Result<Option<Memo>, JsonHistoryError> {
+        if self.fields.is_empty() {
+            return Ok(None);
+        }
+        let mut fields = std::collections::HashMap::with_capacity(self.fields.len());
+        for (k, v) in &self.fields {
+            fields.insert(k.clone(), decode_b64("memo.fields", event_id, v)?);
+        }
+        Ok(Some(Memo { fields }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSearchAttributes {
+    #[serde(default)]
+    indexed_fields: std::collections::HashMap<String, String>,
+}
+
+impl RawSearchAttributes {
+    fn convert(&self, event_id: i64) -> Result<Option<SearchAttributes>, JsonHistoryError> {
+        if self.indexed_fields.is_empty() {
+            return Ok(None);
+        }
+        let mut indexed_fields =
+            std::collections::HashMap::with_capacity(self.indexed_fields.len());
+        for (k, v) in &self.indexed_fields {
+            indexed_fields.insert(
+                k.clone(),
+                decode_b64("searchAttributes.indexedFields", event_id, v)?,
+            );
+        }
+        Ok(Some(SearchAttributes { indexed_fields }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRetryPolicy {
+    #[serde(default)]
+    initial_interval_in_seconds: i32,
+    #[serde(default)]
+    backoff_coefficient: f64,
+    #[serde(default)]
+    maximum_interval_in_seconds: i32,
+    #[serde(default)]
+    maximum_attempts: i32,
+    // The CLI exports this under Cadence's Thrift name; the internal model calls
+    // it `non_retryable_error_types`.
+    #[serde(default, rename = "nonRetriableErrorReasons")]
+    non_retriable_error_reasons: Vec<String>,
+    #[serde(default)]
+    expiration_interval_in_seconds: i32,
+}
+
+impl RawRetryPolicy {
+    fn convert(&self) -> RetryPolicy {
+        RetryPolicy {
+            initial_interval_in_seconds: self.initial_interval_in_seconds,
+            backoff_coefficient: self.backoff_coefficient,
+            maximum_interval_in_seconds: self.maximum_interval_in_seconds,
+            maximum_attempts: self.maximum_attempts,
+            non_retryable_error_types: self.non_retriable_error_reasons.clone(),
+            expiration_interval_in_seconds: self.expiration_interval_in_seconds,
+        }
+    }
+}
+
+/// Map the CLI's string `initiator` enum name onto the internal
+/// [`ContinueAsNewInitiator`]. Cadence's Thrift JSON encodes the enum by its
+/// name (`"Decider"` / `"RetryPolicy"` / `"CronSchedule"`); unknown names yield
+/// `None` rather than a hard error, matching Go's lenient enum decode.
+fn parse_initiator(raw: &Option<String>) -> Option<ContinueAsNewInitiator> {
+    match raw.as_deref() {
+        Some("Decider") => Some(ContinueAsNewInitiator::Decider),
+        // Go names variant 1 "RetryPolicy"; the internal enum names it `Retry`.
+        Some("RetryPolicy") | Some("Retry") => Some(ContinueAsNewInitiator::Retry),
+        Some("CronSchedule") => Some(ContinueAsNewInitiator::CronSchedule),
+        Some("Workflow") => Some(ContinueAsNewInitiator::Workflow),
+        _ => None,
+    }
+}
+
+/// Map the CLI's string `timeoutType` enum name onto the internal
+/// [`TimeoutType`], defaulting to `StartToClose` when absent/unknown (the
+/// Thrift default).
+fn parse_timeout_type(raw: &Option<String>) -> TimeoutType {
+    match raw.as_deref() {
+        Some("SCHEDULE_TO_START") => TimeoutType::ScheduleToStart,
+        Some("SCHEDULE_TO_CLOSE") => TimeoutType::ScheduleToClose,
+        Some("HEARTBEAT") => TimeoutType::Heartbeat,
+        _ => TimeoutType::StartToClose,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawWorkflowStarted {
     #[serde(default)]
     workflow_type: Option<RawWorkflowType>,
@@ -433,6 +774,29 @@ struct RawWorkflowStarted {
     cron_schedule: Option<String>,
     #[serde(default)]
     first_decision_task_backoff_seconds: i32,
+    // Parent / continue-as-new / retry / memo / search-attribute fidelity. A
+    // workflow that branches on any of these would otherwise replay against
+    // hard-coded `None`s and diverge — the exact scenario the loader exists for.
+    #[serde(default)]
+    parent_workflow_domain: Option<String>,
+    #[serde(default)]
+    parent_workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    continued_execution_run_id: Option<String>,
+    #[serde(default)]
+    initiator: Option<String>,
+    #[serde(default)]
+    continued_failure_details: Option<String>,
+    #[serde(default)]
+    last_completion_result: Option<String>,
+    #[serde(default)]
+    retry_policy: Option<RawRetryPolicy>,
+    #[serde(default)]
+    expiration_timestamp: Option<i64>,
+    #[serde(default)]
+    memo: Option<RawMemo>,
+    #[serde(default)]
+    search_attributes: Option<RawSearchAttributes>,
 }
 
 impl RawWorkflowStarted {
@@ -444,26 +808,40 @@ impl RawWorkflowStarted {
             workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
                 name: w.name.clone(),
             }),
-            parent_workflow_execution: None,
+            parent_workflow_execution: self.parent_workflow_execution.as_ref().map(|e| e.convert()),
             task_list: self.task_list.as_ref().map(|t| t.convert()),
             input: decode_b64_opt("input", event_id, &self.input)?.unwrap_or_default(),
             execution_start_to_close_timeout_seconds: self.execution_start_to_close_timeout_seconds,
             task_start_to_close_timeout_seconds: self.task_start_to_close_timeout_seconds,
             identity: self.identity.clone(),
-            continued_execution_run_id: None,
-            initiator: None,
-            continued_failure_details: None,
-            last_completion_result: None,
-            parent_workflow_domain: None,
+            continued_execution_run_id: self.continued_execution_run_id.clone(),
+            initiator: parse_initiator(&self.initiator),
+            continued_failure_details: decode_b64_opt(
+                "continuedFailureDetails",
+                event_id,
+                &self.continued_failure_details,
+            )?,
+            last_completion_result: decode_b64_opt(
+                "lastCompletionResult",
+                event_id,
+                &self.last_completion_result,
+            )?,
+            parent_workflow_domain: self.parent_workflow_domain.clone(),
             original_execution_run_id: self.original_execution_run_id.clone(),
             first_execution_run_id: self.first_execution_run_id.clone(),
-            retry_policy: None,
+            retry_policy: self.retry_policy.as_ref().map(|r| r.convert()),
             attempt: self.attempt,
-            expiration_timestamp: None,
+            expiration_timestamp: self.expiration_timestamp,
             cron_schedule: self.cron_schedule.clone(),
             first_decision_task_backoff_seconds: self.first_decision_task_backoff_seconds,
-            memo: None,
-            search_attributes: None,
+            memo: match &self.memo {
+                Some(m) => m.convert(event_id)?,
+                None => None,
+            },
+            search_attributes: match &self.search_attributes {
+                Some(sa) => sa.convert(event_id)?,
+                None => None,
+            },
         })
     }
 }
@@ -820,6 +1198,444 @@ impl RawMarkerRecorded {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawStartChildWorkflowInitiated {
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    workflow_id: String,
+    #[serde(default)]
+    workflow_type: Option<RawWorkflowType>,
+    #[serde(default)]
+    task_list: Option<RawTaskList>,
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    execution_start_to_close_timeout_seconds: i32,
+    #[serde(default)]
+    task_start_to_close_timeout_seconds: i32,
+    #[serde(default)]
+    decision_task_completed_event_id: i64,
+    #[serde(default)]
+    retry_policy: Option<RawRetryPolicy>,
+    #[serde(default)]
+    cron_schedule: Option<String>,
+    #[serde(default)]
+    header: Option<RawHeader>,
+    #[serde(default)]
+    control: Option<String>,
+}
+
+impl RawStartChildWorkflowInitiated {
+    fn convert(
+        &self,
+        event_id: i64,
+    ) -> Result<StartChildWorkflowExecutionInitiatedEventAttributes, JsonHistoryError> {
+        Ok(StartChildWorkflowExecutionInitiatedEventAttributes {
+            domain: self.domain.clone(),
+            workflow_id: self.workflow_id.clone(),
+            workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
+                name: w.name.clone(),
+            }),
+            task_list: self.task_list.as_ref().map(|t| t.convert()),
+            input: decode_b64_opt("input", event_id, &self.input)?,
+            execution_start_to_close_timeout_seconds: self.execution_start_to_close_timeout_seconds,
+            task_start_to_close_timeout_seconds: self.task_start_to_close_timeout_seconds,
+            decision_task_completed_event_id: self.decision_task_completed_event_id,
+            // Enum policies are not needed to replay the child-workflow claim
+            // (matched on workflow_id + workflow_type name); leave them unset.
+            workflow_id_reuse_policy: None,
+            retry_policy: self.retry_policy.as_ref().map(|r| r.convert()),
+            cron_schedule: self.cron_schedule.clone(),
+            header: match &self.header {
+                Some(h) => h.convert(event_id)?,
+                None => None,
+            },
+            parent_close_policy: None,
+            control: self.control.clone(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChildWorkflowStarted {
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    workflow_type: Option<RawWorkflowType>,
+    #[serde(default)]
+    initiated_event_id: i64,
+}
+
+impl RawChildWorkflowStarted {
+    fn convert(&self) -> ChildWorkflowExecutionStartedEventAttributes {
+        ChildWorkflowExecutionStartedEventAttributes {
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
+                name: w.name.clone(),
+            }),
+            initiated_event_id: self.initiated_event_id,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChildWorkflowCompleted {
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    workflow_type: Option<RawWorkflowType>,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    started_event_id: i64,
+}
+
+impl RawChildWorkflowCompleted {
+    fn convert(
+        &self,
+        event_id: i64,
+    ) -> Result<ChildWorkflowExecutionCompletedEventAttributes, JsonHistoryError> {
+        Ok(ChildWorkflowExecutionCompletedEventAttributes {
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
+                name: w.name.clone(),
+            }),
+            result: decode_b64_opt("result", event_id, &self.result)?,
+            initiated_event_id: self.initiated_event_id,
+            started_event_id: self.started_event_id,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChildWorkflowFailed {
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    workflow_type: Option<RawWorkflowType>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    details: Option<String>,
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    started_event_id: i64,
+}
+
+impl RawChildWorkflowFailed {
+    fn convert(
+        &self,
+        event_id: i64,
+    ) -> Result<ChildWorkflowExecutionFailedEventAttributes, JsonHistoryError> {
+        Ok(ChildWorkflowExecutionFailedEventAttributes {
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
+                name: w.name.clone(),
+            }),
+            reason: self.reason.clone(),
+            details: decode_b64_opt("details", event_id, &self.details)?,
+            initiated_event_id: self.initiated_event_id,
+            started_event_id: self.started_event_id,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChildWorkflowTimedOut {
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    workflow_type: Option<RawWorkflowType>,
+    #[serde(default)]
+    timeout_type: Option<String>,
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    started_event_id: i64,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+impl RawChildWorkflowTimedOut {
+    fn convert(&self) -> ChildWorkflowExecutionTimedOutEventAttributes {
+        ChildWorkflowExecutionTimedOutEventAttributes {
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
+                name: w.name.clone(),
+            }),
+            timeout_type: parse_timeout_type(&self.timeout_type),
+            initiated_event_id: self.initiated_event_id,
+            started_event_id: self.started_event_id,
+            domain: self.domain.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChildWorkflowCanceled {
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    workflow_type: Option<RawWorkflowType>,
+    #[serde(default)]
+    details: Option<String>,
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    started_event_id: i64,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+impl RawChildWorkflowCanceled {
+    fn convert(
+        &self,
+        event_id: i64,
+    ) -> Result<ChildWorkflowExecutionCanceledEventAttributes, JsonHistoryError> {
+        Ok(ChildWorkflowExecutionCanceledEventAttributes {
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
+                name: w.name.clone(),
+            }),
+            details: decode_b64_opt("details", event_id, &self.details)?,
+            initiated_event_id: self.initiated_event_id,
+            started_event_id: self.started_event_id,
+            domain: self.domain.clone(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChildWorkflowTerminated {
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    workflow_type: Option<RawWorkflowType>,
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    started_event_id: i64,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+impl RawChildWorkflowTerminated {
+    fn convert(&self) -> ChildWorkflowExecutionTerminatedEventAttributes {
+        ChildWorkflowExecutionTerminatedEventAttributes {
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
+                name: w.name.clone(),
+            }),
+            initiated_event_id: self.initiated_event_id,
+            started_event_id: self.started_event_id,
+            domain: self.domain.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSignalExternalInitiated {
+    #[serde(default)]
+    decision_task_completed_event_id: i64,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    signal_name: String,
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    control: Option<String>,
+    #[serde(default)]
+    child_workflow_only: bool,
+}
+
+impl RawSignalExternalInitiated {
+    fn convert(
+        &self,
+        event_id: i64,
+    ) -> Result<SignalExternalWorkflowExecutionInitiatedEventAttributes, JsonHistoryError> {
+        Ok(SignalExternalWorkflowExecutionInitiatedEventAttributes {
+            workflow_id: self
+                .workflow_execution
+                .as_ref()
+                .map(|e| e.workflow_id.clone())
+                .unwrap_or_default(),
+            run_id: self
+                .workflow_execution
+                .as_ref()
+                .map(|e| e.run_id.clone())
+                .filter(|r| !r.is_empty()),
+            signal_name: self.signal_name.clone(),
+            input: decode_b64_opt("input", event_id, &self.input)?,
+            decision_task_completed_event_id: self.decision_task_completed_event_id,
+            control: self.control.clone(),
+            child_workflow_only: self.child_workflow_only,
+            domain: self.domain.clone(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawExternalWorkflowSignaled {
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    control: Option<String>,
+}
+
+impl RawExternalWorkflowSignaled {
+    fn convert(&self) -> ExternalWorkflowExecutionSignaledEventAttributes {
+        ExternalWorkflowExecutionSignaledEventAttributes {
+            initiated_event_id: self.initiated_event_id,
+            domain: self.domain.clone(),
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            control: self.control.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRequestCancelExternalInitiated {
+    #[serde(default)]
+    decision_task_completed_event_id: i64,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    control: Option<String>,
+    #[serde(default)]
+    child_workflow_only: bool,
+}
+
+impl RawRequestCancelExternalInitiated {
+    fn convert(&self) -> RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+        RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+            decision_task_completed_event_id: self.decision_task_completed_event_id,
+            domain: self.domain.clone(),
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            control: self.control.clone(),
+            child_workflow_only: self.child_workflow_only,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawExternalWorkflowCancelRequested {
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+}
+
+impl RawExternalWorkflowCancelRequested {
+    fn convert(&self) -> ExternalWorkflowExecutionCancelRequestedEventAttributes {
+        ExternalWorkflowExecutionCancelRequestedEventAttributes {
+            initiated_event_id: self.initiated_event_id,
+            domain: self.domain.clone(),
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWorkflowCancelRequested {
+    #[serde(default)]
+    cause: Option<String>,
+    #[serde(default)]
+    external_workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    identity: String,
+}
+
+impl RawWorkflowCancelRequested {
+    fn convert(&self) -> WorkflowExecutionCancelRequestedEventAttributes {
+        WorkflowExecutionCancelRequestedEventAttributes {
+            cause: self.cause.clone(),
+            // The CLI records `externalInitiatedEventId` (an event id), not an
+            // execution, so there is nothing to map onto this field.
+            external_initiated_execution: None,
+            external_workflow_execution: self
+                .external_workflow_execution
+                .as_ref()
+                .map(|e| e.convert()),
+            identity: self.identity.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWorkflowCanceled {
+    #[serde(default)]
+    details: Option<String>,
+    #[serde(default)]
+    decision_task_completed_event_id: i64,
+    #[serde(default)]
+    identity: String,
+}
+
+impl RawWorkflowCanceled {
+    fn convert(
+        &self,
+        event_id: i64,
+    ) -> Result<WorkflowExecutionCanceledEventAttributes, JsonHistoryError> {
+        Ok(WorkflowExecutionCanceledEventAttributes {
+            details: decode_b64_opt("details", event_id, &self.details)?,
+            decision_task_completed_event_id: self.decision_task_completed_event_id,
+            identity: self.identity.clone(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWorkflowTerminated {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    details: Option<String>,
+    #[serde(default)]
+    identity: String,
+}
+
+impl RawWorkflowTerminated {
+    fn convert(
+        &self,
+        event_id: i64,
+    ) -> Result<WorkflowExecutionTerminatedEventAttributes, JsonHistoryError> {
+        Ok(WorkflowExecutionTerminatedEventAttributes {
+            reason: self.reason.clone(),
+            details: decode_b64_opt("details", event_id, &self.details)?,
+            identity: self.identity.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,6 +1717,250 @@ mod tests {
             Some(EventAttributes::MarkerRecordedEventAttributes(a)) => {
                 assert_eq!(a.marker_name, "Version");
                 assert_eq!(a.details.as_deref(), Some(&b"\x03"[..]));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn started_event_carries_memo_search_attributes_and_retry_policy() {
+        let json = r#"[
+            {"eventId":1,"eventType":"WorkflowExecutionStarted",
+             "workflowExecutionStartedEventAttributes":{
+                "workflowType":{"name":"MemoWorkflow"},
+                "taskList":{"name":"tl"},
+                "input":"aGk=",
+                "executionStartToCloseTimeoutSeconds":60,
+                "taskStartToCloseTimeoutSeconds":10,
+                "identity":"cli",
+                "initiator":"CronSchedule",
+                "continuedExecutionRunId":"run-prev",
+                "lastCompletionResult":"AQ==",
+                "parentWorkflowDomain":"parent-domain",
+                "parentWorkflowExecution":{"workflowId":"parent-wf","runId":"parent-run"},
+                "expirationTimestamp":123456,
+                "retryPolicy":{"initialIntervalInSeconds":1,"backoffCoefficient":2.0,
+                    "maximumIntervalInSeconds":10,"maximumAttempts":5,
+                    "nonRetriableErrorReasons":["BadThing"],"expirationIntervalInSeconds":100},
+                "memo":{"fields":{"branch":"Ag=="}},
+                "searchAttributes":{"indexedFields":{"CustomKey":"Aw=="}}}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        match &events[0].attributes {
+            Some(EventAttributes::WorkflowExecutionStartedEventAttributes(a)) => {
+                assert_eq!(a.memo.as_ref().unwrap().fields["branch"], b"\x02");
+                assert_eq!(
+                    a.search_attributes.as_ref().unwrap().indexed_fields["CustomKey"],
+                    b"\x03"
+                );
+                let rp = a.retry_policy.as_ref().unwrap();
+                assert_eq!(rp.maximum_attempts, 5);
+                assert_eq!(rp.non_retryable_error_types, vec!["BadThing".to_string()]);
+                assert_eq!(a.last_completion_result.as_deref(), Some(&b"\x01"[..]));
+                assert_eq!(a.initiator, Some(ContinueAsNewInitiator::CronSchedule));
+                assert_eq!(a.continued_execution_run_id.as_deref(), Some("run-prev"));
+                assert_eq!(a.parent_workflow_domain.as_deref(), Some("parent-domain"));
+                assert_eq!(a.expiration_timestamp, Some(123456));
+                let parent = a.parent_workflow_execution.as_ref().unwrap();
+                assert_eq!(parent.workflow_id, "parent-wf");
+                assert_eq!(parent.run_id, "parent-run");
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn converts_child_workflow_lifecycle_events() {
+        let json = r#"[
+            {"eventId":5,"eventType":"StartChildWorkflowExecutionInitiated",
+             "startChildWorkflowExecutionInitiatedEventAttributes":{
+                "domain":"d","workflowId":"child-1","workflowType":{"name":"ChildFlow"},
+                "taskList":{"name":"tl"},"input":"AQ==","decisionTaskCompletedEventId":4}},
+            {"eventId":6,"eventType":"ChildWorkflowExecutionStarted",
+             "childWorkflowExecutionStartedEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},"initiatedEventId":5}},
+            {"eventId":7,"eventType":"ChildWorkflowExecutionCompleted",
+             "childWorkflowExecutionCompletedEventAttributes":{
+                "result":"Ag==","initiatedEventId":5,"startedEventId":6,
+                "workflowType":{"name":"ChildFlow"}}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        assert_eq!(events.len(), 3);
+        match &events[0].attributes {
+            Some(EventAttributes::StartChildWorkflowExecutionInitiatedEventAttributes(a)) => {
+                assert_eq!(a.workflow_id, "child-1");
+                assert_eq!(a.workflow_type.as_ref().unwrap().name, "ChildFlow");
+                assert_eq!(a.input.as_deref(), Some(&b"\x01"[..]));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[1].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionStartedEventAttributes(a)) => {
+                assert_eq!(a.initiated_event_id, 5);
+                assert_eq!(a.workflow_execution.as_ref().unwrap().run_id, "child-run");
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[2].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionCompletedEventAttributes(a)) => {
+                assert_eq!(a.result.as_deref(), Some(&b"\x02"[..]));
+                assert_eq!(a.started_event_id, 6);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn converts_child_workflow_terminal_events() {
+        let json = r#"[
+            {"eventId":8,"eventType":"ChildWorkflowExecutionFailed",
+             "childWorkflowExecutionFailedEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},"reason":"boom","details":"AQI=",
+                "initiatedEventId":5,"startedEventId":6}},
+            {"eventId":9,"eventType":"ChildWorkflowExecutionTimedOut",
+             "childWorkflowExecutionTimedOutEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},"timeoutType":"SCHEDULE_TO_CLOSE",
+                "initiatedEventId":5,"startedEventId":6,"domain":"d"}},
+            {"eventId":10,"eventType":"ChildWorkflowExecutionCanceled",
+             "childWorkflowExecutionCanceledEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},"details":"Aw==",
+                "initiatedEventId":5,"startedEventId":6,"domain":"d"}},
+            {"eventId":11,"eventType":"ChildWorkflowExecutionTerminated",
+             "childWorkflowExecutionTerminatedEventAttributes":{
+                "workflowExecution":{"workflowId":"child-1","runId":"child-run"},
+                "workflowType":{"name":"ChildFlow"},
+                "initiatedEventId":5,"startedEventId":6,"domain":"d"}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        assert_eq!(events.len(), 4);
+        match &events[0].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionFailedEventAttributes(a)) => {
+                assert_eq!(a.reason.as_deref(), Some("boom"));
+                assert_eq!(a.details.as_deref(), Some(&b"\x01\x02"[..]));
+                assert_eq!(a.initiated_event_id, 5);
+                assert_eq!(a.started_event_id, 6);
+                assert_eq!(a.workflow_execution.as_ref().unwrap().run_id, "child-run");
+                assert_eq!(a.workflow_type.as_ref().unwrap().name, "ChildFlow");
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[1].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionTimedOutEventAttributes(a)) => {
+                assert_eq!(a.timeout_type, TimeoutType::ScheduleToClose);
+                assert_eq!(a.domain.as_deref(), Some("d"));
+                assert_eq!(a.started_event_id, 6);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[2].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionCanceledEventAttributes(a)) => {
+                assert_eq!(a.details.as_deref(), Some(&b"\x03"[..]));
+                assert_eq!(a.domain.as_deref(), Some("d"));
+                assert_eq!(a.initiated_event_id, 5);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[3].attributes {
+            Some(EventAttributes::ChildWorkflowExecutionTerminatedEventAttributes(a)) => {
+                assert_eq!(a.domain.as_deref(), Some("d"));
+                assert_eq!(
+                    a.workflow_execution.as_ref().unwrap().workflow_id,
+                    "child-1"
+                );
+                assert_eq!(a.started_event_id, 6);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn converts_external_signal_and_cancel_events() {
+        let json = r#"[
+            {"eventId":5,"eventType":"SignalExternalWorkflowExecutionInitiated",
+             "signalExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,"domain":"d",
+                "workflowExecution":{"workflowId":"other-wf","runId":"other-run"},
+                "signalName":"go","input":"AQ==","childWorkflowOnly":false}},
+            {"eventId":6,"eventType":"ExternalWorkflowExecutionSignaled",
+             "externalWorkflowExecutionSignaledEventAttributes":{
+                "initiatedEventId":5,"domain":"d",
+                "workflowExecution":{"workflowId":"other-wf","runId":"other-run"}}},
+            {"eventId":7,"eventType":"RequestCancelExternalWorkflowExecutionInitiated",
+             "requestCancelExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,"domain":"d",
+                "workflowExecution":{"workflowId":"other-wf","runId":"other-run"}}},
+            {"eventId":8,"eventType":"ExternalWorkflowExecutionCancelRequested",
+             "externalWorkflowExecutionCancelRequestedEventAttributes":{
+                "initiatedEventId":7,"domain":"d",
+                "workflowExecution":{"workflowId":"other-wf","runId":"other-run"}}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        assert_eq!(events.len(), 4);
+        match &events[0].attributes {
+            Some(EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+                assert_eq!(a.workflow_id, "other-wf");
+                assert_eq!(a.run_id.as_deref(), Some("other-run"));
+                assert_eq!(a.signal_name, "go");
+                assert_eq!(a.input.as_deref(), Some(&b"\x01"[..]));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        assert!(matches!(
+            events[1].attributes,
+            Some(EventAttributes::ExternalWorkflowExecutionSignaledEventAttributes(_))
+        ));
+        assert!(matches!(
+            events[2].attributes,
+            Some(
+                EventAttributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_)
+            )
+        ));
+        assert!(matches!(
+            events[3].attributes,
+            Some(EventAttributes::ExternalWorkflowExecutionCancelRequestedEventAttributes(_))
+        ));
+    }
+
+    #[test]
+    fn converts_workflow_cancel_and_terminate_events() {
+        let json = r#"[
+            {"eventId":5,"eventType":"WorkflowExecutionCancelRequested",
+             "workflowExecutionCancelRequestedEventAttributes":{
+                "cause":"user request","identity":"cli",
+                "externalWorkflowExecution":{"workflowId":"ext-wf","runId":"ext-run"}}},
+            {"eventId":6,"eventType":"WorkflowExecutionCanceled",
+             "workflowExecutionCanceledEventAttributes":{
+                "decisionTaskCompletedEventId":4,"details":"AQ==","identity":"cli"}},
+            {"eventId":7,"eventType":"WorkflowExecutionTerminated",
+             "workflowExecutionTerminatedEventAttributes":{
+                "reason":"stopped","details":"Ag==","identity":"admin"}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        assert_eq!(events.len(), 3);
+        match &events[0].attributes {
+            Some(EventAttributes::WorkflowExecutionCancelRequestedEventAttributes(a)) => {
+                assert_eq!(a.cause.as_deref(), Some("user request"));
+                assert_eq!(
+                    a.external_workflow_execution.as_ref().unwrap().workflow_id,
+                    "ext-wf"
+                );
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[1].attributes {
+            Some(EventAttributes::WorkflowExecutionCanceledEventAttributes(a)) => {
+                assert_eq!(a.details.as_deref(), Some(&b"\x01"[..]));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[2].attributes {
+            Some(EventAttributes::WorkflowExecutionTerminatedEventAttributes(a)) => {
+                assert_eq!(a.reason.as_deref(), Some("stopped"));
+                assert_eq!(a.details.as_deref(), Some(&b"\x02"[..]));
             }
             other => panic!("unexpected attributes: {other:?}"),
         }

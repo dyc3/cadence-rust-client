@@ -99,7 +99,7 @@ pub async fn run_worker(
 
     // Create and run worker (blocks until Ctrl+C)
     let worker = CadenceWorker::new(&domain, &task_list, worker_opts, registry, service);
-    worker.run()?;
+    worker.run().await?;
 
     tracing::info!("Worker stopped");
     Ok(())

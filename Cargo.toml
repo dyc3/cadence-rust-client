@@ -43,6 +43,8 @@ tonic-build = "0.12"
 # Observability
 tracing = "0.1"
 metrics = "0.24"
+# Debugging recorder + snapshotter, used only in tests to assert metric attribution.
+metrics-util = "0.19"
 # OpenTelemetry (used only behind the worker's optional `otel` feature)
 opentelemetry = "0.27"
 opentelemetry_sdk = "0.27"
