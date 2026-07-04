@@ -603,6 +603,7 @@ impl WorkflowDriver {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use chrono::Utc;
@@ -1620,6 +1621,51 @@ mod tests {
             *observed.lock().unwrap(),
             Some(true),
             "the awaiting task must observe the timer as cancelled"
+        );
+    }
+
+    #[test]
+    fn set_cancelled_mid_pump_wakes_blocked_cancellation_recv_within_one_pump() {
+        // Issue #153: task A blocks on `CancellationChannel::recv` (parks its waker);
+        // task B calls `set_cancelled(true)` in the same pump. A can only observe the
+        // cancellation this pump if `recv` registered its real waker and
+        // `set_cancelled` woke it — before the fix, `recv` returned Pending without
+        // registering, so A stayed blocked until the next decision task.
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed = Arc::new(AtomicBool::new(false));
+        let observed_root = observed.clone();
+
+        let root = async move {
+            let mut cancellation = ctx.get_cancellation_channel();
+            let ctx_cancel = ctx.clone();
+
+            let obs = observed_root.clone();
+            // Task A (id 1): block on the cancellation channel, then record the wake.
+            let a = ctx.spawn(async move {
+                cancellation.recv().await;
+                obs.store(true, Ordering::SeqCst);
+            });
+
+            // Task B (id 2): request cancellation mid-pump.
+            ctx.spawn(async move {
+                ctx_cancel.set_cancelled(true);
+            });
+
+            a.join().await.ok();
+            Ok(Vec::new())
+        };
+
+        let all_done = run_single_pump(&driver, root);
+        assert!(
+            all_done,
+            "set_cancelled mid-pump must wake the blocked cancellation recv and \
+             complete all tasks within one pump"
+        );
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "the task awaiting cancellation must observe the mid-pump cancel request"
         );
     }
 

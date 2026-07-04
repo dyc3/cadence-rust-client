@@ -40,6 +40,14 @@ type SignalQueues = Arc<Mutex<HashMap<String, Vec<(i64, Vec<u8>)>>>>;
 /// next one. Shared between the context and every [`SignalChannel`] it hands out.
 type SignalWakers = Arc<Mutex<HashMap<String, Vec<Waker>>>>;
 
+/// Wakers parked by a blocked [`CancellationChannel::recv`]. A task that finds the
+/// workflow not yet cancelled parks its real waker here;
+/// [`WorkflowContext::set_cancelled`] drains and wakes them when cancellation is
+/// requested, so a task awaiting cancellation mid-pump is re-polled within the same
+/// decision task rather than only on the next one. Shared between the context and
+/// every [`CancellationChannel`] it hands out.
+type CancelWakers = Arc<Mutex<Vec<Waker>>>;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::channel::{channel, Receiver, Sender};
@@ -200,6 +208,10 @@ pub struct WorkflowContext {
     signal_wakers: SignalWakers,
     query_handlers: Arc<Mutex<HashMap<String, QueryHandler>>>,
     cancelled: Arc<AtomicBool>,
+    // Wakers parked by blocked `CancellationChannel::recv`s. Woken by `set_cancelled`
+    // so a task awaiting cancellation is re-polled when a cancel request arrives
+    // mid-pump (not just on the next decision task).
+    cancel_wakers: CancelWakers,
     // Side effect result caches for replay
     side_effect_results: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
     mutable_side_effects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -281,6 +293,7 @@ impl WorkflowContext {
             signal_wakers: Arc::new(Mutex::new(HashMap::new())),
             query_handlers: Arc::new(Mutex::new(HashMap::new())),
             cancelled: Arc::new(AtomicBool::new(state.cancel_requested)),
+            cancel_wakers: Arc::new(Mutex::new(Vec::new())),
             side_effect_results: Arc::new(Mutex::new(state.side_effect_results)),
             mutable_side_effects: Arc::new(Mutex::new(state.mutable_side_effects)),
             log_in_replay: Arc::new(AtomicBool::new(false)),
@@ -1600,7 +1613,7 @@ impl WorkflowContext {
 
     /// Get a cancellation channel
     pub fn get_cancellation_channel(&self) -> CancellationChannel {
-        CancellationChannel::new(self.cancelled.clone())
+        CancellationChannel::new(self.cancelled.clone(), self.cancel_wakers.clone())
     }
 
     /// Check if workflow is cancelled
@@ -1609,7 +1622,20 @@ impl WorkflowContext {
     }
 
     pub fn set_cancelled(&self, cancelled: bool) {
+        // Hold the wakers lock across the store + drain so a `recv` racing on another
+        // thread cannot check the flag, miss it, and park after we drained — the same
+        // hold-lock-across-check pattern as `CancellationChannel::recv` (and
+        // `JoinHandle::join`).
+        let mut wakers = self.cancel_wakers.lock().unwrap();
         self.cancelled.store(cancelled, Ordering::Relaxed);
+        if cancelled {
+            // Wake every task parked on cancellation so a cancel request delivered
+            // mid-pump re-polls them within the same decision task (load-bearing under
+            // the poll-on-wake dispatcher, which only re-polls woken tasks).
+            for waker in wakers.drain(..) {
+                waker.wake();
+            }
+        }
     }
 
     /// Create a new channel for coordinating between spawned tasks
@@ -1917,18 +1943,31 @@ impl SignalChannel {
 /// Cancellation channel
 pub struct CancellationChannel {
     cancelled: Arc<AtomicBool>,
+    // Registry (shared with the context) where a still-pending `recv` parks its waker
+    // so `set_cancelled(true)` re-polls it within the same pump (see `CancelWakers`).
+    wakers: CancelWakers,
 }
 
 impl CancellationChannel {
-    pub fn new(cancelled: Arc<AtomicBool>) -> Self {
-        Self { cancelled }
+    pub fn new(cancelled: Arc<AtomicBool>, wakers: CancelWakers) -> Self {
+        Self { cancelled, wakers }
     }
 
     pub async fn recv(&mut self) {
-        poll_fn(|_cx| {
+        poll_fn(|cx| {
+            // Hold the wakers lock across the check + registration so a
+            // `set_cancelled(true)` racing on another thread cannot slip between them
+            // and leave us parked forever (same pattern as `JoinHandle::join`).
+            let mut wakers = self.wakers.lock().unwrap();
             if self.cancelled.load(Ordering::Relaxed) {
                 Poll::Ready(())
             } else {
+                // Park the real waker so `set_cancelled` re-polls this task when a
+                // cancel request arrives mid-pump. Dedup by `will_wake` so repeated
+                // polls of the same parked task don't accumulate wakers.
+                if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                    wakers.push(cx.waker().clone());
+                }
                 Poll::Pending
             }
         })
