@@ -474,6 +474,14 @@ impl WorkflowDriver {
         for _ in 0..MAX_DRIVER_ITERATIONS {
             let all_done = {
                 let mut dispatcher = self.dispatcher.lock().unwrap();
+                // The driver resolves timers/activities by mutating the sink's shared
+                // state (e.g. `fire_timer` flips a `fired` flag the timer future
+                // re-polls) without invoking the parked task's waker, and delivers
+                // signals via callbacks the same way. Re-arm every task before each
+                // pump so a task blocked on such a primitive is re-polled once the
+                // external step that could unblock it has been applied. The wake-driven
+                // settling *within* `execute_until_all_blocked` is unaffected.
+                dispatcher.rearm_all();
                 dispatcher
                     .execute_until_all_blocked()
                     .expect("dispatcher should not already be executing")
@@ -566,6 +574,13 @@ mod tests {
             original_run_id: None,
             parent_workflow_domain: None,
             retry_policy: None,
+            first_execution_run_id: None,
+            binary_checksum: None,
+            decision_started_event_id: 0,
+            history_bytes_server: 0,
+            history_count: 0,
+            total_history_bytes: 0,
+            last_completion_result: None,
         }
     }
 

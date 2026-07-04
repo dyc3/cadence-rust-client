@@ -75,6 +75,13 @@ async fn test_local_activity_queue_and_executor() {
         original_run_id: None,
         parent_workflow_domain: None,
         retry_policy: None,
+        first_execution_run_id: None,
+        binary_checksum: None,
+        decision_started_event_id: 0,
+        history_bytes_server: 0,
+        history_count: 0,
+        total_history_bytes: 0,
+        last_completion_result: None,
     };
 
     let task = LocalActivityTask {
@@ -154,6 +161,13 @@ async fn test_local_activity_not_found() {
         original_run_id: None,
         parent_workflow_domain: None,
         retry_policy: None,
+        first_execution_run_id: None,
+        binary_checksum: None,
+        decision_started_event_id: 0,
+        history_bytes_server: 0,
+        history_count: 0,
+        total_history_bytes: 0,
+        last_completion_result: None,
     };
 
     let task = LocalActivityTask {
@@ -277,6 +291,13 @@ async fn test_local_activity_execution_count() {
             original_run_id: None,
             parent_workflow_domain: None,
             retry_policy: None,
+            first_execution_run_id: None,
+            binary_checksum: None,
+            decision_started_event_id: 0,
+            history_bytes_server: 0,
+            history_count: 0,
+            total_history_bytes: 0,
+            last_completion_result: None,
         };
 
         let task = LocalActivityTask {

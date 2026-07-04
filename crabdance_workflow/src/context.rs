@@ -26,6 +26,9 @@ use tracing::debug;
 // Type aliases to reduce complexity
 type PendingSpawnTasks = Arc<Mutex<Option<Arc<Mutex<Vec<WorkflowTask>>>>>>;
 type CompletedResults = Arc<Mutex<Option<Arc<Mutex<HashMap<u64, Box<dyn Any + Send>>>>>>>;
+/// Shared (with the dispatcher) registry of wakers parked on a spawned task's
+/// completion, keyed by the awaited task id. `None` until a dispatcher is attached.
+type JoinWakersSlot = Arc<Mutex<Option<JoinWakers>>>;
 /// Per-name signal queues; each payload carries the history event id it was
 /// recorded at (`i64::MAX` for signals injected at runtime, e.g. by tests), so
 /// consuming a signal can advance the [`ReplayClock`].
@@ -34,7 +37,7 @@ type SignalQueues = Arc<Mutex<HashMap<String, Vec<(i64, Vec<u8>)>>>>;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::channel::{channel, Receiver, Sender};
-use crate::dispatcher::{WorkflowDispatcher, WorkflowTask};
+use crate::dispatcher::{JoinWakers, WorkflowDispatcher, WorkflowTask};
 use crate::replay_clock::ReplayClock;
 use crabdance_core::ResourceContext;
 
@@ -79,8 +82,29 @@ impl GetVersionOptions {
     }
 }
 
-/// Type alias for query handlers
-pub type QueryHandler = Box<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
+/// Type alias for query handlers.
+///
+/// A handler receives the encoded query arguments and returns either the encoded
+/// result or a failure reason (mirroring Go's `func([]byte) ([]byte, error)`). The
+/// reason is a `String` because it is a wire/boundary value: the worker copies it
+/// into a `WorkflowQueryResult.error_message` and the test environment surfaces it as
+/// a [`QueryError::HandlerFailed`].
+pub type QueryHandler = Box<dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Why executing a workflow query failed (Go's query error semantics).
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum QueryError {
+    /// No handler is registered for the requested query type. The message lists the
+    /// known types, matching Go's "unknown queryType ... KnownQueryTypes=[...]".
+    #[error("unknown queryType {query_type}. KnownQueryTypes=[{known_types}]")]
+    UnknownQueryType {
+        query_type: String,
+        known_types: String,
+    },
+    /// The registered handler returned an error.
+    #[error("query handler for {query_type} failed: {reason}")]
+    HandlerFailed { query_type: String, reason: String },
+}
 
 /// The recorded-history seed a [`WorkflowContext`] starts from — the caches and
 /// flags a decision-task replay reconstructs before workflow code runs. The worker
@@ -198,6 +222,9 @@ pub struct WorkflowContext {
     pending_spawn_tasks: PendingSpawnTasks,
     // Completed results (shared with dispatcher for lock-free join)
     completed_results: CompletedResults,
+    // Join wakers (shared with dispatcher) so a JoinHandle can park its waker on the
+    // awaited task's completion and be re-polled precisely when that task finishes.
+    join_wakers: JoinWakersSlot,
     // Task sequence counter
     task_sequence: Arc<AtomicU64>,
     // Channel sequence counter
@@ -258,6 +285,7 @@ impl WorkflowContext {
             dispatcher: Arc::new(Mutex::new(None)),
             pending_spawn_tasks: Arc::new(Mutex::new(None)),
             completed_results: Arc::new(Mutex::new(None)),
+            join_wakers: Arc::new(Mutex::new(None)),
             // Start task_sequence at 1 because root workflow task is ID 0
             task_sequence: Arc::new(AtomicU64::new(1)),
             channel_sequence: Arc::new(AtomicU64::new(0)),
@@ -432,7 +460,7 @@ impl WorkflowContext {
         let local_activity_results = self.local_activity_results.clone();
         let sink = self.command_sink.clone();
         async move {
-            // Check if replay mode - return cached result if available
+            // During replay, resolve from the recorded marker when one exists.
             if clock.is_replay() {
                 let marker_data = {
                     let cache = local_activity_results.lock().unwrap();
@@ -445,11 +473,13 @@ impl WorkflowContext {
                     clock.advance_time(marker_data.replay_time.timestamp_nanos_opt().unwrap_or(0));
                     return crate::local_activity::marker_data_to_result(marker_data);
                 }
-                // If not in cache during replay, this is a non-determinism error
-                return Err(WorkflowError::message(format!(
-                    "Local activity {} not found during replay - non-deterministic workflow code",
-                    activity_id
-                )));
+                // No recorded marker for this local activity yet. Unlike side
+                // effects, a missing local-activity marker is NOT non-determinism:
+                // it happens when the activity was still running as the previous
+                // decision task heartbeated (issue #56) — its marker has not been
+                // written to history. Fall through to schedule it, matching Go,
+                // which re-attaches the in-flight execution (laResultCh) or re-runs
+                // the activity rather than failing the workflow.
             }
 
             // Execution mode - schedule local activity
@@ -634,8 +664,16 @@ impl WorkflowContext {
                 }
             };
 
-            // Encode (side_effect_id, result) for marker
-            let details = encode_side_effect_details(side_effect_id, &encoded_result);
+            // Encode (side_effect_id, result) for marker. Go's SideEffect
+            // likewise fails the decision on an encode error; realistically
+            // unreachable for the primitive marker values.
+            let details = match encode_side_effect_details(side_effect_id, &encoded_result) {
+                Ok(bytes) => bytes,
+                Err(e) => panic!(
+                    "Failed to encode side effect marker details for id={}: {}",
+                    side_effect_id, e
+                ),
+            };
 
             // Record marker in history
             let command = RecordMarkerCommand {
@@ -729,7 +767,12 @@ impl WorkflowContext {
             // Value changed, record new marker and update cache
             let new_encoded = self.encode_side_effect_value(id, &new_value);
 
-            let details = encode_mutable_side_effect_details(id, &new_encoded);
+            let details = match encode_mutable_side_effect_details(id, &new_encoded) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    panic!("Failed to encode mutable side effect marker details for id='{id}': {e}")
+                }
+            };
             let command = RecordMarkerCommand {
                 marker_name: MUTABLE_SIDE_EFFECT_MARKER_NAME.to_string(),
                 details,
@@ -761,7 +804,12 @@ impl WorkflowContext {
         // First execution: record initial value
         let result = f();
         let encoded_result = self.encode_side_effect_value(id, &result);
-        let details = encode_mutable_side_effect_details(id, &encoded_result);
+        let details = match encode_mutable_side_effect_details(id, &encoded_result) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                panic!("Failed to encode mutable side effect marker details for id='{id}': {e}")
+            }
+        };
 
         let command = RecordMarkerCommand {
             marker_name: MUTABLE_SIDE_EFFECT_MARKER_NAME.to_string(),
@@ -876,7 +924,12 @@ impl WorkflowContext {
         if !is_replay && version != DEFAULT_VERSION {
             use crate::side_effect_serialization::encode_version_details;
 
-            let details = encode_version_details(change_id, version);
+            let details = match encode_version_details(change_id, version) {
+                Ok(bytes) => bytes,
+                Err(e) => panic!(
+                    "Failed to encode version marker details for change_id='{change_id}': {e}"
+                ),
+            };
             let command = RecordMarkerCommand {
                 marker_name: VERSION_MARKER_NAME.to_string(),
                 details,
@@ -956,13 +1009,57 @@ impl WorkflowContext {
         }
     }
 
-    /// Set a query handler
+    /// Set a query handler.
+    ///
+    /// The handler receives the encoded query arguments and returns either the encoded
+    /// result or a failure reason (Go's `func([]byte) ([]byte, error)`). Use `Ok(bytes)`
+    /// to answer the query and `Err(reason)` to fail it.
     pub fn set_query_handler<F>(&self, query_type: &str, handler: F)
     where
-        F: Fn(Vec<u8>) -> Vec<u8> + Send + Sync + 'static,
+        F: Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     {
         let mut handlers = self.query_handlers.lock().unwrap();
         handlers.insert(query_type.to_string(), Box::new(handler));
+    }
+
+    /// The query types with a registered handler, sorted for stable output.
+    pub fn known_query_types(&self) -> Vec<String> {
+        let handlers = self.query_handlers.lock().unwrap();
+        let mut types: Vec<String> = handlers.keys().cloned().collect();
+        types.sort();
+        types
+    }
+
+    /// Invoke the registered handler for `query_type` against the workflow's current
+    /// state, returning the handler's encoded result.
+    ///
+    /// This reads the live handler registry, so a query issued from a delayed callback
+    /// mid-execution reflects state as of that virtual time, and a query issued after
+    /// completion reflects the final state (Go keeps the workflow state around). An
+    /// unmatched type yields [`QueryError::UnknownQueryType`] listing the known types;
+    /// a handler that returns `Err` yields [`QueryError::HandlerFailed`].
+    pub fn query(&self, query_type: &str, args: Vec<u8>) -> Result<Vec<u8>, QueryError> {
+        let handler = {
+            let handlers = self.query_handlers.lock().unwrap();
+            match handlers.get(query_type) {
+                Some(handler) => handler(args),
+                None => {
+                    // Compute the known types from the guard we already hold — calling
+                    // `known_query_types()` here would re-lock the same (non-reentrant)
+                    // mutex and deadlock.
+                    let mut types: Vec<String> = handlers.keys().cloned().collect();
+                    types.sort();
+                    return Err(QueryError::UnknownQueryType {
+                        query_type: query_type.to_string(),
+                        known_types: types.join(", "),
+                    });
+                }
+            }
+        };
+        handler.map_err(|reason| QueryError::HandlerFailed {
+            query_type: query_type.to_string(),
+            reason,
+        })
     }
 
     /// Upsert (insert or update) workflow search attributes.
@@ -1476,6 +1573,15 @@ impl WorkflowContext {
                 .clone()
         };
 
+        // Get join_wakers Arc (for JoinHandle) so it can park its waker on completion.
+        let join_wakers_arc = {
+            let join_opt = self.join_wakers.lock().unwrap();
+            join_opt
+                .as_ref()
+                .expect("Join wakers not set on WorkflowContext. This is a bug.")
+                .clone()
+        };
+
         // Add task to pending queue WITHOUT locking the dispatcher
         // This avoids deadlock when spawning from within a task
         let pending_tasks_opt = self.pending_spawn_tasks.lock().unwrap();
@@ -1495,16 +1601,22 @@ impl WorkflowContext {
         JoinHandle {
             task_id,
             completed_results: completed_results_arc,
+            join_wakers: join_wakers_arc,
             _phantom: std::marker::PhantomData,
         }
     }
 
     /// Set the dispatcher for this context (for workflow executor)
     pub fn set_dispatcher(&self, dispatcher: Arc<Mutex<WorkflowDispatcher>>) {
-        // Get the dispatcher's pending_tasks and completed_results Arcs to share with context
-        let (pending_tasks_arc, completed_results_arc) = {
+        // Get the dispatcher's pending_tasks, completed_results and join_wakers Arcs to
+        // share with context.
+        let (pending_tasks_arc, completed_results_arc, join_wakers_arc) = {
             let disp = dispatcher.lock().unwrap();
-            (disp.pending_tasks.clone(), disp.get_completed_results_arc())
+            (
+                disp.pending_tasks.clone(),
+                disp.get_completed_results_arc(),
+                disp.get_join_wakers_arc(),
+            )
         };
 
         // Store the dispatcher
@@ -1518,6 +1630,10 @@ impl WorkflowContext {
         // Share the dispatcher's completed_results Arc with context
         let mut completed_opt = self.completed_results.lock().unwrap();
         *completed_opt = Some(completed_results_arc);
+
+        // Share the dispatcher's join_wakers Arc with context
+        let mut join_opt = self.join_wakers.lock().unwrap();
+        *join_opt = Some(join_wakers_arc);
     }
 
     /// Get the dispatcher (for workflow executor)
@@ -1551,6 +1667,10 @@ pub struct LocalActivityOptions {
 pub struct JoinHandle<T> {
     task_id: u64,
     completed_results: Arc<Mutex<HashMap<u64, Box<dyn Any + Send>>>>,
+    // Registry (shared with the dispatcher) where a still-pending join parks its waker,
+    // keyed by the awaited task id, so the pump re-polls this joiner precisely when the
+    // awaited task completes rather than re-polling every blocked task.
+    join_wakers: JoinWakers,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -1562,12 +1682,23 @@ impl<T: Send + 'static> JoinHandle<T> {
     pub async fn join(self) -> Result<T, JoinError> {
         debug!(task_id = self.task_id, "waiting for task to complete");
         // Poll until task is complete
-        poll_fn(|_cx| {
+        poll_fn(|cx| {
             let results = self.completed_results.lock().unwrap();
             if results.contains_key(&self.task_id) {
                 debug!(task_id = self.task_id, "task is complete");
                 Poll::Ready(())
             } else {
+                // Not complete: park our waker on the awaited task's id so the
+                // dispatcher wakes us exactly when it completes (rather than
+                // relying on the pump to re-poll every blocked task each pass).
+                // Hold the completed_results lock across registration so a completion
+                // racing on another thread cannot slip between our check and our
+                // registration and leave us parked forever.
+                let mut parked = self.join_wakers.lock().unwrap();
+                let wakers = parked.entry(self.task_id).or_default();
+                if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                    wakers.push(cx.waker().clone());
+                }
                 Poll::Pending
             }
         })
@@ -1943,6 +2074,13 @@ mod tests {
             original_run_id: None,
             parent_workflow_domain: None,
             retry_policy: None,
+            first_execution_run_id: None,
+            binary_checksum: None,
+            decision_started_event_id: 0,
+            history_bytes_server: 0,
+            history_count: 0,
+            total_history_bytes: 0,
+            last_completion_result: None,
         }
     }
 

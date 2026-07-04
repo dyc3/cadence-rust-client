@@ -11,6 +11,7 @@ pub mod executor;
 pub mod handlers;
 pub mod heartbeat;
 pub mod interceptor;
+pub mod json_history;
 pub mod local_activity_queue;
 pub mod metrics;
 #[cfg(feature = "otel")]

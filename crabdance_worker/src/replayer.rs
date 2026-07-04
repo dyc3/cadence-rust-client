@@ -26,6 +26,7 @@ use crabdance_proto::workflow_service::PollForDecisionTaskResponse;
 
 use crate::executor::cache::WorkflowCache;
 use crate::executor::workflow::WorkflowExecutor;
+use crate::json_history::{extract_history_from_file, extract_history_from_json, JsonHistoryError};
 use crate::local_activity_queue::LocalActivityQueue;
 use crate::registry::Registry;
 use crate::replay_verifier::match_replay_with_history;
@@ -178,11 +179,16 @@ impl WorkflowReplayer {
             workflow_execution_task_list: None,
             scheduled_timestamp: None,
             started_timestamp: None,
+            // The server reports the id one past the last history event; derive it
+            // so a replayed workflow sees the real `history_count` in its
+            // WorkflowInfo. `total_history_bytes` stays deferred (see #103).
+            next_event_id: history.last().map(|e| e.event_id + 1).unwrap_or(0),
+            total_history_bytes: 0,
         };
 
         match executor.execute_decision_task(task).await {
             Err(e) => report(Err(ReplayError::ExecutionFailed(e))),
-            Ok((decisions, _)) => {
+            Ok((decisions, _, _)) => {
                 let ctx = ReplayContext {
                     workflow_type: workflow_type.clone(),
                     workflow_id: workflow_id.clone(),
@@ -196,6 +202,63 @@ impl WorkflowReplayer {
                 }
             }
         }
+    }
+
+    /// Replay a history loaded from an in-memory CLI-format JSON string (the
+    /// `cadence workflow show --output json` shape). Mirrors Go's
+    /// [`ReplayWorkflowHistoryFromJSON`](https://pkg.go.dev/go.uber.org/cadence/internal#WorkflowReplayer.ReplayWorkflowHistoryFromJSON).
+    ///
+    /// A load failure (bad JSON, an unsupported event type, ...) returns
+    /// `Err(JsonHistoryError)`; a successful load returns a [`ReplayReport`]
+    /// whose `outcome` carries any nondeterminism.
+    pub async fn replay_from_json_string(
+        &self,
+        workflow_id: impl Into<String>,
+        run_id: impl Into<String>,
+        json: &str,
+    ) -> Result<ReplayReport, JsonHistoryError> {
+        self.replay_partial_from_json_string(workflow_id, run_id, json, 0)
+            .await
+    }
+
+    /// Replay a history loaded from a CLI-format JSON string up to and including
+    /// `last_event_id` (a `<= 0` cutoff replays the whole history). Mirrors Go's
+    /// `ReplayPartialWorkflowHistoryFromJSON`.
+    pub async fn replay_partial_from_json_string(
+        &self,
+        workflow_id: impl Into<String>,
+        run_id: impl Into<String>,
+        json: &str,
+        last_event_id: i64,
+    ) -> Result<ReplayReport, JsonHistoryError> {
+        let history = extract_history_from_json(json, last_event_id)?;
+        Ok(self.replay_history(workflow_id, run_id, history).await)
+    }
+
+    /// Replay a history loaded from a CLI-format JSON file. Mirrors Go's
+    /// `ReplayWorkflowHistoryFromJSONFile`.
+    pub async fn replay_from_json_file(
+        &self,
+        workflow_id: impl Into<String>,
+        run_id: impl Into<String>,
+        path: &str,
+    ) -> Result<ReplayReport, JsonHistoryError> {
+        self.replay_partial_from_json_file(workflow_id, run_id, path, 0)
+            .await
+    }
+
+    /// Replay a history loaded from a CLI-format JSON file up to and including
+    /// `last_event_id` (a `<= 0` cutoff replays the whole history). Mirrors Go's
+    /// `ReplayPartialWorkflowHistoryFromJSONFile`.
+    pub async fn replay_partial_from_json_file(
+        &self,
+        workflow_id: impl Into<String>,
+        run_id: impl Into<String>,
+        path: &str,
+        last_event_id: i64,
+    ) -> Result<ReplayReport, JsonHistoryError> {
+        let history = extract_history_from_file(path, last_event_id)?;
+        Ok(self.replay_history(workflow_id, run_id, history).await)
     }
 
     /// Replay a batch of histories, returning a report per history in order.

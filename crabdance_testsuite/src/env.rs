@@ -36,9 +36,11 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
+
 use crabdance_core::{WorkflowExecution, WorkflowInfo, WorkflowType};
 use crabdance_workflow::commands::WorkflowCommand;
-use crabdance_workflow::context::WorkflowContext;
+use crabdance_workflow::context::{QueryError, WorkflowContext};
 use crabdance_workflow::future::{
     ActivityFailureInfo, ActivityFailureType, DefaultWorkflowError, WorkflowError,
 };
@@ -291,6 +293,13 @@ impl WorkflowTestEnv {
             original_run_id: None,
             parent_workflow_domain: None,
             retry_policy: None,
+            first_execution_run_id: None,
+            binary_checksum: None,
+            decision_started_event_id: 0,
+            history_bytes_server: 0,
+            history_count: 0,
+            total_history_bytes: 0,
+            last_completion_result: None,
         }
     }
 
@@ -339,12 +348,17 @@ impl WorkflowTestEnv {
         let executed_activities = executed.lock().unwrap().clone();
         let scheduled_task_lists = task_lists.lock().unwrap().clone();
         let commands = driver.recorded_commands();
+        // Retain a context clone so queries can be issued after completion: it shares the
+        // query-handler registry the workflow populated (Go keeps the workflow state
+        // around once the run finishes).
+        let query_context = driver.context();
         TestRunResult {
             outcome,
             executed_activities,
             scheduled_task_lists,
             commands,
             expected_activity_calls: self.expected_activity_calls.clone(),
+            query_context,
         }
     }
 }
@@ -465,6 +479,9 @@ pub struct TestRunResult {
     scheduled_task_lists: HashMap<String, String>,
     commands: Vec<CommandRecord>,
     expected_activity_calls: HashMap<String, usize>,
+    /// A context clone sharing the query-handler registry the workflow populated, so
+    /// queries remain answerable after the run completes.
+    query_context: WorkflowContext,
 }
 
 impl TestRunResult {
@@ -531,6 +548,39 @@ impl TestRunResult {
     /// The full sequence of commands the workflow emitted.
     pub fn commands(&self) -> &[CommandRecord] {
         &self.commands
+    }
+
+    /// Invoke a registered query handler against the workflow's final state, returning
+    /// the handler's raw encoded result (Go's `TestWorkflowEnvironment.QueryWorkflow`).
+    ///
+    /// The handler registry is retained after the run, so this is callable once the
+    /// workflow has completed and reflects the final state. `args` are the raw encoded
+    /// query arguments (or `None` for a no-argument query). An unknown query type
+    /// returns [`QueryError::UnknownQueryType`]; a handler that errors returns
+    /// [`QueryError::HandlerFailed`]. To query *mid-execution* at a chosen virtual time,
+    /// call [`WorkflowContext::query`] from within a
+    /// [`register_delayed_callback`](WorkflowTestEnv::register_delayed_callback).
+    pub fn query_workflow_raw(
+        &self,
+        query_type: &str,
+        args: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, QueryError> {
+        self.query_context
+            .query(query_type, args.unwrap_or_default())
+    }
+
+    /// Like [`query_workflow_raw`](Self::query_workflow_raw), but JSON-deserializes the
+    /// handler's result into `T` for typed assertions.
+    ///
+    /// # Panics
+    /// Panics if the handler's result is not valid JSON for `T` (a test-authoring bug).
+    pub fn query_workflow<T: DeserializeOwned>(
+        &self,
+        query_type: &str,
+        args: Option<Vec<u8>>,
+    ) -> Result<T, QueryError> {
+        let bytes = self.query_workflow_raw(query_type, args)?;
+        Ok(serde_json::from_slice(&bytes).expect("query result should deserialize into T"))
     }
 
     /// Verify every cardinality expectation (`.once()` / `.times(n)`); panics on a
@@ -843,6 +893,110 @@ mod tests {
         });
 
         assert_eq!(run.unwrap_output(), b"Hello, World!".to_vec());
+    }
+
+    #[test]
+    fn query_after_completion_returns_typed_result() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity("work", b"done".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let counter = Arc::new(Mutex::new(0i32));
+            let handler_counter = counter.clone();
+            ctx.set_query_handler("count", move |_args| {
+                Ok(serde_json::to_vec(&*handler_counter.lock().unwrap()).unwrap())
+            });
+
+            *counter.lock().unwrap() += 1;
+            ctx.execute_activity("work", None, Default::default())
+                .await?;
+            *counter.lock().unwrap() += 1;
+            Ok(Vec::new())
+        });
+
+        assert!(run.is_ok());
+        // The query reflects the final state (counter incremented twice).
+        let count: i32 = run.query_workflow("count", None).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn query_from_delayed_callback_reflects_midexecution_state() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+
+        // Capture the query result observed mid-execution at t=15s.
+        let observed = Arc::new(Mutex::new(None::<i32>));
+        let observed_cb = observed.clone();
+        env.register_delayed_callback(Duration::from_secs(15), move |ctx| {
+            let bytes = ctx.query("elapsed_ticks", Vec::new()).unwrap();
+            *observed_cb.lock().unwrap() = Some(serde_json::from_slice(&bytes).unwrap());
+        });
+
+        let run = env.execute(|ctx| async move {
+            let ticks = Arc::new(Mutex::new(0i32));
+            let handler_ticks = ticks.clone();
+            ctx.set_query_handler("elapsed_ticks", move |_args| {
+                Ok(serde_json::to_vec(&*handler_ticks.lock().unwrap()).unwrap())
+            });
+
+            // Advance one tick per 10s sleep. The callback fires at t=15s, after the
+            // first sleep (t=10s) resolves but before the second (t=20s), so it observes
+            // exactly one tick.
+            for _ in 0..3 {
+                ctx.sleep(Duration::from_secs(10)).await;
+                *ticks.lock().unwrap() += 1;
+            }
+            Ok(Vec::new())
+        });
+
+        assert!(run.is_ok());
+        // At t=15s the workflow has completed exactly one 10s sleep, so one tick.
+        assert_eq!(*observed.lock().unwrap(), Some(1));
+        // And the final state has all three ticks.
+        let final_ticks: i32 = run.query_workflow("elapsed_ticks", None).unwrap();
+        assert_eq!(final_ticks, 3);
+    }
+
+    #[test]
+    fn query_unknown_type_returns_clear_error() {
+        let env = WorkflowTestEnv::new();
+        let run = env.execute(|ctx| async move {
+            ctx.set_query_handler("known", |_| Ok(b"ok".to_vec()));
+            Ok(Vec::new())
+        });
+
+        let err = run.query_workflow_raw("mystery", None).unwrap_err();
+        match &err {
+            QueryError::UnknownQueryType {
+                query_type,
+                known_types,
+            } => {
+                assert_eq!(query_type, "mystery");
+                assert!(known_types.contains("known"));
+            }
+            other => panic!("expected UnknownQueryType, got {other:?}"),
+        }
+        // The message lists the known types, mirroring Go.
+        assert!(err.to_string().contains("known"));
+    }
+
+    #[test]
+    fn query_handler_error_propagates_as_failure() {
+        let env = WorkflowTestEnv::new();
+        let run = env.execute(|ctx| async move {
+            ctx.set_query_handler("boom", |_| Err("handler exploded".to_string()));
+            Ok(Vec::new())
+        });
+
+        let err = run.query_workflow_raw("boom", None).unwrap_err();
+        match &err {
+            QueryError::HandlerFailed { query_type, reason } => {
+                assert_eq!(query_type, "boom");
+                assert_eq!(reason, "handler exploded");
+            }
+            other => panic!("expected HandlerFailed, got {other:?}"),
+        }
     }
 
     // Ported from the mimic's `test_workflow_not_registered`: a harness

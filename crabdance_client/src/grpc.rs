@@ -544,6 +544,18 @@ impl WorkflowService for GrpcWorkflowServiceClient {
         Ok(response.into())
     }
 
+    async fn respond_query_task_completed(
+        &self,
+        request: RespondQueryTaskCompletedRequest,
+    ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
+        let pb_request: crabdance_proto::generated::RespondQueryTaskCompletedRequest =
+            request.into();
+
+        let response = retry_call!(self.worker_client.respond_query_task_completed(pb_request))?;
+
+        Ok(response.into())
+    }
+
     async fn poll_for_activity_task(
         &self,
         request: PollForActivityTaskRequest,

@@ -159,10 +159,12 @@ async fn test_signal_handling() {
         scheduled_timestamp: None,
         started_timestamp: None,
         queries: None,
+        next_event_id: 0,
+        total_history_bytes: 0,
     };
 
     // 5. Execute
-    let (decisions, _) = executor.execute_decision_task(task).await.unwrap();
+    let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
 
     // 6. Verify result
     // Should contain CompleteWorkflowExecution decision
@@ -188,7 +190,7 @@ async fn test_query_handling() {
         Box::pin(async move {
             ctx.set_query_handler("get_state", |args| {
                 // Echo args
-                args
+                Ok(args)
             });
 
             // Wait forever (blocked)
@@ -255,10 +257,12 @@ async fn test_query_handling() {
         workflow_execution_task_list: None,
         scheduled_timestamp: None,
         started_timestamp: None,
+        next_event_id: 0,
+        total_history_bytes: 0,
     };
 
     // 6. Execute
-    let (_, query_results) = executor.execute_decision_task(task).await.unwrap();
+    let (_, query_results, _) = executor.execute_decision_task(task).await.unwrap();
 
     // 7. Verify Query Result
     assert!(query_results.contains_key("q1"));

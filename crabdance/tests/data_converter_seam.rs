@@ -76,6 +76,13 @@ fn test_workflow_info() -> WorkflowInfo {
         original_run_id: None,
         parent_workflow_domain: None,
         retry_policy: None,
+        first_execution_run_id: None,
+        binary_checksum: None,
+        decision_started_event_id: 0,
+        history_bytes_server: 0,
+        history_count: 0,
+        total_history_bytes: 0,
+        last_completion_result: None,
     }
 }
 

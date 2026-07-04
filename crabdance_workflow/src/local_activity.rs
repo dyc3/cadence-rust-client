@@ -257,27 +257,97 @@ pub fn decode_local_activity_marker_with(
     }
 }
 
-/// Convert marker data to a result for returning to workflow
+/// Convert marker data to a result for returning to workflow.
+///
+/// A failed marker carries the Go-scheme `(errReason, errJson)` pair recorded on
+/// failure (Go's `localActivityMarkerData.ErrReason`/`ErrJSON`, built from
+/// `getErrorDetails`). Replay reconstructs the typed error from that pair via
+/// [`crabdance_core::construct_error`] — Go's `constructError` — and surfaces it
+/// as the same [`crate::future::ActivityFailureInfo`] the live execution path
+/// produced, so a failed local activity round-trips (reason and structured
+/// details preserved) rather than leaking the raw internal reason string as the
+/// message.
 pub fn marker_data_to_result(
     data: LocalActivityMarkerData,
 ) -> Result<Vec<u8>, crate::future::WorkflowError> {
-    use crate::future::{ActivityFailureInfo, ActivityFailureType};
-
     if let Some(result) = data.result_json {
         Ok(result)
     } else if let Some(reason) = data.err_reason {
+        let details = data.err_json.unwrap_or_default();
         Err(crate::future::WorkflowError::ActivityFailed(
-            ActivityFailureInfo {
-                failure_type: ActivityFailureType::ExecutionFailed,
-                message: reason,
-                details: data.err_json,
-                retryable: false,
-            },
+            reconstruct_activity_failure_info(&reason, &details),
         ))
     } else {
         Err(crate::future::WorkflowError::message(
             "Local activity marker has no result or error",
         ))
+    }
+}
+
+/// Reconstruct the [`crate::future::ActivityFailureInfo`] a failed
+/// local-activity marker represents from its Go-scheme `(reason, details)` pair.
+///
+/// This mirrors the live-execution mapping (the worker's
+/// `activity_error_to_failure_info`): a marker recorded from a given
+/// [`crate::future::ActivityError`] replays to the same failure classification,
+/// message and structured details a Go peer would reconstruct via
+/// `constructError`.
+fn reconstruct_activity_failure_info(
+    reason: &str,
+    details: &[u8],
+) -> crate::future::ActivityFailureInfo {
+    use crate::future::{ActivityFailureInfo, ActivityFailureType, TimeoutType};
+
+    use crabdance_core::{CadenceError, TimeoutType as CoreTimeoutType};
+
+    let non_empty = |bytes: &[u8]| (!bytes.is_empty()).then(|| bytes.to_vec());
+
+    match crabdance_core::construct_error(reason, details) {
+        // Custom errors keep their caller-chosen reason and opaque details, and
+        // are classified as application failures (Go's `NewCustomError`).
+        CadenceError::Custom(err) => ActivityFailureInfo {
+            failure_type: ActivityFailureType::Application,
+            message: err.reason().to_string(),
+            details: non_empty(err.details()),
+            retryable: false,
+        },
+        CadenceError::Canceled(err) => ActivityFailureInfo {
+            failure_type: ActivityFailureType::Cancelled,
+            message: "Activity cancelled".to_string(),
+            details: non_empty(err.details()),
+            retryable: false,
+        },
+        CadenceError::Panic(err) => ActivityFailureInfo {
+            failure_type: ActivityFailureType::Panic,
+            message: err.message().to_string(),
+            details: None,
+            retryable: false,
+        },
+        CadenceError::Timeout(err) => {
+            let timeout_type = match err.timeout_type() {
+                CoreTimeoutType::StartToClose => TimeoutType::StartToClose,
+                CoreTimeoutType::ScheduleToStart => TimeoutType::ScheduleToStart,
+                CoreTimeoutType::ScheduleToClose => TimeoutType::ScheduleToClose,
+                CoreTimeoutType::Heartbeat => TimeoutType::Heartbeat,
+            };
+            ActivityFailureInfo {
+                failure_type: ActivityFailureType::Timeout(timeout_type),
+                message: format!("Activity timed out: {}", err.timeout_type()),
+                details: None,
+                retryable: false,
+            }
+        }
+        // Everything else (Go's generic failure) surfaces as an execution
+        // failure carrying the original message.
+        other => ActivityFailureInfo {
+            failure_type: ActivityFailureType::ExecutionFailed,
+            message: match &other {
+                CadenceError::Generic(err) => err.message().to_string(),
+                _ => other.to_string(),
+            },
+            details: None,
+            retryable: false,
+        },
     }
 }
 
