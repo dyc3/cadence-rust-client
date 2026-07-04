@@ -1551,31 +1551,68 @@ impl WorkflowExecutor {
         };
 
         // Whether this task carries a full history (starts at
-        // WorkflowExecutionStarted) or only an incremental sticky slice — the input
-        // to Go's getOrCreateWorkflowContext sticky-cache disposition below.
+        // WorkflowExecutionStarted) or only an incremental sticky slice, plus the
+        // id of its first event — the inputs to Go's getOrCreateWorkflowContext /
+        // ResetIfStale sticky-cache disposition below.
         let full_history = is_full_history(&events);
+        let is_query = task.query.is_some();
+        let first_event_id = events.first().map(|event| event.event_id).unwrap_or(0);
 
-        // Obtain the engine that folds this task, mirroring Go's
-        // getOrCreateWorkflowContext: a cached engine resumes the incremental
-        // slice (sticky hit); on a cache miss with only an incremental slice
-        // (#127) we fetch full history and rebuild against a fresh engine, instead
-        // of replaying partial history (which misexecutes and self-heals via a
-        // bogus nondeterminism failure).
-        let (engine_arc, from_cache) = if let Some(cached) = self.cache.get(&key) {
-            let execution = cached.execution.lock().unwrap();
-            (execution.engine.clone(), true)
-        } else {
-            if !full_history {
-                // Sticky cache miss on an incremental slice: fetch full history and
-                // rebuild (Go's StickyCacheMiss -> resetHistory).
-                info!(
-                    workflow_id = %workflow_id,
-                    run_id = %run_id,
-                    "sticky cache miss on incremental history; fetching full history to rebuild"
-                );
-                events = self.fetch_full_history(&workflow_id, &run_id).await?;
+        // Decide how to obtain the engine that folds this task, mirroring Go's
+        // getOrCreateWorkflowContext:
+        // - a usable cached engine resumes the incremental slice (sticky hit);
+        // - a stale cached entry (#139) — the slice does not resume at the cached
+        //   boundary — is evicted and rebuilt from full history (Go's ResetIfStale);
+        // - a cache miss on an incremental slice (#127) fetches full history and
+        //   rebuilds against a fresh engine, instead of replaying partial history
+        //   (which misexecutes and self-heals via a bogus nondeterminism failure).
+        let (engine_arc, from_cache) = match self.cache.get(&key) {
+            Some(cached) => {
+                // A cached engine can only fold an incremental slice, and only when
+                // that slice resumes exactly at the cached boundary (Go's
+                // `history.Events[0].EventId == previousStartedEventID + 1`). Query
+                // tasks never advance the boundary and use the cache as-is when it
+                // exists (Go treats query + partial history as a hit without the
+                // staleness check).
+                let use_cache =
+                    !full_history && (is_query || first_event_id == cached.last_event_id + 1);
+                if use_cache {
+                    let execution = cached.execution.lock().unwrap();
+                    (execution.engine.clone(), true)
+                } else {
+                    // Stale / unusable cached state (Go's ResetIfStale.clearState):
+                    // discard the entry and any carried local-activity state — Go
+                    // clears context state wholesale — and rebuild from full history.
+                    warn!(
+                        workflow_id = %workflow_id,
+                        run_id = %run_id,
+                        cached_boundary = cached.last_event_id,
+                        task_first_event_id = first_event_id,
+                        "sticky cache entry cannot resume this task; evicting and rebuilding \
+                         from full history"
+                    );
+                    self.cache.remove(&key);
+                    self.live_local_activities.remove(&key);
+                    if !full_history {
+                        events = self.fetch_full_history(&workflow_id, &run_id).await?;
+                    }
+                    (self.new_engine(), false)
+                }
             }
-            (self.new_engine(), false)
+            None => {
+                if !full_history {
+                    // Sticky cache miss on an incremental slice: fetch full history
+                    // and rebuild (Go's StickyCacheMiss -> resetHistory).
+                    info!(
+                        workflow_id = %workflow_id,
+                        run_id = %run_id,
+                        first_event_id,
+                        "sticky cache miss on incremental history; fetching full history to rebuild"
+                    );
+                    events = self.fetch_full_history(&workflow_id, &run_id).await?;
+                }
+                (self.new_engine(), false)
+            }
         };
 
         debug!(
@@ -5261,6 +5298,18 @@ mod tests {
         workflow_id: &str,
         run_id: &str,
     ) -> WorkflowExecutionKey {
+        seed_sticky_entry_with_boundary(cache, workflow_id, run_id, 0)
+    }
+
+    /// Like [`seed_sticky_entry`] but stamps the cached entry with an explicit
+    /// `last_event_id` boundary, so a test can drive the stale-cache path (#139)
+    /// where an incoming task's first event does not follow the boundary.
+    fn seed_sticky_entry_with_boundary(
+        cache: &WorkflowCache,
+        workflow_id: &str,
+        run_id: &str,
+        last_event_id: i64,
+    ) -> WorkflowExecutionKey {
         let key = WorkflowExecutionKey {
             workflow_id: workflow_id.to_string(),
             run_id: run_id.to_string(),
@@ -5303,7 +5352,7 @@ mod tests {
             key.clone(),
             CachedWorkflow {
                 execution: Arc::new(Mutex::new(execution)),
-                last_event_id: 0,
+                last_event_id,
             },
         );
         key
@@ -6103,6 +6152,55 @@ mod tests {
         assert!(
             fail_reason(&decisions).is_none(),
             "no FailWorkflowExecution should be emitted for a cache miss"
+        );
+    }
+
+    /// #139: a cached entry whose boundary does not match the incoming task's first
+    /// incremental event is stale. The executor must evict it and rebuild from full
+    /// history (Go's ResetIfStale), not fold the divergent slice onto the cached
+    /// engine.
+    #[tokio::test]
+    async fn test_stale_sticky_cache_evicts_and_rebuilds_from_full_history() {
+        let ts = 2_000_000_000_000i64;
+        let service = HistoryFetchService::full(echo_full_history(vec![9], ts));
+        let cache = Arc::new(WorkflowCache::new(10));
+        // Cached boundary is 3, so a resuming task's first event should be 4. Seed a
+        // bogus (empty) engine so that wrongly resuming it would misexecute.
+        let key = seed_sticky_entry_with_boundary(&cache, "stale-wf", "r1", 3);
+        assert!(cache.get(&key).is_some(), "precondition: entry seeded");
+
+        let executor = make_executor_with_cache(echo_registry(), WorkerOptions::default(), cache)
+            .with_service(service.clone());
+
+        // Incremental slice whose first event (id 8) does not follow the boundary
+        // (3 + 1 = 4): stale.
+        let task = decision_task(
+            "stale-wf",
+            "r1",
+            "EchoWf",
+            vec![decision_started(8, ts)],
+            3,
+            8,
+        );
+        let (decisions, _, _) = executor
+            .execute_decision_task(task)
+            .await
+            .expect("stale cache must rebuild from full history");
+
+        assert_eq!(
+            decisions[0].decision_type,
+            crabdance_proto::shared::DecisionType::CompleteWorkflowExecution,
+            "stale cache must be discarded and rebuilt, not resumed: {decisions:?}"
+        );
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![9]),
+            "the echoed input proves the rebuilt full history was folded"
+        );
+        assert_eq!(
+            service.calls(),
+            1,
+            "full history fetched to rebuild the stale entry"
         );
     }
 }
