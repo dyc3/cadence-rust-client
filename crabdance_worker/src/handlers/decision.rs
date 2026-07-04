@@ -3,13 +3,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crabdance_core::{CadenceError, TransportError};
 use crabdance_proto::shared::{DecisionTaskFailedCause, TaskList, TaskListKind};
 use crabdance_proto::workflow_service::*;
 
 use crate::executor::workflow::WorkflowExecutor;
+
+/// Map a decision-task execution error to the failure cause reported to the
+/// server (#113).
+///
+/// Go's client reports most decision failures as
+/// `WorkflowWorkerUnhandledFailure` (`errorToFailDecisionTask`). We additionally
+/// distinguish non-determinism: a divergent replay means the worker's cached /
+/// sticky state is unusable, so we report `ResetStickyTasklist` to drop the
+/// sticky affinity and force a full-history replay on the next attempt. The
+/// Cadence `DecisionTaskFailedCause` enum has no dedicated non-determinism value,
+/// so this is the closest faithful remediation.
+fn map_failure_cause(err: &CadenceError) -> DecisionTaskFailedCause {
+    match err {
+        CadenceError::NonDeterministic(_) => DecisionTaskFailedCause::ResetStickyTasklist,
+        _ => DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure,
+    }
+}
 
 /// Sticky execution parameters attached to decision completions when sticky
 /// execution is enabled (Go's `StickyExecutionAttributes`). When present, the
@@ -190,18 +207,28 @@ impl DecisionTaskHandler {
                 Ok(response?)
             }
             Err(e) => {
-                // Respond with failure
+                // Respond with failure, mapping the error to a specific cause
+                // (#113) instead of always reporting an unhandled failure.
+                let cause = map_failure_cause(&e);
                 let details = Some(format!("Workflow execution failed: {}", e).into_bytes());
-                let _ = self
+                if let Err(respond_err) = self
                     .service
                     .respond_decision_task_failed(build_failed_request(
                         task.task_token,
                         self.identity.clone(),
                         self.binary_checksum.clone(),
-                        DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure,
+                        cause,
                         details,
                     ))
-                    .await;
+                    .await
+                {
+                    // Do not silently drop the respond error (#113): log it so a
+                    // failed RespondDecisionTaskFailed is observable.
+                    warn!(
+                        error = %respond_err,
+                        "failed to respond decision task failed"
+                    );
+                }
 
                 // Still return error to log/metrics
                 Err(e)
@@ -285,6 +312,43 @@ mod tests {
         assert_eq!(req.binary_checksum, "abc123checksum");
         assert_eq!(
             req.cause,
+            DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure
+        );
+    }
+
+    #[test]
+    fn test_non_determinism_maps_to_reset_sticky_tasklist() {
+        let nd = crabdance_core::error::factory::non_deterministic_error(
+            crabdance_core::NonDeterminismReason::Mismatch,
+            "MyWorkflow",
+            "wid",
+            "rid",
+            "tasklist",
+            "domain",
+            None,
+            None,
+        );
+        let err: CadenceError = nd.into();
+        assert_eq!(
+            map_failure_cause(&err),
+            DecisionTaskFailedCause::ResetStickyTasklist
+        );
+    }
+
+    #[test]
+    fn test_generic_error_maps_to_unhandled_failure() {
+        let err = CadenceError::Other("boom".into());
+        assert_eq!(
+            map_failure_cause(&err),
+            DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure
+        );
+    }
+
+    #[test]
+    fn test_deadlock_maps_to_unhandled_failure() {
+        let err = CadenceError::PotentialDeadlock("stuck".to_string());
+        assert_eq!(
+            map_failure_cause(&err),
             DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure
         );
     }
