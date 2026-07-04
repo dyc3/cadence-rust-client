@@ -862,6 +862,12 @@ mod tests {
         ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
             unimplemented!()
         }
+        async fn respond_query_task_completed(
+            &self,
+            _r: RespondQueryTaskCompletedRequest,
+        ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
+            unimplemented!()
+        }
         async fn poll_for_activity_task(
             &self,
             _r: PollForActivityTaskRequest,

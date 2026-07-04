@@ -219,6 +219,12 @@ impl WorkflowService for InlineTaskService {
     ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
         unimplemented!()
     }
+    async fn respond_query_task_completed(
+        &self,
+        _r: RespondQueryTaskCompletedRequest,
+    ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
+        unimplemented!()
+    }
     async fn poll_for_activity_task(
         &self,
         _r: PollForActivityTaskRequest,
@@ -469,6 +475,12 @@ async fn test_completion_request_sets_return_new_decision_task_when_sticky() {
             &self,
             _r: RespondDecisionTaskFailedRequest,
         ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
+            unimplemented!()
+        }
+        async fn respond_query_task_completed(
+            &self,
+            _r: RespondQueryTaskCompletedRequest,
+        ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
             unimplemented!()
         }
         async fn poll_for_activity_task(

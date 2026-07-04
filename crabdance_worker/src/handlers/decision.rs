@@ -72,15 +72,12 @@ impl StickyConfig {
 /// sticky task list) should be verified against a real Cadence server; this only
 /// populates the request the client sends.
 ///
-/// `is_query_only` marks a direct/legacy query decision task — one the server
-/// polled with the singular `query` field set. Go dispatches those through a
-/// separate `RespondQueryTaskCompleted` RPC whose request carries neither
-/// `StickyExecutionAttributes` nor `ReturnNewDecisionTask` (see
-/// `internal_task_handlers.go`, the `task.Query == nil` guards). We do not yet
-/// implement that RPC (issue #60), so until then a query-only task still flows
-/// through this completion builder — but we match Go by omitting the sticky
-/// attributes and the inline-task request, which are meaningless for a query and
-/// would otherwise wrongly repoint the execution's sticky affinity.
+/// Direct/legacy query tasks (the singular `query` field on the poll response) do
+/// not flow through this builder at all — they are answered via a separate
+/// `RespondQueryTaskCompleted` RPC (see [`DecisionTaskHandler::handle_query_task`]),
+/// matching Go's `task.Query == nil` guards in `internal_task_handlers.go`.
+/// Consistent queries (the `queries` map) still ride along on a normal decision
+/// completion here and keep sticky attributes.
 fn build_completed_request(
     task_token: Vec<u8>,
     decisions: Vec<crabdance_proto::shared::Decision>,
@@ -88,11 +85,7 @@ fn build_completed_request(
     binary_checksum: String,
     query_results: HashMap<String, WorkflowQueryResult>,
     sticky: Option<&StickyConfig>,
-    is_query_only: bool,
 ) -> RespondDecisionTaskCompletedRequest {
-    // Query-only tasks never carry sticky attributes or request an inline
-    // decision task, matching Go's separate query-completion path.
-    let sticky = if is_query_only { None } else { sticky };
     RespondDecisionTaskCompletedRequest {
         task_token,
         decisions,
@@ -171,6 +164,23 @@ impl DecisionTaskHandler {
         // `response.DecisionTask`, re-processing the piggybacked task instead of
         // discarding it and polling again. We mirror that loop here so the sticky
         // fast-path is actually exercised.
+        if task.task_token.is_empty() {
+            return Err(CadenceError::Other("Empty task token received".into()));
+        }
+
+        // Direct (legacy) query task: the server polled with the singular `query`
+        // field set. Answer it via `RespondQueryTaskCompleted` and return without
+        // emitting decisions or touching sticky state, mirroring Go's
+        // `task.Query != nil` path in `internal_task_pollers.go` /
+        // `internal_task_handlers.go`. A query task is never piggybacked inline on
+        // a completion response, so this only needs handling before the loop.
+        if task.query.is_some() {
+            self.handle_query_task(task).await?;
+            return Ok(RespondDecisionTaskCompletedResponse {
+                decision_task: None,
+            });
+        }
+
         let mut task = task;
         loop {
             if task.task_token.is_empty() {
@@ -186,10 +196,6 @@ impl DecisionTaskHandler {
                         decision_count = decisions.len(),
                         "responding with decisions"
                     );
-                    // A direct/legacy query task carries the singular `query`
-                    // field; Go omits sticky attributes for it (#125). Capture
-                    // this before `task.task_token` is moved below.
-                    let is_query_only = task.query.is_some();
                     let response = self
                         .service
                         .respond_decision_task_completed(build_completed_request(
@@ -199,7 +205,6 @@ impl DecisionTaskHandler {
                             self.binary_checksum.clone(),
                             query_results,
                             self.sticky.as_ref(),
-                            is_query_only,
                         ))
                         .await;
 
@@ -257,6 +262,85 @@ impl DecisionTaskHandler {
         }
     }
 
+    /// Answer a direct (legacy) query task via `RespondQueryTaskCompleted`.
+    ///
+    /// Rebuilds workflow state (replaying history or resuming the sticky cache),
+    /// evaluates the singular `query`, and responds with the answer or, on any
+    /// failure (unknown query type, handler error, replay/infra error, or a
+    /// panic), a query-failed result carrying the error message. Emits no
+    /// decisions and does not mutate sticky state, matching Go's `completeWorkflow`
+    /// query branch in `internal_task_handlers.go`.
+    async fn handle_query_task(
+        &self,
+        task: PollForDecisionTaskResponse,
+    ) -> Result<(), CadenceError> {
+        let task_token = task.task_token.clone();
+
+        let query_result = match self.execute_query_with_panic_guard(task).await {
+            Ok(result) => result,
+            Err(e) => {
+                // Surface any evaluation failure as a query-failed result rather
+                // than failing the decision task (Go returns
+                // QueryTaskCompletedTypeFailed with the error message).
+                warn!(error = %e, "query task evaluation failed");
+                WorkflowQueryResult {
+                    query_type: None,
+                    answer: None,
+                    error_message: Some(format!("{}", e)),
+                    query_result_type: QueryResultType::Failed,
+                }
+            }
+        };
+
+        let response = self
+            .service
+            .respond_query_task_completed(RespondQueryTaskCompletedRequest {
+                task_token,
+                result: Some(query_result),
+            })
+            .await;
+
+        match &response {
+            Ok(_) => info!("successfully responded to query task"),
+            Err(e) => error!(error = %e, "failed to respond to query task"),
+        }
+
+        response?;
+        Ok(())
+    }
+
+    /// Evaluate a query task under panic protection, translating a caught panic
+    /// into a `CadenceError` so the caller can report a query-failed result
+    /// instead of unwinding the worker loop.
+    async fn execute_query_with_panic_guard(
+        &self,
+        task: PollForDecisionTaskResponse,
+    ) -> Result<WorkflowQueryResult, CadenceError> {
+        let executor = self.executor.clone();
+        let result =
+            std::panic::AssertUnwindSafe(async move { executor.execute_query_task(task).await })
+                .catch_unwind()
+                .await;
+
+        match result {
+            Ok(res) => res,
+            Err(panic_info) => {
+                let panic_msg = if let Some(s) = panic_info.downcast_ref::<String>() {
+                    s.clone()
+                } else if let Some(s) = panic_info.downcast_ref::<&str>() {
+                    s.to_string()
+                } else {
+                    "Unknown panic".to_string()
+                };
+                error!(panic_msg = %panic_msg, "workflow panicked during query");
+                Err(CadenceError::Other(format!(
+                    "Workflow panic: {}",
+                    panic_msg
+                )))
+            }
+        }
+    }
+
     /// Execute a decision task under panic protection, translating a caught panic
     /// into a `CadenceError` so the caller can fail the decision task instead of
     /// unwinding the worker loop.
@@ -309,7 +393,6 @@ mod tests {
             "abc123checksum".to_string(),
             HashMap::new(),
             None,
-            false,
         );
         assert_eq!(req.binary_checksum, "abc123checksum");
         assert_eq!(req.identity, "worker-identity");
@@ -328,7 +411,6 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             Some(&sticky),
-            false,
         );
         let attrs = req
             .sticky_attributes
@@ -357,37 +439,8 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             None,
-            false,
         );
         assert!(req.sticky_attributes.is_none());
-    }
-
-    #[test]
-    fn test_completed_request_omits_sticky_attributes_for_query_only_task() {
-        // A direct query task (singular `query` field set) must not carry sticky
-        // attributes even when sticky execution is enabled, matching Go's
-        // `task.Query == nil` guard in internal_task_handlers.go (#125).
-        let sticky = StickyConfig {
-            task_list: "sticky".to_string(),
-            schedule_to_start_timeout: Duration::from_secs(5),
-        };
-        let req = build_completed_request(
-            vec![1],
-            Vec::new(),
-            "id".to_string(),
-            "cs".to_string(),
-            HashMap::new(),
-            Some(&sticky),
-            true,
-        );
-        assert!(
-            req.sticky_attributes.is_none(),
-            "query-only completion must omit sticky attributes"
-        );
-        assert!(
-            !req.return_new_decision_task,
-            "query-only completion must not request an inline decision task"
-        );
     }
 
     #[test]
@@ -405,7 +458,6 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             Some(&sticky),
-            false,
         );
         assert!(req.return_new_decision_task);
     }
@@ -419,7 +471,6 @@ mod tests {
             "cs".to_string(),
             HashMap::new(),
             None,
-            false,
         );
         assert!(!req.return_new_decision_task);
     }

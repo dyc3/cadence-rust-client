@@ -293,11 +293,40 @@ fn api_decision_to_pb(d: api_types::Decision) -> pb::Decision {
     pb::Decision { attributes }
 }
 
-/// Convert API WorkflowQueryResult to protobuf WorkflowQueryResult
+/// Convert API WorkflowQueryResult to protobuf WorkflowQueryResult.
+///
+/// The API [`api::QueryResultType`] enum (Thrift-style `Answered = 0, Failed = 1`)
+/// does not share discriminants with the protobuf `QueryResultType`
+/// (`Invalid = 0, Answered = 1, Failed = 2`), so map the variants explicitly
+/// rather than casting the discriminant.
 fn api_workflow_query_result_to_pb(qr: api::WorkflowQueryResult) -> pb::WorkflowQueryResult {
+    let result_type = match qr.query_result_type {
+        api::QueryResultType::Answered => pb::QueryResultType::Answered,
+        api::QueryResultType::Failed => pb::QueryResultType::Failed,
+    };
     pb::WorkflowQueryResult {
-        result_type: qr.query_result_type as i32,
+        result_type: result_type as i32,
         answer: bytes_to_payload(qr.answer),
         error_message: qr.error_message.unwrap_or_default(),
+    }
+}
+
+// ============================================================================
+// Respond Query Task Completed
+// ============================================================================
+
+impl From<api::RespondQueryTaskCompletedRequest> for pb::RespondQueryTaskCompletedRequest {
+    fn from(req: api::RespondQueryTaskCompletedRequest) -> Self {
+        pb::RespondQueryTaskCompletedRequest {
+            task_token: req.task_token,
+            result: req.result.map(api_workflow_query_result_to_pb),
+            worker_version_info: None,
+        }
+    }
+}
+
+impl From<pb::RespondQueryTaskCompletedResponse> for api::RespondQueryTaskCompletedResponse {
+    fn from(_: pb::RespondQueryTaskCompletedResponse) -> Self {
+        api::RespondQueryTaskCompletedResponse {}
     }
 }

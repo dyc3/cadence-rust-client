@@ -41,6 +41,47 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
+/// Reserved query-id under which a direct (legacy) query task's single answer is
+/// returned from [`WorkflowExecutor::execute_decision_task`].
+///
+/// A direct query arrives on the singular `query` field of the poll response and
+/// has no server-assigned query id (unlike the consistent-query `queries` map),
+/// so its result is keyed under this sentinel for
+/// [`WorkflowExecutor::execute_query_task`] to unwrap.
+const DIRECT_QUERY_RESULT_KEY: &str = "__direct_query__";
+
+/// Evaluate a single query against the workflow's registered query handlers,
+/// producing the [`WorkflowQueryResult`] to report to the server. A missing
+/// handler or a handler error both yield a `Failed` result carrying the error
+/// message, mirroring Go's query evaluation.
+fn evaluate_query(
+    handlers: &HashMap<String, crabdance_workflow::context::QueryHandler>,
+    query: &crabdance_proto::workflow_service::WorkflowQuery,
+) -> WorkflowQueryResult {
+    match handlers.get(&query.query_type) {
+        Some(handler) => match handler(query.query_args.clone().unwrap_or_default()) {
+            Ok(result_data) => WorkflowQueryResult {
+                query_type: Some(query.query_type.clone()),
+                answer: Some(result_data),
+                error_message: None,
+                query_result_type: QueryResultType::Answered,
+            },
+            Err(reason) => WorkflowQueryResult {
+                query_type: Some(query.query_type.clone()),
+                answer: None,
+                error_message: Some(reason),
+                query_result_type: QueryResultType::Failed,
+            },
+        },
+        None => WorkflowQueryResult {
+            query_type: Some(query.query_type.clone()),
+            answer: None,
+            error_message: Some(format!("Unknown query type: {}", query.query_type)),
+            query_result_type: QueryResultType::Failed,
+        },
+    }
+}
+
 /// Convert ActivityError to ActivityFailureInfo
 fn activity_error_to_failure_info(error: &crate::registry::ActivityError) -> ActivityFailureInfo {
     use crate::registry::ActivityError;
@@ -1171,6 +1212,24 @@ impl WorkflowExecutor {
         result
     }
 
+    /// Execute a direct (legacy) query task: rebuild workflow state from history
+    /// (or the sticky cache) and evaluate the singular `query` on the task,
+    /// returning the answer without emitting any decisions or mutating the sticky
+    /// cache. Mirrors Go's query path in `internal_task_handlers.go`.
+    ///
+    /// The caller is expected to pass a task with `query` set; the direct-query
+    /// short-circuit in [`Self::execute_decision_task`] guarantees the reserved
+    /// `DIRECT_QUERY_RESULT_KEY` entry is present in the result map.
+    pub async fn execute_query_task(
+        &self,
+        task: PollForDecisionTaskResponse,
+    ) -> Result<WorkflowQueryResult, CadenceError> {
+        let (_decisions, mut query_results) = self.execute_decision_task(task).await?;
+        query_results
+            .remove(DIRECT_QUERY_RESULT_KEY)
+            .ok_or_else(|| CadenceError::Other("query task produced no query result".to_string()))
+    }
+
     async fn execute_decision_task_inner(
         &self,
         task: PollForDecisionTaskResponse,
@@ -1779,34 +1838,27 @@ impl WorkflowExecutor {
 
         // Handle Query
         let mut query_results = HashMap::new();
+
+        // Direct (legacy) query task: the server polled with the singular `query`
+        // field set (Go's `task.Query != nil`). Evaluate the single query against
+        // the replayed state and return immediately WITHOUT emitting decisions or
+        // mutating the sticky cache — matching Go's query path in
+        // `internal_task_handlers.go`, which builds a `RespondQueryTaskCompleted`
+        // request and never touches sticky state for query tasks. The single
+        // answer is surfaced under [`DIRECT_QUERY_RESULT_KEY`] for
+        // [`WorkflowExecutor::execute_query_task`] to unwrap.
+        if let Some(query) = &task.query {
+            let handlers = query_handlers_arc.lock().unwrap();
+            let answer = evaluate_query(&handlers, query);
+            drop(handlers);
+            query_results.insert(DIRECT_QUERY_RESULT_KEY.to_string(), answer);
+            return Ok((Vec::new(), query_results));
+        }
+
         if let Some(queries) = &task.queries {
             let handlers = query_handlers_arc.lock().unwrap();
             for (id, query) in queries {
-                if let Some(handler) = handlers.get(&query.query_type) {
-                    let answer = match handler(query.query_args.clone().unwrap_or_default()) {
-                        Ok(result_data) => WorkflowQueryResult {
-                            query_type: Some(query.query_type.clone()),
-                            answer: Some(result_data),
-                            error_message: None,
-                            query_result_type: QueryResultType::Answered,
-                        },
-                        Err(reason) => WorkflowQueryResult {
-                            query_type: Some(query.query_type.clone()),
-                            answer: None,
-                            error_message: Some(reason),
-                            query_result_type: QueryResultType::Failed,
-                        },
-                    };
-                    query_results.insert(id.clone(), answer);
-                } else {
-                    let answer = WorkflowQueryResult {
-                        query_type: Some(query.query_type.clone()),
-                        answer: None,
-                        error_message: Some(format!("Unknown query type: {}", query.query_type)),
-                        query_result_type: QueryResultType::Failed,
-                    };
-                    query_results.insert(id.clone(), answer);
-                }
+                query_results.insert(id.clone(), evaluate_query(&handlers, query));
             }
         }
 

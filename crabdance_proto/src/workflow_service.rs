@@ -241,6 +241,26 @@ pub struct RespondDecisionTaskFailedRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RespondDecisionTaskFailedResponse {}
 
+/// Respond query task completed request.
+///
+/// Sent to answer a *direct* (legacy) query task — a decision task the server
+/// polled with the singular `query` field set (Go's `task.Query != nil`). Unlike
+/// a normal decision completion, this request emits no decisions and carries no
+/// sticky attributes; it only reports the query answer (or a query-failed
+/// result) via the `result` field. Mirrors the api-v1
+/// `RespondQueryTaskCompletedRequest`, which wraps a [`WorkflowQueryResult`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RespondQueryTaskCompletedRequest {
+    pub task_token: Vec<u8>,
+    /// The query outcome: an answer with `QueryResultType::Answered`, or an error
+    /// message with `QueryResultType::Failed`.
+    pub result: Option<WorkflowQueryResult>,
+}
+
+/// Respond query task completed response
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RespondQueryTaskCompletedResponse {}
+
 /// Poll for activity task request
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PollForActivityTaskRequest {
@@ -845,6 +865,14 @@ pub trait WorkflowService: Send + Sync {
         &self,
         request: RespondDecisionTaskFailedRequest,
     ) -> Result<RespondDecisionTaskFailedResponse, Self::Error>;
+
+    /// Answer a direct (legacy) query task — a decision task polled with the
+    /// singular `query` field set. Emits no decisions; reports only the query
+    /// answer or a query-failed result.
+    async fn respond_query_task_completed(
+        &self,
+        request: RespondQueryTaskCompletedRequest,
+    ) -> Result<RespondQueryTaskCompletedResponse, Self::Error>;
 
     async fn poll_for_activity_task(
         &self,
