@@ -362,39 +362,44 @@ impl ExecutionContext {
         // (see `panic_capture`). Previously the panic surfaced as a `JoinError` on the
         // awaiting thread, which could not be correlated with the capture, leaving the
         // stack empty (issue #100).
-        match tokio::time::timeout(remaining, async move {
-            let handle = tokio::spawn(async move {
-                match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-                    Ok(activity_result) => activity_result,
-                    Err(panic_payload) => {
-                        let panic_msg = crate::panic_capture::panic_message(panic_payload.as_ref());
-                        // The hook stashed the backtrace on this task's thread during
-                        // unwinding; recover it now (empty only if unavailable).
-                        let stack_trace =
-                            crate::panic_capture::take_captured_backtrace().unwrap_or_default();
-                        Err(ActivityError::panicked(
-                            format!("Activity panicked: {panic_msg}"),
-                            stack_trace,
-                        ))
-                    }
+        let handle = tokio::spawn(async move {
+            match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+                Ok(activity_result) => activity_result,
+                Err(panic_payload) => {
+                    let panic_msg = crate::panic_capture::panic_message(panic_payload.as_ref());
+                    // The hook stashed the backtrace on this task's thread during
+                    // unwinding; recover it now (empty only if unavailable).
+                    let stack_trace =
+                        crate::panic_capture::take_captured_backtrace().unwrap_or_default();
+                    Err(ActivityError::panicked(
+                        format!("Activity panicked: {panic_msg}"),
+                        stack_trace,
+                    ))
                 }
-            });
+            }
+        });
+
+        // Retain an abort handle so a schedule-to-close timeout can *stop* the
+        // still-running activity rather than detaching it. Dropping the timed-out
+        // `JoinHandle` alone leaves the spawned task running to completion in the
+        // background, with its side effects; Go cancels the activity's context on
+        // schedule-to-close timeout, and aborting the tokio task is the equivalent —
+        // the activity is halted at its next await point (issue #110).
+        let abort_handle = handle.abort_handle();
+        match tokio::time::timeout(remaining, handle).await {
+            Ok(Ok(result)) => result,
             // A `JoinError` here is not a panic (those are caught above) but a task
             // abort/cancel; surface it as a panic error with no stack.
-            match handle.await {
-                Ok(result) => result,
-                Err(join_err) => Err(ActivityError::panicked(
-                    format!("Activity task failed: {join_err}"),
-                    String::new(),
-                )),
-            }
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(ActivityError::Timeout(
-                crabdance_proto::shared::TimeoutType::ScheduleToClose,
+            Ok(Err(join_err)) => Err(ActivityError::panicked(
+                format!("Activity task failed: {join_err}"),
+                String::new(),
             )),
+            Err(_) => {
+                abort_handle.abort();
+                Err(ActivityError::Timeout(
+                    crabdance_proto::shared::TimeoutType::ScheduleToClose,
+                ))
+            }
         }
     }
 }
@@ -560,7 +565,7 @@ mod tests {
     use crabdance_workflow::LocalActivityOptions;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::time::{Duration, SystemTime};
     use tokio::sync::oneshot;
 
@@ -1512,6 +1517,88 @@ mod tests {
         assert!(
             elapsed >= TIMEOUT && elapsed < TIMEOUT + Duration::from_secs(1),
             "timeout must fire at the configured duration (elapsed {elapsed:?})"
+        );
+
+        handle.abort();
+    }
+
+    // Activity that sleeps far past any reasonable timeout and, only if it is
+    // ever allowed to finish, records a side effect via a shared flag. A correctly
+    // aborted (not merely detached) timed-out activity never sets the flag.
+    #[derive(Clone)]
+    struct SlowSideEffectActivity {
+        completed: Arc<AtomicBool>,
+    }
+    impl Activity for SlowSideEffectActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let completed = self.completed.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                // Side effect: only runs if the activity was allowed to complete.
+                completed.store(true, Ordering::SeqCst);
+                Ok(b"done".to_vec())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_timed_out_local_activity_is_aborted_not_detached() {
+        // Regression for issue #110: on schedule-to-close timeout the spawned
+        // activity task must be aborted, not detached. A detached task would keep
+        // running to completion in the background and fire its side effect; an
+        // aborted one never does.
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        let completed = Arc::new(AtomicBool::new(false));
+        registry.register_activity(
+            "SlowSideEffect",
+            Box::new(SlowSideEffectActivity {
+                completed: completed.clone(),
+            }),
+        );
+
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = LocalActivityTask {
+            activity_id: "slow-side-effect".to_string(),
+            activity_type: "SlowSideEffect".to_string(),
+            args: None,
+            options: LocalActivityOptions {
+                schedule_to_close_timeout: TIMEOUT,
+                retry_policy: None,
+            },
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            result_sender: result_tx,
+        };
+        queue.send(task).expect("send task");
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        // The activity times out at the configured deadline.
+        let result = result_rx.await.expect("receive result");
+        assert!(
+            matches!(result, Err(ActivityError::Timeout(_))),
+            "slow activity must time out, got {result:?}"
+        );
+
+        // Advance virtual time well past the activity's 3600s sleep. Had the
+        // timed-out task been merely detached, it would now have completed and set
+        // the flag; an aborted task stays stopped.
+        tokio::time::sleep(Duration::from_secs(7200)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "timed-out local activity must be aborted, not left running to completion"
         );
 
         handle.abort();
