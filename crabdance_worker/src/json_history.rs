@@ -578,6 +578,29 @@ fn decode_b64_opt(
     }
 }
 
+/// Normalize a CLI-JSON `control` field to the representation replay
+/// correlation expects (#146).
+///
+/// `control` is Thrift `binary`, so the CLI base64-encodes it like every other
+/// byte payload — but the internal model keeps it as a `String`, and the gRPC
+/// pb→api path yields the UTF-8 id this client generated (e.g. `"sig-0"`).
+/// The signal/cancel replay correlation in the executor keys pre-initiated
+/// state machines by that id, so a base64 form passed through undecoded can
+/// never match. Decode the base64 and keep the decoded string when it is valid
+/// UTF-8; anything else (not base64, or non-UTF-8 bytes) keeps the raw CLI
+/// string, which is lossless and — like the gRPC path's lossy decode of
+/// non-UTF-8 bytes — cannot be a worker-generated id anyway.
+fn decode_control(value: &Option<String>) -> Option<String> {
+    let raw = value.as_ref()?;
+    match BASE64.decode(raw) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(decoded) => Some(decoded),
+            Err(_) => Some(raw.clone()),
+        },
+        Err(_) => Some(raw.clone()),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawWorkflowType {
@@ -1265,7 +1288,7 @@ impl RawStartChildWorkflowInitiated {
                 None => None,
             },
             parent_close_policy: None,
-            control: self.control.clone(),
+            control: decode_control(&self.control),
         })
     }
 }
@@ -1494,7 +1517,7 @@ impl RawSignalExternalInitiated {
             signal_name: self.signal_name.clone(),
             input: decode_b64_opt("input", event_id, &self.input)?,
             decision_task_completed_event_id: self.decision_task_completed_event_id,
-            control: self.control.clone(),
+            control: decode_control(&self.control),
             child_workflow_only: self.child_workflow_only,
             domain: self.domain.clone(),
         })
@@ -1520,7 +1543,7 @@ impl RawExternalWorkflowSignaled {
             initiated_event_id: self.initiated_event_id,
             domain: self.domain.clone(),
             workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
-            control: self.control.clone(),
+            control: decode_control(&self.control),
         }
     }
 }
@@ -1546,7 +1569,7 @@ impl RawRequestCancelExternalInitiated {
             decision_task_completed_event_id: self.decision_task_completed_event_id,
             domain: self.domain.clone(),
             workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
-            control: self.control.clone(),
+            control: decode_control(&self.control),
             child_workflow_only: self.child_workflow_only,
         }
     }
@@ -2086,6 +2109,110 @@ mod tests {
     fn invalid_json_errors() {
         let err = extract_history_from_json("not json", 0).unwrap_err();
         assert!(matches!(err, JsonHistoryError::Json(_)));
+    }
+
+    /// The CLI base64-encodes `control` (Thrift binary), but the gRPC pb→api
+    /// path yields the UTF-8 id (`"sig-0"`), and control-based signal/cancel
+    /// replay correlation keys state machines by that id. The loader must
+    /// therefore decode base64 control back to the UTF-8 string on every
+    /// control carrier it parses (#146). `"c2lnLTA="` == b"sig-0",
+    /// `"Y2FuY2VsLTA="` == b"cancel-0", `"MA=="` == b"0".
+    #[test]
+    fn base64_control_fields_decode_to_utf8_ids() {
+        let json = r#"[
+            {"eventId":5,"eventType":"SignalExternalWorkflowExecutionInitiated",
+             "signalExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,
+                "workflowExecution":{"workflowId":"other-wf"},
+                "signalName":"go","control":"c2lnLTA="}},
+            {"eventId":6,"eventType":"ExternalWorkflowExecutionSignaled",
+             "externalWorkflowExecutionSignaledEventAttributes":{
+                "initiatedEventId":5,"control":"c2lnLTA="}},
+            {"eventId":7,"eventType":"RequestCancelExternalWorkflowExecutionInitiated",
+             "requestCancelExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,
+                "workflowExecution":{"workflowId":"other-wf"},
+                "control":"Y2FuY2VsLTA="}},
+            {"eventId":8,"eventType":"StartChildWorkflowExecutionInitiated",
+             "startChildWorkflowExecutionInitiatedEventAttributes":{
+                "domain":"d","workflowId":"child-1","workflowType":{"name":"ChildFlow"},
+                "decisionTaskCompletedEventId":4,"control":"MA=="}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        match &events[0].attributes {
+            Some(EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+                assert_eq!(a.control.as_deref(), Some("sig-0"));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[1].attributes {
+            Some(EventAttributes::ExternalWorkflowExecutionSignaledEventAttributes(a)) => {
+                assert_eq!(a.control.as_deref(), Some("sig-0"));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[2].attributes {
+            Some(
+                EventAttributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a),
+            ) => {
+                assert_eq!(a.control.as_deref(), Some("cancel-0"));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[3].attributes {
+            Some(EventAttributes::StartChildWorkflowExecutionInitiatedEventAttributes(a)) => {
+                assert_eq!(a.control.as_deref(), Some("0"));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    /// A control payload whose base64 decodes to non-UTF-8 bytes — or that is
+    /// not base64 at all — is kept verbatim: lossless, and never a
+    /// worker-generated id, so correlation semantics are unchanged (#146).
+    #[test]
+    fn undecodable_control_fields_are_kept_verbatim() {
+        // "//4=" decodes to [0xFF, 0xFE], which is not valid UTF-8; "sig-0"
+        // is not valid base64 ('-' is outside the standard alphabet).
+        let json = r#"[
+            {"eventId":5,"eventType":"SignalExternalWorkflowExecutionInitiated",
+             "signalExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,
+                "workflowExecution":{"workflowId":"other-wf"},
+                "signalName":"go","control":"//4="}},
+            {"eventId":7,"eventType":"RequestCancelExternalWorkflowExecutionInitiated",
+             "requestCancelExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,
+                "workflowExecution":{"workflowId":"other-wf"},
+                "control":"sig-0"}},
+            {"eventId":8,"eventType":"SignalExternalWorkflowExecutionInitiated",
+             "signalExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,
+                "workflowExecution":{"workflowId":"other-wf"},
+                "signalName":"go"}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        match &events[0].attributes {
+            Some(EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+                assert_eq!(a.control.as_deref(), Some("//4="));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[1].attributes {
+            Some(
+                EventAttributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a),
+            ) => {
+                assert_eq!(a.control.as_deref(), Some("sig-0"));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        // An absent control stays absent.
+        match &events[2].attributes {
+            Some(EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+                assert_eq!(a.control, None);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
     }
 
     fn err_display_contains(needle: &str, err: &JsonHistoryError) -> bool {
