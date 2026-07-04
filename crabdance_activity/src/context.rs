@@ -317,13 +317,6 @@ impl Default for ActivityOptions {
     }
 }
 
-/// Activity registration options
-#[derive(Debug, Clone, Default)]
-pub struct ActivityRegisterOptions {
-    pub name: Option<String>,
-    pub disable_already_registered_check: bool,
-}
-
 /// Error indicating activity result is pending (async completion).
 ///
 /// An activity can return this to indicate it will complete asynchronously, then be
@@ -414,24 +407,6 @@ impl Timer for NoopTimer {
 struct NoopGauge;
 impl Gauge for NoopGauge {
     fn update(&self, _value: f64) {}
-}
-
-/// Register an activity globally
-pub fn register<F, R>(_activity_fn: F)
-where
-    F: Fn(&ActivityContext) -> R + Send + Sync + 'static,
-    R: Send + 'static,
-{
-    // TODO: Implement global activity registration
-}
-
-/// Register an activity with options globally
-pub fn register_with_options<F, R>(_activity_fn: F, _options: ActivityRegisterOptions)
-where
-    F: Fn(&ActivityContext) -> R + Send + Sync + 'static,
-    R: Send + 'static,
-{
-    // TODO: Implement global activity registration with options
 }
 
 /// Get activity info from context (convenience function)
