@@ -6356,6 +6356,142 @@ mod tests {
         );
     }
 
+    /// Fans out one spawned concurrent branch per input byte — each branch runs
+    /// an activity — then joins the branches in creation order and concatenates
+    /// their results. The branch *structure* is derived from the input, so a
+    /// re-execution that loses the args takes a different shape (it fails up
+    /// front instead of fanning out) and leaves the recorded
+    /// `ActivityTaskScheduled` machines unclaimed.
+    #[derive(Clone)]
+    struct FanOutPerInputByteWorkflow;
+
+    impl Workflow for FanOutPerInputByteWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let input = input.ok_or_else(|| {
+                    crate::registry::WorkflowError::message("missing input on sticky re-execution")
+                })?;
+                let mut handles = Vec::new();
+                for _ in &input {
+                    let ctx_clone = ctx.clone();
+                    handles.push(ctx.spawn(async move {
+                        ctx_clone
+                            .execute_activity(
+                                "test_activity",
+                                None,
+                                crabdance_core::ActivityOptions::default(),
+                            )
+                            .await
+                    }));
+                }
+                let mut out = Vec::new();
+                for handle in handles {
+                    let result = handle.join().await.map_err(|e| {
+                        crate::registry::WorkflowError::message(format!("join failed: {e}"))
+                    })??;
+                    out.extend_from_slice(&result);
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    /// #140: a genuine sticky cache hit on a workflow with *concurrent branches*
+    /// must re-claim every pre-initiated machine built from the replayed slice.
+    /// The first (full-history) task fans out two spawned branches, each
+    /// scheduling an activity; the second task arrives as an incremental slice
+    /// resuming exactly at the cached boundary (a genuine hit — the executor has
+    /// no WorkflowService, so any cache miss would fail the history fetch) and
+    /// carries both recorded `ActivityTaskScheduled` events plus their
+    /// completions. Deterministic re-execution must re-claim both machines and
+    /// complete; before the #141 fix the hit path rebuilt the args from the
+    /// (started-event-less) slice, the workflow re-ran with `None` input, took a
+    /// different branch shape, and the unclaimed machines failed the task as
+    /// nondeterministic ("missing replay decision") under the default
+    /// `BlockWorkflow` policy — which would surface here as an `Err`.
+    #[tokio::test]
+    async fn test_sticky_cache_hit_with_concurrent_branches_reclaims_preinitiated_machines() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("FanOutWf", Box::new(FanOutPerInputByteWorkflow));
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        // Two input bytes => two concurrent branches => two parallel activities.
+        let input = vec![41u8, 42];
+
+        // Task 1: full history. Both branches schedule their activity in this
+        // one task (the dispatcher drains spawned tasks in creation order), then
+        // the workflow blocks joining them, so the engine is cached at boundary 3.
+        let task1_events = vec![
+            started_with_input("FanOutWf", input, t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let task1 = decision_task("sticky-fanout-wf", "r1", "FanOutWf", task1_events, 0, 3);
+        let (decisions1, _, _) = executor
+            .execute_decision_task(task1)
+            .await
+            .expect("first task fans out the branches");
+        let scheduled: Vec<_> = decisions1
+            .iter()
+            .filter(|d| {
+                d.decision_type == crabdance_proto::shared::DecisionType::ScheduleActivityTask
+            })
+            .collect();
+        assert_eq!(
+            scheduled.len(),
+            2,
+            "both concurrent branches must schedule their activity on the first \
+             task: {decisions1:?}"
+        );
+        let key = WorkflowExecutionKey {
+            workflow_id: "sticky-fanout-wf".to_string(),
+            run_id: "r1".to_string(),
+        };
+        assert!(
+            cache.get(&key).is_some(),
+            "the blocked fan-out workflow must be cached for a sticky follow-up"
+        );
+
+        // Task 2: incremental slice resuming at id 4 = cached boundary 3 + 1 (a
+        // genuine sticky hit). It records both scheduled machines and completes
+        // both activities, so re-execution must re-claim both and complete.
+        let task2_events = vec![
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            activity_scheduled(6, "1", "test_activity", t1),
+            activity_completed(7, 5, t2),
+            activity_completed(8, 6, t2),
+            decision_scheduled(9, t2),
+            decision_started(10, t2),
+        ];
+        let task2 = decision_task("sticky-fanout-wf", "r1", "FanOutWf", task2_events, 3, 10);
+        let (decisions2, _, _) = executor.execute_decision_task(task2).await.expect(
+            "sticky hit with concurrent branches must re-claim the pre-initiated \
+             machines instead of failing as nondeterministic",
+        );
+
+        assert_eq!(
+            decisions2[0].decision_type,
+            crabdance_proto::shared::DecisionType::CompleteWorkflowExecution,
+            "the fan-out workflow completes on the sticky follow-up: {decisions2:?}"
+        );
+        // Each recorded completion carries [1, 2, 3]; both branches must have
+        // resolved from the replayed slice, in creation order.
+        assert_eq!(
+            complete_result(&decisions2),
+            Some(vec![1, 2, 3, 1, 2, 3]),
+            "both branch results must come from the recorded activity completions"
+        );
+    }
+
     /// The propagation seed extracted from the started event's header survives a
     /// sticky continuation (issue #39): the incremental slice has no started
     /// event, so the second activity's schedule header can only come from the
