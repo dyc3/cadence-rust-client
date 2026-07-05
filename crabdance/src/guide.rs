@@ -48,7 +48,7 @@ pub mod getting_started {
     //!
     //! - A **workflow** *orchestrates*. It is durable, deterministic control flow: it
     //!   decides what to do and in what order, waits for things, and handles failures.
-    //!   It must never do I/O or read the wall clock directly (see [`determinism`]).
+    //!   It must never do I/O or read the wall clock directly (see [`determinism`](crate::guide::determinism)).
     //! - An **activity** does the actual *work* — the I/O, the API calls, the database
     //!   writes. Activities can fail, so Cadence retries them until they succeed (or a
     //!   retry policy gives up). They should therefore be idempotent.
@@ -65,7 +65,7 @@ pub mod getting_started {
     //! same" logical workflow twice collapses to one execution under the configured
     //! reuse policy. The **Run ID** is a UUID the server assigns to each *attempt*
     //! (a new one on every start, retry, reset, and continue-as-new). Keep these
-    //! straight — [`determinism`] and [`patterns::idempotency`] both hinge on it.
+    //! straight — [`determinism`](crate::guide::determinism) and [`patterns::idempotency`](crate::guide::patterns::idempotency) both hinge on it.
     //!
     //! > *Porting from the Go client?* The four roles map one-to-one. `worker.Worker`
     //! > becomes [`CadenceWorker`](crate::worker::CadenceWorker), `client.Client`
@@ -107,7 +107,7 @@ pub mod getting_started {
     //! ## Run the examples
     //!
     //! The fastest way to see all of this working end-to-end is the examples crate.
-    //! Each cookbook in [`patterns`] has a runnable counterpart:
+    //! Each cookbook in [`patterns`](crate::guide::patterns) has a runnable counterpart:
     //!
     //! ```text
     //! cargo run -p crabdance_examples --bin payment_idempotency
@@ -125,7 +125,7 @@ pub mod getting_started {
     //! ## Start a workflow from a client
     //!
     //! A worker hosts the code; a client kicks it off. Connecting and starting looks
-    //! like this (see [`workflows`] and [`no_macros`] for the worker side):
+    //! like this (see [`workflows`](crate::guide::workflows) and [`no_macros`](crate::guide::no_macros) for the worker side):
     //!
     //! ```no_run
     //! # use crabdance::prelude::*;
@@ -151,7 +151,7 @@ pub mod getting_started {
     //! ```
     //!
     //! `start_workflow` returns as soon as the server has accepted the workflow — it
-    //! does not wait for it to finish. From here, continue to [`workflows`] to write
+    //! does not wait for it to finish. From here, continue to [`workflows`](crate::guide::workflows) to write
     //! the `checkout` workflow itself.
 }
 
@@ -260,7 +260,7 @@ pub mod workflows {
     //!
     //! Because the workflow re-executes from history on every replay, keep the *whole*
     //! body deterministic — that constraint governs everything above and is the subject
-    //! of the next page, [`determinism`].
+    //! of the next page, [`determinism`](crate::guide::determinism).
 }
 
 pub mod activities {
@@ -270,7 +270,7 @@ pub mod activities {
     //! I/O, sending email. Unlike workflows, activity code has *no* determinism
     //! constraint — use threads, random numbers, the clock, whatever you like. The
     //! trade-off is that an activity can fail and be retried, possibly on a different
-    //! worker, so it should be **idempotent** (see [`patterns::idempotency`]).
+    //! worker, so it should be **idempotent** (see [`patterns::idempotency`](crate::guide::patterns::idempotency)).
     //!
     //! An activity is an `async fn` annotated with `#[activity]`. Its first argument is
     //! an [`ActivityContext`](crate::activity::ActivityContext); the rest is the input.
@@ -331,7 +331,7 @@ pub mod activities {
     //! # }
     //! ```
     //!
-    //! See [`error_handling`] for how an activity marks a failure retryable or fatal.
+    //! See [`error_handling`](crate::guide::error_handling) for how an activity marks a failure retryable or fatal.
     //!
     //! ## Heartbeats
     //!
@@ -454,7 +454,7 @@ pub mod determinism {
     //! - **Background tasks and real sleeps**: `tokio::spawn`, `tokio::time::sleep`,
     //!   `std::thread`. Use the dispatcher-driven equivalents — spawn via the workflow
     //!   API, and sleep with [`ctx.sleep`](crate::workflow::WorkflowContext::sleep) (see
-    //!   [`timers`]).
+    //!   [`timers`](crate::guide::timers)).
     //! - **Direct I/O**: network, disk, DB. That is exactly what activities are for.
     //! - **Unordered iteration**: iterating a `HashMap` visits keys in a random order
     //!   that can differ between replays. Sort first, or use an ordered collection.
@@ -615,8 +615,8 @@ pub mod signals_and_queries {
     //! ```
     //!
     //! This exact shape drives the payment-confirmation and onboarding-reminder
-    //! integration tests. See [`timers`] for more on the durable timer half of the
-    //! race, and [`patterns::long_running_timers`] for the long-horizon version.
+    //! integration tests. See [`timers`](crate::guide::timers) for more on the durable timer half of the
+    //! race, and [`patterns::long_running_timers`](crate::guide::patterns::long_running_timers) for the long-horizon version.
 }
 
 pub mod timers {
@@ -631,7 +631,7 @@ pub mod timers {
     //!
     //! [`ctx.sleep`](crate::workflow::WorkflowContext::sleep) is the *only* correct way
     //! to delay in workflow code. `tokio::time::sleep` and `std::thread::sleep` are
-    //! wall-clock waits that break determinism (see [`determinism`]) and do not survive
+    //! wall-clock waits that break determinism (see [`determinism`](crate::guide::determinism)) and do not survive
     //! a restart. `ctx.sleep` returns a future that resolves when the durable timer
     //! fires:
     //!
@@ -671,7 +671,7 @@ pub mod timers {
     //!
     //! Most timers exist to bound a wait for something else. Race a durable
     //! `ctx.sleep` against a signal `recv` with `tokio::select!` — the timeout idiom
-    //! from [`signals_and_queries`]:
+    //! from [`signals_and_queries`](crate::guide::signals_and_queries):
     //!
     //! ```no_run
     //! # use crabdance::prelude::*;
@@ -693,8 +693,8 @@ pub mod timers {
     //! For unbounded loops (a monthly renewal, a daily job) do not loop `ctx.sleep`
     //! forever — that grows history without bound. Sleep once per period and then
     //! [`continue_as_new`](crate::workflow::WorkflowContext::continue_as_new) to start a
-    //! fresh run with an empty history (see [`workflows`] and
-    //! [`patterns::long_running_timers`]). The runnable example is
+    //! fresh run with an empty history (see [`workflows`](crate::guide::workflows) and
+    //! [`patterns::long_running_timers`](crate::guide::patterns::long_running_timers)). The runnable example is
     //! `cargo run -p crabdance_examples --bin long_running_timers`.
 }
 
@@ -763,10 +763,10 @@ pub mod error_handling {
     //!
     //! There are three error types, one per layer, and they mean different things.
     //!
-    //! ## Activity failures: [`ActivityError`]
+    //! ## Activity failures: [`ActivityError`](crate::prelude::ActivityError)
     //!
     //! An activity body returns
-    //! [`ActivityError`](crate::worker::registry::ActivityError) (re-exported in the
+    //! [`ActivityError`](crate::prelude::ActivityError)(crate::worker::registry::ActivityError) (re-exported in the
     //! prelude). The crucial distinction is **retryable vs non-retryable**: a transient
     //! problem (a gateway timeout) should be retried; a permanent one (a declined card)
     //! should not, no matter how many attempts remain:
@@ -795,10 +795,10 @@ pub mod error_handling {
     //! [`RetryPolicy::non_retryable_error_types`](crate::core::RetryPolicy) (set by the
     //! calling workflow) is never retried even if it was raised as retryable.
     //!
-    //! ## Workflow failures: [`WorkflowError`]
+    //! ## Workflow failures: [`WorkflowError`](crate::prelude::WorkflowError)
     //!
     //! A workflow body returns
-    //! [`WorkflowError`](crate::worker::registry::WorkflowError). When an awaited
+    //! [`WorkflowError`](crate::prelude::WorkflowError)(crate::worker::registry::WorkflowError). When an awaited
     //! activity fails terminally, that surfaces to the workflow as a `WorkflowError`
     //! you can inspect or bubble up with `?`. Construct your own with
     //! [`execution_failed`](crate::worker::registry::WorkflowError::execution_failed) or
@@ -819,12 +819,12 @@ pub mod error_handling {
     //! [`is_cancelled`](crate::worker::registry::WorkflowError::is_cancelled) and
     //! [`is_continue_as_new`](crate::worker::registry::WorkflowError::is_continue_as_new).
     //!
-    //! ## Client failures: [`CadenceError`]
+    //! ## Client failures: [`CadenceError`](crate::core::CadenceError)
     //!
-    //! Client-side calls return [`CadenceError`](crate::core::CadenceError). Its
+    //! Client-side calls return [`CadenceError`](crate::core::CadenceError)(crate::core::CadenceError). Its
     //! variants let you react to specific conditions — most usefully, that a workflow
     //! is *already running* under a Workflow ID (the happy path for idempotent starts,
-    //! see [`patterns::idempotency`]):
+    //! see [`patterns::idempotency`](crate::guide::patterns::idempotency)):
     //!
     //! ```no_run
     //! # use crabdance::prelude::*;
@@ -977,7 +977,7 @@ pub mod patterns {
         //! ```
         //!
         //! A retried start then fails with an "already started" error you can treat as
-        //! success — see [`error_handling`].
+        //! success — see [`error_handling`](crate::guide::error_handling).
         //!
         //! ## Layer 2: an idempotent external *call*
         //!
@@ -1023,7 +1023,7 @@ pub mod patterns {
         //! trivial and reliable — the workflow can be evicted from memory the whole
         //! time and still wake on schedule. The core is a
         //! [`ctx.sleep`](crate::workflow::WorkflowContext::sleep) raced against a signal
-        //! (see [`timers`] and [`signals_and_queries`]):
+        //! (see [`timers`](crate::guide::timers) and [`signals_and_queries`](crate::guide::signals_and_queries)):
         //!
         //! ```no_run
         //! # use crabdance::prelude::*;

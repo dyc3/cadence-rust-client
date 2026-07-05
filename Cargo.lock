@@ -425,7 +425,6 @@ name = "crabdance_examples"
 version = "0.3.0"
 dependencies = [
  "async-trait",
- "chrono",
  "crabdance",
  "serde",
  "serde_json",
