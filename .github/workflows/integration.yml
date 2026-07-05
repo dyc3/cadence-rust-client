@@ -1,5 +1,14 @@
 name: Integration Tests
 
+# Server-backed integration job. Stands up a *real* Cadence server via Docker
+# Compose and runs the reference examples and the `integration`-feature tests
+# against it end-to-end. See docs/adr/0003-doc-examples-run-against-real-server.md
+# — the examples are the reference implementations and must be verified against a
+# real server, not an in-process harness.
+#
+# The plain build/lint/unit jobs live in ci.yml; this workflow does not duplicate
+# them — it is exclusively the live-server job.
+
 on:
   push:
     branches: [main]
@@ -10,78 +19,16 @@ concurrency:
   group: integration-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   integration-tests:
     name: Integration Tests
     runs-on: ubuntu-latest
-    services:
-      cassandra:
-        image: cassandra:4.1
-        ports:
-          - 9042:9042
-        options: >-
-          -e HEAP_NEWSIZE=1M
-          -e MAX_HEAP_SIZE=2048M
-
-      # Backs the sqlx/Postgres resource integration test (schemaless queries).
-      postgres:
-        image: postgres:16
-        ports:
-          - 5432:5432
-        env:
-          POSTGRES_PASSWORD: postgres
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-      cadence:
-        image: ubercadence/server:master-auto-setup
-        ports:
-          - 7833:7833
-          - 7933:7933
-          - 7934:7934
-          - 7935:7935
-          - 7939:7939
-        env:
-          CASSANDRA_SEEDS: cassandra
-          ENABLE_ES: false
-          POD_NAME: cadence
-          SERVICES: history,matching,frontend,worker
-          LOG_LEVEL: debug
-        options: >-
-          -e CASSANDRA_SEEDS=cassandra
-          -e ENABLE_ES=false
-          -e POD_NAME=cadence
-          -e SERVICES=history,matching,frontend,worker
-          -e LOG_LEVEL=debug
-          -e PROMETHEUS_ENDPOINT_0=0.0.0.0:8000
-          -e PROMETHEUS_ENDPOINT_1=0.0.0.0:8001
-          -e PROMETHEUS_ENDPOINT_2=0.0.0.0:8002
-          -e PROMETHEUS_ENDPOINT_3=0.0.0.0:8003
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Wait for Cassandra to be healthy
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 5
-          max_attempts: 30
-          command: |
-            docker exec ${{ job.services.cassandra.id }} cqlsh -e "describe keyspaces"
-          shell: bash
-
-      - name: Wait for Cadence to be ready
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 5
-          max_attempts: 30
-          command: |
-            docker exec ${{ job.services.cadence.id }} cadence --address localhost:7933 admin cluster get
-          shell: bash
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -95,13 +42,78 @@ jobs:
           version: "21.12"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Start Cadence server (Docker Compose)
+        run: docker compose up -d
+
+      - name: Wait for Cadence gRPC to be ready
+        run: |
+          set -euo pipefail
+
+          # Cassandra schema setup on first boot is slow; give the server a
+          # floor before polling so we don't hammer a port that can't be up yet.
+          echo "Giving the stack a moment to start before polling..."
+          sleep 30
+
+          # Poll the gRPC port until it accepts TCP connections, then confirm the
+          # frontend actually answers an admin RPC (port-open != schema-ready).
+          # Generous timeout: first-boot schema provisioning can take minutes.
+          timeout_secs=300
+          deadline=$(( $(date +%s) + timeout_secs ))
+
+          echo "Waiting for gRPC port 7833 to accept connections..."
+          until bash -c 'exec 3<>/dev/tcp/127.0.0.1/7833' 2>/dev/null; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::Timed out after ${timeout_secs}s waiting for port 7833"
+              docker compose ps
+              docker compose logs cadence || true
+              exit 1
+            fi
+            echo "  port 7833 not open yet; retrying in 5s..."
+            sleep 5
+          done
+          echo "Port 7833 is open."
+
+          echo "Waiting for the Cadence frontend to answer admin RPCs..."
+          until docker compose exec -T cadence \
+            cadence --address 127.0.0.1:7833 admin cluster get >/dev/null 2>&1; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::Timed out after ${timeout_secs}s waiting for the frontend to become ready"
+              docker compose ps
+              docker compose logs cadence || true
+              exit 1
+            fi
+            echo "  frontend not ready yet; retrying in 5s..."
+            sleep 5
+          done
+          echo "Cadence server is ready."
+
+      - name: Build workspace
+        run: cargo build --workspace
+
+      # The examples are the reference implementations (ADR 0003). They self-verify
+      # against the live server and exit non-zero on failure, so a broken example
+      # fails the job. `set -e` (default) means any non-zero exit stops the step.
+      - name: Run reference example — payment_idempotency
+        run: cargo run -p crabdance_examples --bin payment_idempotency
+
+      - name: Run reference example — long_running_timers
+        run: cargo run -p crabdance_examples --bin long_running_timers
+
+      - name: Run reference example — saga
+        run: cargo run -p crabdance_examples --bin saga
+
+      # Server-backed integration tests. These are the crates that define an
+      # `integration` Cargo feature (crabdance_client, crabdance); flags mirror
+      # the `integration` recipe in the justfile (single-threaded).
       - name: Run integration tests
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
         run: |
           cargo test -p crabdance_client --features integration -- --test-threads=1
-          cargo test -p crabdance --features integration --tests -- --test-threads=1
+          cargo test -p crabdance --features integration --tests -- --test-threads=1 --nocapture
 
-      - name: Show Cadence logs on failure
+      - name: Dump Cadence logs on failure
         if: failure()
-        run: docker logs ${{ job.services.cadence.id }}
+        run: docker compose logs
+
+      - name: Tear down Docker Compose
+        if: always()
+        run: docker compose down -v

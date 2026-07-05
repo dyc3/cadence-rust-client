@@ -1,3 +1,29 @@
+//! Procedural macros for authoring Cadence workflows and activities with
+//! Crabdance.
+//!
+//! This crate provides three macros:
+//!
+//! - [`macro@workflow`] — turn an `async fn` into a registrable workflow.
+//! - [`macro@activity`] — turn an `async fn` into a registrable activity.
+//! - [`call_activity`] — invoke a typed activity from workflow code by name.
+//!
+//! You normally do **not** depend on this crate directly. The macros are
+//! re-exported where they are used: [`#[workflow]`](macro@workflow) and
+//! [`call_activity!`](call_activity) through `crabdance_workflow`,
+//! [`#[activity]`](macro@activity) through `crabdance_activity`, and all three
+//! through the `crabdance` umbrella crate (and its `prelude`).
+//!
+//! # Expansion targets `crabdance` paths
+//!
+//! Each macro expands to code that refers to items by absolute path — either
+//! `::crabdance::…` (when compiled from a crate that depends on the `crabdance`
+//! umbrella) or `::crate::…` (when compiled inside `crabdance` itself). The exact
+//! root is resolved at expansion time via `proc-macro-crate`. The practical
+//! consequence: the macros only compile from a crate that depends on `crabdance`
+//! (or the relevant member crates), so they cannot be used from within those
+//! crates' own `examples/`. Runnable, macro-based examples live in the separate
+//! `crabdance_examples` crate.
+
 use proc_macro::TokenStream;
 use proc_macro_crate::{crate_name, FoundCrate};
 use quote::{format_ident, quote};
@@ -34,9 +60,28 @@ fn crabdance_crate_ident() -> Ident {
     }
 }
 
-/// Mark a workflow function and generate a registry helper.
+/// Mark an `async fn` as a workflow and generate a registry helper for it.
 ///
-/// # Example
+/// # Attribute arguments
+///
+/// - `name = "..."` — the workflow type name registered with Cadence and used to
+///   start it. Defaults to the function's name when omitted.
+///
+/// # Function signature
+///
+/// The first argument is the injected `ctx`: a `WorkflowContext` (by value or by
+/// reference). Any middle arguments are typed **resource guards** — each is
+/// resolved from the worker's resource set through
+/// [`FromResources`](https://docs.rs/crabdance_core/latest/crabdance_core/trait.FromResources.html)
+/// before the body runs. The final argument (if present beyond `ctx`) is the
+/// workflow **input**,
+/// decoded from the incoming payload with the configured data converter; the
+/// return `Ok` value is encoded back the same way.
+///
+/// # Generated helper
+///
+/// Expands to a `<fn>_cadence` module exposing `NAME` (the registered name) and
+/// `register(&dyn Registry)`, which registers the workflow implementation:
 ///
 /// ```ignore
 /// use crabdance::macros::workflow;
@@ -170,9 +215,29 @@ pub fn workflow(args: TokenStream, input: TokenStream) -> TokenStream {
     expanded.into()
 }
 
-/// Mark an activity function and generate a registry helper.
+/// Mark an `async fn` as an activity and generate a registry helper for it.
 ///
-/// # Example
+/// # Attribute arguments
+///
+/// - `name = "..."` — the activity type name registered with Cadence and used by
+///   [`call_activity!`](call_activity). Defaults to the function's name when
+///   omitted.
+///
+/// # Function signature
+///
+/// The first argument is the injected `ctx`, an
+/// [`&ActivityContext`](https://docs.rs/crabdance_activity/latest/crabdance_activity/context/struct.ActivityContext.html)
+/// (activities always take the context by reference). Any middle arguments are
+/// typed **resource guards** resolved from the worker's resource set through
+/// [`FromResources`](https://docs.rs/crabdance_core/latest/crabdance_core/trait.FromResources.html).
+/// The final argument (if present beyond `ctx`) is the activity **input**, decoded
+/// from the incoming payload with the configured data converter; the return `Ok`
+/// value is encoded back the same way.
+///
+/// # Generated helper
+///
+/// Expands to a `<fn>_cadence` module exposing `NAME` and
+/// `register(&dyn Registry)`, which registers the activity implementation:
 ///
 /// ```ignore
 /// use crabdance::activity::ActivityContext;
@@ -301,9 +366,26 @@ pub fn activity(args: TokenStream, input: TokenStream) -> TokenStream {
     expanded.into()
 }
 
-/// Call a typed activity using the name from `#[activity]`.
+/// Schedule a typed activity from workflow code, identified by the function that
+/// was annotated with [`#[activity]`](macro@activity).
 ///
-/// # Example
+/// # Syntax
+///
+/// ```text
+/// call_activity!(ctx, activity_fn, payload, options)
+/// ```
+///
+/// - `ctx` — the workflow context to schedule through.
+/// - `activity_fn` — the path to the `#[activity]`-annotated function; the macro
+///   rewrites it to the generated `<fn>_cadence::NAME` so the correct registered
+///   activity type name is used.
+/// - `payload` — the activity input, encoded with the configured data converter.
+/// - `options` — an [`ActivityOptions`](https://docs.rs/crabdance_core/latest/crabdance_core/struct.ActivityOptions.html)
+///   value (task list, timeouts, retry policy).
+///
+/// It expands to an `async` block that encodes the payload, calls
+/// `ctx.execute_activity(...)`, and decodes the result — so `.await?` it and bind
+/// the result to a typed variable to drive decoding:
 ///
 /// ```ignore
 /// use crabdance::macros::call_activity;

@@ -421,6 +421,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabdance_examples"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "crabdance",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "crabdance_macros"
 version = "0.3.0"
 dependencies = [
