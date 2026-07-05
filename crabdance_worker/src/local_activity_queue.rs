@@ -5,7 +5,8 @@
 //! executor.
 
 use crate::registry::ActivityError;
-use crabdance_core::{Header, WorkflowInfo};
+use crabdance_core::WorkflowInfo;
+use crabdance_proto::shared::Header;
 use crabdance_workflow::LocalActivityOptions;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -50,7 +51,11 @@ pub struct LocalActivityTask {
     /// Workflow context information
     pub workflow_info: WorkflowInfo,
 
-    /// Header for context propagation (tracing, etc.)
+    /// Wire header carrying the workflow's propagation context (tracing,
+    /// baggage), snapshotted when the workflow scheduled this local activity —
+    /// Go's `localActivityTask.header`. The executor extracts it through the
+    /// worker's configured `ContextPropagator`s into the local
+    /// `ActivityContext`.
     pub header: Option<Header>,
 
     /// Current attempt number (starting from 0)

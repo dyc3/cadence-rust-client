@@ -17,6 +17,25 @@ use crate::registry::ActivityError;
 
 pub type EventResult = Result<Vec<u8>, ActivityError>;
 
+/// Whether a recorded scheduling event is the internal session-creation
+/// activity. Its decision point is driven lazily — `create_session` races the
+/// activity future against the session worker's establishment signal, and once
+/// the signal wins the future is never polled again; the running activity is
+/// then watched *out-of-band* through the clock-gated `watch_activity` seam.
+/// A re-execution therefore legitimately never re-drives this decision point,
+/// even after its completion (heartbeat timeout on worker death) lands in
+/// history, so it is exempt from the missing-replay-decision check. User
+/// activities stay strict.
+fn is_session_creation_schedule(event: &HistoryEvent) -> bool {
+    match &event.attributes {
+        Some(EventAttributes::ActivityTaskScheduledEventAttributes(attrs)) => attrs
+            .activity_type
+            .as_ref()
+            .is_some_and(|t| t.name == crabdance_workflow::SESSION_CREATION_ACTIVITY),
+        _ => false,
+    }
+}
+
 /// Wrapper so [`ReplayEngine`] can keep deriving [`Default`]: an
 /// `Arc<dyn DataConverter>` has no natural default, so it defaults to the
 /// Go-compatible [`JsonDataConverter`]. Replaced by the worker's configured
@@ -201,6 +220,7 @@ impl ReplayEngine {
             .filter(|(id, event)| {
                 !self.claimed_replay_decisions.contains(*id)
                     && self.event_results.contains_key(&event.event_id)
+                    && !is_session_creation_schedule(event)
             })
             .map(|(_, event)| event.clone())
             .collect();
@@ -358,6 +378,31 @@ impl ReplayEngine {
                     let error =
                         crate::error_encoding_bridge::reconstruct_activity_error(&reason, &details);
                     self.record_event_result(scheduled_id, event.event_id, Err(error));
+                }
+            }
+            EventType::ActivityTaskTimedOut => {
+                if let Some(EventAttributes::ActivityTaskTimedOutEventAttributes(attrs)) =
+                    &event.attributes
+                {
+                    let scheduled_id = attrs.scheduled_event_id;
+                    if let Some(decision_id) =
+                        self.scheduled_event_id_to_decision_id.get(&scheduled_id)
+                    {
+                        self.decisions_helper
+                            .handle_activity_closed(&decision_id.id);
+                    }
+
+                    // A timed-out activity resolves its future with the typed
+                    // timeout error carrying the server's timeout type (Go's
+                    // activity timeout handling → `NewTimeoutError`). A HEARTBEAT
+                    // timeout here is how worker death reaches the workflow: the
+                    // retained session-creation future failing with it is what
+                    // marks a session failed (issue #150).
+                    self.record_event_result(
+                        scheduled_id,
+                        event.event_id,
+                        Err(ActivityError::Timeout(attrs.timeout_type)),
+                    );
                 }
             }
             EventType::ActivityTaskCancelRequested => {
@@ -851,6 +896,22 @@ impl ReplayEngine {
         self.consume_result(StateMachineDecisionType::Activity, activity_id)
     }
 
+    /// Like [`consume_activity_result`](Self::consume_activity_result), but
+    /// only once the replay clock has *reached* the boundary at which the
+    /// result was observed. Used by the blocked-activity poll path, which can
+    /// be re-polled out-of-band (the retained session-creation future probed by
+    /// `SessionInfo::state()`): without the gate, a re-execution's probe would
+    /// see the result at an earlier virtual time than the original execution
+    /// did and diverge (issue #150).
+    pub fn consume_activity_result_if_reached(&self, activity_id: &str) -> Option<EventResult> {
+        let (key_id, _) = self.find_result(StateMachineDecisionType::Activity, activity_id)?;
+        let completion_id = *self.result_event_ids.get(&key_id)?;
+        if !self.clock.reached(completion_id) {
+            return None;
+        }
+        self.consume_activity_result(activity_id)
+    }
+
     /// Fetch a recorded result and advance the replay clock past its history position.
     pub fn consume_timer_result(&self, timer_id: &str) -> Option<EventResult> {
         self.consume_result(StateMachineDecisionType::Timer, timer_id)
@@ -1193,7 +1254,7 @@ mod tests {
                 Box::new(WorkflowExecutionSignaledEventAttributes {
                     signal_name: "test-signal".to_string(),
                     input: Some(vec![1, 2, 3]),
-                    identity: "caller-1".to_string(),
+                    ..Default::default()
                 }),
             )),
         };
@@ -1208,7 +1269,7 @@ mod tests {
                 Box::new(WorkflowExecutionSignaledEventAttributes {
                     signal_name: "test-signal".to_string(),
                     input: Some(vec![4, 5, 6]),
-                    identity: "caller-2".to_string(),
+                    ..Default::default()
                 }),
             )),
         };
@@ -1223,7 +1284,7 @@ mod tests {
                 Box::new(WorkflowExecutionSignaledEventAttributes {
                     signal_name: "other-signal".to_string(),
                     input: Some(vec![7, 8, 9]),
-                    identity: "caller-3".to_string(),
+                    ..Default::default()
                 }),
             )),
         };
@@ -1271,7 +1332,7 @@ mod tests {
                     marker_name: crabdance_workflow::context::SIDE_EFFECT_MARKER_NAME.to_string(),
                     details: Some(details),
                     decision_task_completed_event_id: 59,
-                    header: None,
+                    ..Default::default()
                 },
             ))),
         };
@@ -1302,7 +1363,7 @@ mod tests {
                         .to_string(),
                     details: Some(details),
                     decision_task_completed_event_id: 59,
-                    header: None,
+                    ..Default::default()
                 },
             ))),
         };
@@ -1330,7 +1391,7 @@ mod tests {
                     marker_name: crabdance_workflow::context::VERSION_MARKER_NAME.to_string(),
                     details: Some(details),
                     decision_task_completed_event_id: 59,
-                    header: None,
+                    ..Default::default()
                 },
             ))),
         };
@@ -1380,7 +1441,7 @@ mod tests {
                     marker_name: marker_name.to_string(),
                     details: Some(details),
                     decision_task_completed_event_id: event_id - 1,
-                    header: None,
+                    ..Default::default()
                 },
             ))),
         }
@@ -1641,7 +1702,6 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
-                    header: None,
                     activity_id: "activity-1".to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
@@ -1650,13 +1710,12 @@ mod tests {
                         name: "test-tasks".to_string(),
                         kind: TaskListKind::Normal,
                     }),
-                    input: None,
                     schedule_to_close_timeout_seconds: Some(60),
                     schedule_to_start_timeout_seconds: Some(30),
                     start_to_close_timeout_seconds: Some(30),
                     heartbeat_timeout_seconds: Some(10),
-                    retry_policy: None,
                     decision_task_completed_event_id: 9,
+                    ..Default::default()
                 }),
             )),
         };
@@ -1705,7 +1764,6 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
-                    header: None,
                     activity_id: "activity-1".to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
@@ -1714,13 +1772,12 @@ mod tests {
                         name: "test-tasks".to_string(),
                         kind: TaskListKind::Normal,
                     }),
-                    input: None,
                     schedule_to_close_timeout_seconds: Some(60),
                     schedule_to_start_timeout_seconds: Some(30),
                     start_to_close_timeout_seconds: Some(30),
                     heartbeat_timeout_seconds: Some(10),
-                    retry_policy: None,
                     decision_task_completed_event_id: 9,
+                    ..Default::default()
                 }),
             )),
         };
@@ -1737,7 +1794,7 @@ mod tests {
                     result: Some(vec![1, 2, 3, 4]),
                     scheduled_event_id: 10,
                     started_event_id: 11,
-                    identity: "worker-1".to_string(),
+                    ..Default::default()
                 }),
             )),
         };
@@ -1761,7 +1818,6 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
-                    header: None,
                     activity_id: "activity-fail".to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
@@ -1770,13 +1826,12 @@ mod tests {
                         name: "test-tasks".to_string(),
                         kind: TaskListKind::Normal,
                     }),
-                    input: None,
                     schedule_to_close_timeout_seconds: Some(60),
                     schedule_to_start_timeout_seconds: Some(30),
                     start_to_close_timeout_seconds: Some(30),
                     heartbeat_timeout_seconds: Some(10),
-                    retry_policy: None,
                     decision_task_completed_event_id: 9,
+                    ..Default::default()
                 }),
             )),
         };
@@ -1793,7 +1848,7 @@ mod tests {
                     details: Some(vec![5, 6, 7]),
                     scheduled_event_id: 10,
                     started_event_id: 11,
-                    identity: "worker-1".to_string(),
+                    ..Default::default()
                 }),
             )),
         };
@@ -1803,6 +1858,74 @@ mod tests {
         let result = engine.get_activity_result("activity-fail");
         assert!(result.is_some());
         assert!(result.unwrap().is_err());
+    }
+
+    /// An `ActivityTaskTimedOut` event resolves the activity as
+    /// `ActivityError::Timeout` carrying the server's timeout type. A HEARTBEAT
+    /// timeout is how a dead worker surfaces to the workflow (the failed-session
+    /// signal of issue #150).
+    #[test]
+    fn test_activity_timed_out_stores_typed_timeout_error() {
+        let mut engine = ReplayEngine::new();
+
+        let scheduled = HistoryEvent {
+            event_id: 10,
+            timestamp: 1000010000,
+            event_type: EventType::ActivityTaskScheduled,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
+                Box::new(ActivityTaskScheduledEventAttributes {
+                    header: None,
+                    activity_id: "activity-timeout".to_string(),
+                    activity_type: Some(ActivityType {
+                        name: "internalSessionCreationActivity".to_string(),
+                    }),
+                    task_list: Some(TaskList {
+                        name: "test-tasks".to_string(),
+                        kind: TaskListKind::Normal,
+                    }),
+                    input: None,
+                    schedule_to_close_timeout_seconds: Some(60),
+                    schedule_to_start_timeout_seconds: Some(30),
+                    start_to_close_timeout_seconds: Some(30),
+                    heartbeat_timeout_seconds: Some(5),
+                    retry_policy: None,
+                    decision_task_completed_event_id: 9,
+                }),
+            )),
+        };
+
+        let timed_out = HistoryEvent {
+            event_id: 12,
+            timestamp: 1000012000,
+            event_type: EventType::ActivityTaskTimedOut,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::ActivityTaskTimedOutEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskTimedOutEventAttributes {
+                        details: None,
+                        scheduled_event_id: 10,
+                        started_event_id: 11,
+                        timeout_type: crabdance_proto::shared::TimeoutType::Heartbeat,
+                    },
+                ),
+            )),
+        };
+
+        engine.replay_history(&[scheduled, timed_out]).unwrap();
+
+        let result = engine
+            .get_activity_result("activity-timeout")
+            .expect("timed-out activity records a result");
+        match result {
+            Err(ActivityError::Timeout(timeout_type)) => assert_eq!(
+                *timeout_type,
+                crabdance_proto::shared::TimeoutType::Heartbeat
+            ),
+            other => panic!("expected a heartbeat timeout error, got {other:?}"),
+        }
     }
 
     /// Replay a `StartChildWorkflowExecutionInitiated` followed by a
@@ -1833,16 +1956,10 @@ mod tests {
                             name: "test-tasks".to_string(),
                             kind: TaskListKind::Normal,
                         }),
-                        input: None,
                         execution_start_to_close_timeout_seconds: 60,
                         task_start_to_close_timeout_seconds: 30,
                         decision_task_completed_event_id: 9,
-                        workflow_id_reuse_policy: None,
-                        retry_policy: None,
-                        cron_schedule: None,
-                        header: None,
-                        parent_close_policy: None,
-                        control: None,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -1857,12 +1974,11 @@ mod tests {
             attributes: Some(
                 EventAttributes::ChildWorkflowExecutionFailedEventAttributes(Box::new(
                     ChildWorkflowExecutionFailedEventAttributes {
-                        workflow_execution: None,
-                        workflow_type: None,
                         reason: Some(reason),
                         details: Some(details),
                         initiated_event_id: 10,
                         started_event_id: 11,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -1927,7 +2043,6 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
-                    header: None,
                     activity_id: "activity-cancel".to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
@@ -1936,13 +2051,12 @@ mod tests {
                         name: "test-tasks".to_string(),
                         kind: TaskListKind::Normal,
                     }),
-                    input: None,
                     schedule_to_close_timeout_seconds: Some(60),
                     schedule_to_start_timeout_seconds: Some(30),
                     start_to_close_timeout_seconds: Some(30),
                     heartbeat_timeout_seconds: Some(10),
-                    retry_policy: None,
                     decision_task_completed_event_id: 9,
+                    ..Default::default()
                 }),
             )),
         };
@@ -1975,7 +2089,7 @@ mod tests {
                     latest_cancel_requested_event_id: 12,
                     scheduled_event_id: 10,
                     started_event_id: 11,
-                    identity: "worker-1".to_string(),
+                    ..Default::default()
                 }),
             )),
         };
@@ -2077,7 +2191,7 @@ mod tests {
                     timer_id: "timer-cancel".to_string(),
                     started_event_id: 20,
                     decision_task_completed_event_id: 21,
-                    identity: "".to_string(),
+                    ..Default::default()
                 },
             ))),
         };
@@ -2132,19 +2246,12 @@ mod tests {
             task_id: 1,
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(ActivityTaskScheduledEventAttributes {
-                    header: None,
                     activity_id: activity_id.to_string(),
                     activity_type: Some(ActivityType {
                         name: "TestActivity".to_string(),
                     }),
-                    task_list: None,
-                    input: None,
-                    schedule_to_close_timeout_seconds: None,
-                    schedule_to_start_timeout_seconds: None,
-                    start_to_close_timeout_seconds: None,
-                    heartbeat_timeout_seconds: None,
-                    retry_policy: None,
                     decision_task_completed_event_id: event_id - 1,
+                    ..Default::default()
                 }),
             )),
         }
@@ -2162,7 +2269,7 @@ mod tests {
                     result: Some(vec![1]),
                     scheduled_event_id,
                     started_event_id: scheduled_event_id + 1,
-                    identity: "worker-1".to_string(),
+                    ..Default::default()
                 }),
             )),
         }
@@ -2345,13 +2452,10 @@ mod tests {
                 EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(Box::new(
                     SignalExternalWorkflowExecutionInitiatedEventAttributes {
                         workflow_id: workflow_id.to_string(),
-                        run_id: None,
                         signal_name: signal_name.to_string(),
-                        input: None,
                         decision_task_completed_event_id: event_id - 1,
                         control: Some(signal_id.to_string()),
-                        child_workflow_only: false,
-                        domain: None,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -2369,9 +2473,7 @@ mod tests {
                 EventAttributes::ExternalWorkflowExecutionSignaledEventAttributes(Box::new(
                     ExternalWorkflowExecutionSignaledEventAttributes {
                         initiated_event_id,
-                        domain: None,
-                        workflow_execution: None,
-                        control: None,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -2409,13 +2511,12 @@ mod tests {
                     Box::new(
                         RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
                             decision_task_completed_event_id: event_id - 1,
-                            domain: None,
                             workflow_execution: Some(WorkflowExecution {
                                 workflow_id: workflow_id.to_string(),
                                 run_id: String::new(),
                             }),
                             control: Some(cancel_id.to_string()),
-                            child_workflow_only: false,
+                            ..Default::default()
                         },
                     ),
                 ),
@@ -2434,8 +2535,7 @@ mod tests {
                 EventAttributes::ExternalWorkflowExecutionCancelRequestedEventAttributes(Box::new(
                     ExternalWorkflowExecutionCancelRequestedEventAttributes {
                         initiated_event_id,
-                        domain: None,
-                        workflow_execution: None,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -2627,7 +2727,7 @@ mod tests {
                     Box::new(WorkflowExecutionSignaledEventAttributes {
                         signal_name: "batch-signal".to_string(),
                         input: Some(vec![i as u8]),
-                        identity: format!("caller-{}", i),
+                        ..Default::default()
                     }),
                 )),
             };

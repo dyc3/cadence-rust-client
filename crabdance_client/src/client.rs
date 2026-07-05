@@ -303,6 +303,24 @@ pub struct StartWorkflowOptions {
     /// `contextPropagators` over `ctx` to build the request header
     /// (`getWorkflowHeader`). Injected values are merged over any explicit
     /// [`header`](Self::header) entries (injection wins on key conflicts).
+    ///
+    /// # Ambient injection source (deferred)
+    ///
+    /// This field is the *only* client-side injection source by design: there
+    /// is deliberately no ambient fallback (a tokio task-local, or reading the
+    /// current OpenTelemetry span) that would populate the header when this
+    /// field is `None`. That ambient source is intentionally deferred to the
+    /// OTel integration surface (issue #152; M2's TD-2 work): the worker-side
+    /// `otel` feature of `crabdance_worker` already installs the W3C
+    /// trace-context propagator as the global OpenTelemetry propagator
+    /// (`crabdance_worker::otel::init_otlp`) and parents spans from incoming
+    /// headers (`set_remote_parent`); the client-side counterpart would read
+    /// the caller's current span through that same global propagator and
+    /// supply it here automatically. Until then, callers tracing with OTel
+    /// should capture their current span's `traceparent` into a
+    /// [`PropagationContext`] (e.g. via
+    /// `crabdance_core::W3CTraceContextPropagator`) and set it on this field
+    /// explicitly.
     pub propagation_context: Option<PropagationContext>,
 }
 
@@ -2705,7 +2723,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::WorkflowExecutionCompletedEventAttributes {
                         result: Some(result.to_vec()),
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -2728,7 +2746,7 @@ mod tests {
                     crabdance_proto::shared::WorkflowExecutionFailedEventAttributes {
                         reason: Some(reason.to_string()),
                         details,
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -2790,11 +2808,7 @@ mod tests {
             version: 0,
             task_id: 0,
             attributes: Some(EventAttributes::WorkflowExecutionTimedOutEventAttributes(
-                Box::new(
-                    crabdance_proto::shared::WorkflowExecutionTimedOutEventAttributes {
-                        timeout_type: None,
-                    },
-                ),
+                Box::default(),
             )),
         }
     }

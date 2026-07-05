@@ -209,12 +209,23 @@ pub(crate) fn is_decision_match_event(
             }
         }
 
-        // CancelTimer <-> TimerCanceled
+        // CancelTimer <-> TimerCanceled | CancelTimerFailed (Go accepts either
+        // event; both branches compare only the timer id, in strict and
+        // non-strict mode alike).
         (DecisionType::CancelTimer, EventType::TimerCanceled) => {
             match (&decision.attributes, &event.attributes) {
                 (
                     Some(DecisionAttributes::CancelTimerDecisionAttributes(dec_attr)),
                     Some(EventAttributes::TimerCanceledEventAttributes(event_attr)),
+                ) => dec_attr.timer_id == event_attr.timer_id,
+                _ => false,
+            }
+        }
+        (DecisionType::CancelTimer, EventType::CancelTimerFailed) => {
+            match (&decision.attributes, &event.attributes) {
+                (
+                    Some(DecisionAttributes::CancelTimerDecisionAttributes(dec_attr)),
+                    Some(EventAttributes::CancelTimerFailedEventAttributes(event_attr)),
                 ) => dec_attr.timer_id == event_attr.timer_id,
                 _ => false,
             }
@@ -287,6 +298,15 @@ pub(crate) fn is_decision_match_event(
                         event_attr,
                     )),
                 ) => {
+                    // Go runs checkDomainsInDecisionAndEvent unconditionally
+                    // (non-strict included): an empty or replay-domain decision
+                    // domain passes, otherwise the domains must agree.
+                    if domains_mismatch(
+                        event_attr.domain.as_deref().unwrap_or_default(),
+                        &dec_attr.domain,
+                    ) {
+                        return false;
+                    }
                     // Compare the targeted external workflow id.
                     let dec_workflow_id = dec_attr
                         .workflow_execution
@@ -318,6 +338,15 @@ pub(crate) fn is_decision_match_event(
                         event_attr,
                     )),
                 ) => {
+                    // Go runs checkDomainsInDecisionAndEvent unconditionally
+                    // (non-strict included): an empty or replay-domain decision
+                    // domain passes, otherwise the domains must agree.
+                    if domains_mismatch(
+                        event_attr.domain.as_deref().unwrap_or_default(),
+                        &dec_attr.domain,
+                    ) {
+                        return false;
+                    }
                     // Compare signal name and the targeted external workflow id.
                     let dec_workflow_id = dec_attr
                         .workflow_execution
@@ -350,10 +379,13 @@ pub(crate) fn is_decision_match_event(
             }
         }
 
-        // ContinueAsNewWorkflowExecution - Note: There's no corresponding WorkflowExecutionContinuedAsNew event
-        // The workflow continues as new immediately without a specific event for this
-        // We skip this matching as the decision creates a new workflow execution
-        (DecisionType::ContinueAsNewWorkflowExecution, _) => false,
+        // ContinueAsNewWorkflowExecution <-> WorkflowExecutionContinuedAsNew
+        // (Go matches at type level only: no attribute fields are compared,
+        // even under strictMode).
+        (
+            DecisionType::ContinueAsNewWorkflowExecution,
+            EventType::WorkflowExecutionContinuedAsNew,
+        ) => true,
 
         // StartChildWorkflowExecution <-> StartChildWorkflowExecutionInitiated
         (
@@ -369,15 +401,14 @@ pub(crate) fn is_decision_match_event(
                         event_attr,
                     )),
                 ) => {
-                    // Compare workflow_id. NOTE: Go's isDecisionMatchEvent does
-                    // not compare the child workflow id at all (auto-generated
-                    // ids may differ across replays); keeping the comparison is
-                    // a deliberate, stricter-than-Go choice retained for
-                    // backward compatibility with the claim-based pass, which
-                    // keys machines by workflow id anyway.
-                    if dec_attr.workflow_id != event_attr.workflow_id {
-                        return false;
-                    }
+                    // NOTE: like Go, the child workflow id is NOT compared
+                    // here (auto-generated ids may differ across replays). The
+                    // claim-based pass is unaffected: it keys ChildWorkflow
+                    // machines by workflow id (`DecisionId::new(ChildWorkflow,
+                    // workflow_id)`), so by the time this function runs at
+                    // claim time the two ids are equal by construction, and a
+                    // genuinely different id surfaces as an unclaimed machine
+                    // (missing decision) plus an extra decision instead.
                     // Compare workflow_type name (last part only)
                     let dec_type_name = dec_attr
                         .workflow_type
@@ -471,7 +502,8 @@ fn skip_deterministic_check_for_decision(decision: &Decision) -> bool {
 }
 
 /// Check if an event type is relevant for decision replay verification.
-/// Only includes events that correspond to workflow decisions.
+/// Only includes events that correspond to workflow decisions (Go's
+/// `isDecisionEvent` in `internal/internal_task_handlers.go`).
 fn is_decision_relevant_event(event_type: EventType) -> bool {
     matches!(
         event_type,
@@ -479,12 +511,14 @@ fn is_decision_relevant_event(event_type: EventType) -> bool {
             | EventType::ActivityTaskCancelRequested
             | EventType::TimerStarted
             | EventType::TimerCanceled
+            | EventType::CancelTimerFailed
             | EventType::WorkflowExecutionCompleted
             | EventType::WorkflowExecutionFailed
             | EventType::MarkerRecorded
             | EventType::RequestCancelExternalWorkflowExecutionInitiated
             | EventType::SignalExternalWorkflowExecutionInitiated
             | EventType::WorkflowExecutionCanceled
+            | EventType::WorkflowExecutionContinuedAsNew
             | EventType::StartChildWorkflowExecutionInitiated
             | EventType::UpsertWorkflowSearchAttributes
     )
@@ -653,19 +687,11 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
-                        header: None,
                         activity_id: "activity-1".to_string(),
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "TestActivity".to_string(),
                         }),
-                        task_list: None,
-                        input: None,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
-                        retry_policy: None,
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -710,19 +736,11 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
-                        header: None,
                         activity_id: "activity-1".to_string(),
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "ActivityB".to_string(),
                         }),
-                        task_list: None,
-                        input: None,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
-                        retry_policy: None,
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -747,19 +765,11 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
-                        header: None,
                         activity_id: "activity-1".to_string(),
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: "TestActivity".to_string(),
                         }),
-                        task_list: None,
-                        input: None,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
-                        retry_policy: None,
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -881,7 +891,7 @@ mod tests {
                 crabdance_proto::shared::TimerStartedEventAttributes {
                     timer_id: "timer-1".to_string(),
                     start_to_fire_timeout_seconds: 60,
-                    decision_task_completed_event_id: 0,
+                    ..Default::default()
                 },
             ))),
         };
@@ -914,7 +924,7 @@ mod tests {
                 crabdance_proto::shared::TimerStartedEventAttributes {
                     timer_id: "timer-2".to_string(),
                     start_to_fire_timeout_seconds: 60,
-                    decision_task_completed_event_id: 0,
+                    ..Default::default()
                 },
             ))),
         };
@@ -948,7 +958,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::WorkflowExecutionCompletedEventAttributes {
                         result: Some(vec![1, 2, 3]),
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -985,7 +995,7 @@ mod tests {
                     crabdance_proto::shared::WorkflowExecutionFailedEventAttributes {
                         reason: Some("test failure".to_string()),
                         details: Some(vec![1, 2, 3]),
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -1019,7 +1029,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::ActivityTaskCancelRequestedEventAttributes {
                         activity_id: activity_id.to_string(),
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -1075,9 +1085,7 @@ mod tests {
             attributes: Some(EventAttributes::TimerCanceledEventAttributes(Box::new(
                 crabdance_proto::shared::TimerCanceledEventAttributes {
                     timer_id: timer_id.to_string(),
-                    started_event_id: 0,
-                    decision_task_completed_event_id: 0,
-                    identity: String::new(),
+                    ..Default::default()
                 },
             ))),
         }
@@ -1111,6 +1119,54 @@ mod tests {
         ));
     }
 
+    fn cancel_timer_failed_event(timer_id: &str) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 1000,
+            event_type: EventType::CancelTimerFailed,
+            version: 0,
+            task_id: 1,
+            attributes: Some(EventAttributes::CancelTimerFailedEventAttributes(Box::new(
+                crabdance_proto::shared::CancelTimerFailedEventAttributes {
+                    timer_id: timer_id.to_string(),
+                    cause: None,
+                    decision_task_completed_event_id: 0,
+                    identity: String::new(),
+                },
+            ))),
+        }
+    }
+
+    #[test]
+    fn test_cancel_timer_matches_cancel_timer_failed_event() {
+        // Go's CancelTimer arm accepts a CancelTimerFailed event as a match
+        // (same timer id), in strict and non-strict mode alike.
+        let context = create_context();
+        let decisions = [cancel_timer_decision("timer-1")];
+        let events = [cancel_timer_failed_event("timer-1")];
+
+        assert!(match_replay_with_history(&decisions, &events, &context, false).is_ok());
+        assert!(match_replay_with_history(&decisions, &events, &context, true).is_ok());
+    }
+
+    #[test]
+    fn test_cancel_timer_failed_event_timer_id_mismatch() {
+        let context = create_context();
+        let decisions = [cancel_timer_decision("timer-1")];
+        let events = [cancel_timer_failed_event("timer-2")];
+
+        let result = match_replay_with_history(&decisions, &events, &context, false);
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+        let result = match_replay_with_history(&decisions, &events, &context, true);
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+    }
+
     fn cancel_workflow_decision(details: Option<Vec<u8>>) -> Decision {
         Decision {
             decision_type: DecisionType::CancelWorkflowExecution,
@@ -1133,8 +1189,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::WorkflowExecutionCanceledEventAttributes {
                         details,
-                        decision_task_completed_event_id: 0,
-                        identity: String::new(),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -1220,8 +1275,8 @@ mod tests {
             attributes: Some(
                 EventAttributes::UpsertWorkflowSearchAttributesEventAttributes(Box::new(
                     crabdance_proto::shared::UpsertWorkflowSearchAttributesEventAttributes {
-                        decision_task_completed_event_id: 0,
                         search_attributes: attrs,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -1318,7 +1373,6 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
-                        header: None,
                         activity_id: activity_id.to_string(),
                         activity_type: Some(crabdance_proto::shared::ActivityType {
                             name: activity_type.to_string(),
@@ -1328,12 +1382,7 @@ mod tests {
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
                         input,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
-                        retry_policy: None,
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -1423,7 +1472,7 @@ mod tests {
                 crabdance_proto::shared::TimerStartedEventAttributes {
                     timer_id: timer_id.to_string(),
                     start_to_fire_timeout_seconds: timeout_seconds,
-                    decision_task_completed_event_id: 0,
+                    ..Default::default()
                 },
             ))),
         }
@@ -1465,7 +1514,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::WorkflowExecutionCompletedEventAttributes {
                         result,
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -1512,7 +1561,7 @@ mod tests {
                     crabdance_proto::shared::WorkflowExecutionFailedEventAttributes {
                         reason: reason.map(str::to_string),
                         details,
-                        decision_task_completed_event_id: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -1605,16 +1654,7 @@ mod tests {
                             name: name.to_string(),
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
-                        input: None,
-                        execution_start_to_close_timeout_seconds: 0,
-                        task_start_to_close_timeout_seconds: 0,
-                        decision_task_completed_event_id: 0,
-                        workflow_id_reuse_policy: None,
-                        retry_policy: None,
-                        cron_schedule: None,
-                        header: None,
-                        parent_close_policy: None,
-                        control: None,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -1691,6 +1731,322 @@ mod tests {
         )];
 
         assert!(match_replay_with_history(&empty_domain, &events, &context, true).is_ok());
+        assert!(match_replay_with_history(&replay_domain, &events, &context, true).is_ok());
+    }
+
+    #[test]
+    fn test_child_workflow_id_not_compared() {
+        // Go's isDecisionMatchEvent never compares the child workflow id
+        // (auto-generated ids may differ across replays): differing ids with
+        // the same type still match, non-strict and strict alike.
+        let context = create_context();
+        let decisions = [start_child_workflow_decision(
+            "child-generated-a",
+            "ChildWorkflow",
+            "domain-1",
+            Some("list-1"),
+        )];
+        let events = [child_workflow_initiated_event(
+            "child-generated-b",
+            "ChildWorkflow",
+            "domain-1",
+            Some("list-1"),
+        )];
+
+        assert!(match_replay_with_history(&decisions, &events, &context, false).is_ok());
+        assert!(match_replay_with_history(&decisions, &events, &context, true).is_ok());
+    }
+
+    fn continue_as_new_decision() -> Decision {
+        Decision {
+            decision_type: DecisionType::ContinueAsNewWorkflowExecution,
+            attributes: Some(
+                DecisionAttributes::ContinueAsNewWorkflowExecutionDecisionAttributes(Box::new(
+                    crabdance_proto::shared::ContinueAsNewWorkflowExecutionDecisionAttributes {
+                        workflow_type: Some(crabdance_proto::shared::WorkflowType {
+                            name: "TestWorkflow".to_string(),
+                        }),
+                        task_list: None,
+                        input: None,
+                        execution_start_to_close_timeout_seconds: None,
+                        task_start_to_close_timeout_seconds: None,
+                        backoff_start_interval_in_seconds: None,
+                        retry_policy: None,
+                        initiator: None,
+                        failure_details: None,
+                        last_completion_result: None,
+                        cron_schedule: None,
+                        memo: None,
+                        search_attributes: None,
+                        header: None,
+                    },
+                )),
+            ),
+        }
+    }
+
+    fn continued_as_new_event() -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 1000,
+            event_type: EventType::WorkflowExecutionContinuedAsNew,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::WorkflowExecutionContinuedAsNewEventAttributes(Box::new(
+                    crabdance_proto::shared::WorkflowExecutionContinuedAsNewEventAttributes {
+                        new_execution_run_id: "new-run-id".to_string(),
+                    },
+                )),
+            ),
+        }
+    }
+
+    #[test]
+    fn test_continue_as_new_matches_continued_as_new_event() {
+        // Go matches ContinueAsNewWorkflowExecution against
+        // WorkflowExecutionContinuedAsNew at type level only: no attribute
+        // fields are compared, even under strictMode.
+        let context = create_context();
+        let decisions = [continue_as_new_decision()];
+        let events = [continued_as_new_event()];
+
+        assert!(match_replay_with_history(&decisions, &events, &context, false).is_ok());
+        assert!(match_replay_with_history(&decisions, &events, &context, true).is_ok());
+    }
+
+    #[test]
+    fn test_continue_as_new_wrong_event_mismatch() {
+        let context = create_context();
+        let result = match_replay_with_history(
+            &[continue_as_new_decision()],
+            &[timer_canceled_event("timer-1")],
+            &context,
+            false,
+        );
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+    }
+
+    fn signal_external_decision(workflow_id: &str, signal_name: &str, domain: &str) -> Decision {
+        Decision {
+            decision_type: DecisionType::SignalExternalWorkflowExecution,
+            attributes: Some(
+                DecisionAttributes::SignalExternalWorkflowExecutionDecisionAttributes(Box::new(
+                    crabdance_proto::shared::SignalExternalWorkflowExecutionDecisionAttributes {
+                        domain: domain.to_string(),
+                        workflow_execution: Some(crabdance_proto::shared::WorkflowExecution {
+                            workflow_id: workflow_id.to_string(),
+                            run_id: String::new(),
+                        }),
+                        signal_name: signal_name.to_string(),
+                        input: None,
+                        control: None,
+                        child_workflow_only: false,
+                    },
+                )),
+            ),
+        }
+    }
+
+    fn signal_external_initiated_event(
+        workflow_id: &str,
+        signal_name: &str,
+        domain: Option<&str>,
+    ) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 1000,
+            event_type: EventType::SignalExternalWorkflowExecutionInitiated,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::SignalExternalWorkflowExecutionInitiatedEventAttributes {
+                            workflow_id: workflow_id.to_string(),
+                            run_id: None,
+                            signal_name: signal_name.to_string(),
+                            input: None,
+                            decision_task_completed_event_id: 0,
+                            control: None,
+                            child_workflow_only: false,
+                            domain: domain.map(str::to_string),
+                        },
+                    ),
+                ),
+            ),
+        }
+    }
+
+    #[test]
+    fn test_signal_external_workflow_matching_domains_match() {
+        let context = create_context();
+        let decisions = [signal_external_decision("wf-1", "sig", "domain-1")];
+        let events = [signal_external_initiated_event(
+            "wf-1",
+            "sig",
+            Some("domain-1"),
+        )];
+
+        assert!(match_replay_with_history(&decisions, &events, &context, false).is_ok());
+        assert!(match_replay_with_history(&decisions, &events, &context, true).is_ok());
+    }
+
+    #[test]
+    fn test_signal_external_workflow_domain_mismatch_non_strict() {
+        // Go runs checkDomainsInDecisionAndEvent in the signal arm even
+        // non-strictly: a non-empty, non-replay decision domain that differs
+        // from the event's domain is a mismatch in both modes.
+        let context = create_context();
+        let decisions = [signal_external_decision("wf-1", "sig", "domain-a")];
+        let events = [signal_external_initiated_event(
+            "wf-1",
+            "sig",
+            Some("domain-b"),
+        )];
+
+        let result = match_replay_with_history(&decisions, &events, &context, false);
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+        let result = match_replay_with_history(&decisions, &events, &context, true);
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+    }
+
+    #[test]
+    fn test_signal_external_workflow_empty_or_replay_decision_domain_passes() {
+        // Go's checkDomainsInDecisionAndEvent pass-through: an empty or
+        // replay-domain decision domain always passes, whatever the event
+        // recorded.
+        let context = create_context();
+        let empty_domain = [signal_external_decision("wf-1", "sig", "")];
+        let replay_domain = [signal_external_decision(
+            "wf-1",
+            "sig",
+            crate::replayer::REPLAY_DOMAIN_NAME,
+        )];
+        let events = [signal_external_initiated_event(
+            "wf-1",
+            "sig",
+            Some("recorded-domain"),
+        )];
+
+        assert!(match_replay_with_history(&empty_domain, &events, &context, false).is_ok());
+        assert!(match_replay_with_history(&empty_domain, &events, &context, true).is_ok());
+        assert!(match_replay_with_history(&replay_domain, &events, &context, false).is_ok());
+        assert!(match_replay_with_history(&replay_domain, &events, &context, true).is_ok());
+    }
+
+    fn request_cancel_external_decision(workflow_id: &str, domain: &str) -> Decision {
+        Decision {
+            decision_type: DecisionType::RequestCancelExternalWorkflowExecution,
+            attributes: Some(
+                DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
+                    Box::new(
+                        crabdance_proto::shared::RequestCancelExternalWorkflowExecutionDecisionAttributes {
+                            domain: domain.to_string(),
+                            workflow_execution: Some(crabdance_proto::shared::WorkflowExecution {
+                                workflow_id: workflow_id.to_string(),
+                                run_id: String::new(),
+                            }),
+                            control: None,
+                            child_workflow_only: false,
+                        },
+                    ),
+                ),
+            ),
+        }
+    }
+
+    fn request_cancel_external_initiated_event(
+        workflow_id: &str,
+        domain: Option<&str>,
+    ) -> HistoryEvent {
+        HistoryEvent {
+            event_id: 1,
+            timestamp: 1000,
+            event_type: EventType::RequestCancelExternalWorkflowExecutionInitiated,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+                            decision_task_completed_event_id: 0,
+                            domain: domain.map(str::to_string),
+                            workflow_execution: Some(crabdance_proto::shared::WorkflowExecution {
+                                workflow_id: workflow_id.to_string(),
+                                run_id: String::new(),
+                            }),
+                            control: None,
+                            child_workflow_only: false,
+                        },
+                    ),
+                ),
+            ),
+        }
+    }
+
+    #[test]
+    fn test_request_cancel_external_workflow_matching_domains_match() {
+        let context = create_context();
+        let decisions = [request_cancel_external_decision("wf-1", "domain-1")];
+        let events = [request_cancel_external_initiated_event(
+            "wf-1",
+            Some("domain-1"),
+        )];
+
+        assert!(match_replay_with_history(&decisions, &events, &context, false).is_ok());
+        assert!(match_replay_with_history(&decisions, &events, &context, true).is_ok());
+    }
+
+    #[test]
+    fn test_request_cancel_external_workflow_domain_mismatch_non_strict() {
+        // Go runs checkDomainsInDecisionAndEvent in the request-cancel arm
+        // even non-strictly: a non-empty, non-replay decision domain that
+        // differs from the event's domain is a mismatch in both modes.
+        let context = create_context();
+        let decisions = [request_cancel_external_decision("wf-1", "domain-a")];
+        let events = [request_cancel_external_initiated_event(
+            "wf-1",
+            Some("domain-b"),
+        )];
+
+        let result = match_replay_with_history(&decisions, &events, &context, false);
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+        let result = match_replay_with_history(&decisions, &events, &context, true);
+        assert!(matches!(
+            result.unwrap_err().reason,
+            NonDeterminismReason::Mismatch
+        ));
+    }
+
+    #[test]
+    fn test_request_cancel_external_workflow_empty_or_replay_decision_domain_passes() {
+        let context = create_context();
+        let empty_domain = [request_cancel_external_decision("wf-1", "")];
+        let replay_domain = [request_cancel_external_decision(
+            "wf-1",
+            crate::replayer::REPLAY_DOMAIN_NAME,
+        )];
+        let events = [request_cancel_external_initiated_event(
+            "wf-1",
+            Some("recorded-domain"),
+        )];
+
+        assert!(match_replay_with_history(&empty_domain, &events, &context, false).is_ok());
+        assert!(match_replay_with_history(&empty_domain, &events, &context, true).is_ok());
+        assert!(match_replay_with_history(&replay_domain, &events, &context, false).is_ok());
         assert!(match_replay_with_history(&replay_domain, &events, &context, true).is_ok());
     }
 }

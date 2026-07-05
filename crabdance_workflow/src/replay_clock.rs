@@ -94,6 +94,21 @@ impl ReplayClock {
         self.time_nanos.fetch_max(time_nanos, Ordering::SeqCst);
     }
 
+    /// Whether execution has already reached the decision-task boundary at
+    /// which an item recorded at history position `event_id` was observed —
+    /// i.e. whether [`advance_past`](Self::advance_past)`(event_id)` would not
+    /// move the clock forward. Used to gate *out-of-band* result observation
+    /// (polling a retained future with a probe waker, as
+    /// `SessionInfo::state()` does) so a re-execution cannot see a result
+    /// earlier in virtual time than the original execution did.
+    pub fn reached(&self, event_id: i64) -> bool {
+        match self.boundaries.iter().find(|&&(id, _)| id > event_id) {
+            Some(&(_, ts)) => self.now_nanos() >= ts,
+            // Past the last recorded boundary: the live segment of the task.
+            None => true,
+        }
+    }
+
     /// Record that execution just consumed an item recorded at history position
     /// `event_id`: move the clock to the decision-task boundary at which the
     /// workflow observed it, and flip to live if that boundary is past

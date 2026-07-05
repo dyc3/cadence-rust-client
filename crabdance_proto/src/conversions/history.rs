@@ -1222,18 +1222,10 @@ mod tests {
             }),
             decision_task_completed_event_id: 321,
             workflow_id_reuse_policy: 2, // RejectDuplicate
-            retry_policy: None,
             cron_schedule: "0 * * * *".to_string(),
-            header: None,
             parent_close_policy: 1, // RequestCancel
             control: b"control-data".to_vec(),
-            memo: None,
-            search_attributes: None,
-            delay_start: None,
-            jitter_start: None,
-            first_run_at: None,
-            cron_overlap_policy: 0,
-            active_cluster_selection_policy: None,
+            ..Default::default()
         };
 
         let api: api_types::StartChildWorkflowExecutionInitiatedEventAttributes = pb.into();
@@ -1269,7 +1261,7 @@ mod tests {
                 }),
                 initiated_id: 42,
             }),
-            request_id: String::new(),
+            ..Default::default()
         };
 
         let api: api_types::WorkflowExecutionCancelRequestedEventAttributes = pb.into();
@@ -1285,10 +1277,8 @@ mod tests {
     #[test]
     fn test_cancel_requested_without_external_info_defaults_to_zero() {
         let pb = pb::WorkflowExecutionCancelRequestedEventAttributes {
-            cause: String::new(),
             identity: "cli".to_string(),
-            external_execution_info: None,
-            request_id: String::new(),
+            ..Default::default()
         };
 
         let api: api_types::WorkflowExecutionCancelRequestedEventAttributes = pb.into();

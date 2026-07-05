@@ -338,6 +338,7 @@ impl Worker for CadenceWorker {
             self.resources.clone(),
         )
         .with_data_converter(self.data_converter.clone())
+        .with_context_propagators(self.options.context_propagators.clone())
         .with_concurrency_limit(self.options.max_concurrent_local_activity_execution_size)
         .with_rate_limit(self.options.worker_local_activities_per_second)
         .with_task_tracker(task_tracker.clone())

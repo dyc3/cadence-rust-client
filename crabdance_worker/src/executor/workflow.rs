@@ -24,7 +24,7 @@ use crabdance_proto::{QueryResultType, WorkflowQueryResult};
 use crabdance_workflow::commands::{
     ContinueAsNewWorkflowCommand, StartChildWorkflowCommand, WorkflowCommand,
 };
-use crabdance_workflow::context::{CommandSink, WorkflowContext};
+use crabdance_workflow::context::{ActivityWatchState, CommandSink, WorkflowContext};
 use crabdance_workflow::dispatcher::{WorkflowDispatcher, WorkflowTask};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -238,6 +238,11 @@ struct PendingLocalActivitySubmission {
     activity_type: String,
     args: Option<Vec<u8>>,
     options: crabdance_workflow::LocalActivityOptions,
+    /// Outbound propagation header snapshotted when the workflow scheduled the
+    /// local activity (Go keeps the workflow header on `localActivityTask.header`),
+    /// so the local activity's `ActivityContext` observes the same trace context /
+    /// baggage a regular activity would.
+    header: Option<crabdance_proto::shared::Header>,
 }
 
 /// If a genuinely new decision (`added`) was emitted while execution was still
@@ -437,6 +442,26 @@ fn build_continue_as_new_attrs(
 }
 
 impl CommandSink for ReplayCommandSink {
+    /// Out-of-band, clock-gated view of an activity's recorded outcome, used by
+    /// `SessionInfo::state()` to watch the long-running session-creation
+    /// activity for worker death. The outcome only becomes `Ready` once the
+    /// workflow's deterministic clock has reached the history boundary where it
+    /// was observed, so a re-execution's probe sees it at the same virtual time
+    /// as the original run (see `consume_activity_result_if_reached`).
+    fn watch_activity(&self, activity_id: &str) -> ActivityWatchState {
+        let engine = self.engine.lock().unwrap();
+        match engine.consume_activity_result_if_reached(activity_id) {
+            Some(Ok(data)) => ActivityWatchState::Ready(Ok(data)),
+            Some(Err(crate::registry::ActivityError::Cancelled { details })) => {
+                ActivityWatchState::Ready(Err(WorkflowError::Cancelled { details }))
+            }
+            Some(Err(e)) => ActivityWatchState::Ready(Err(WorkflowError::ActivityFailed(
+                activity_error_to_failure_info(&e),
+            ))),
+            None => ActivityWatchState::Pending,
+        }
+    }
+
     fn submit(
         &self,
         command: WorkflowCommand,
@@ -564,10 +589,41 @@ impl CommandSink for ReplayCommandSink {
                     };
 
                     if !added {
-                        // Decision already exists (pre-created during replay)
-                        // Activity is in progress, block until completed
+                        // Decision already exists (pre-created during replay or
+                        // claimed above). Block, but re-check the recorded result
+                        // on every poll rather than parking forever: a future
+                        // whose first poll lands *before* its completion event is
+                        // folded — the retained session-creation future probed by
+                        // `SessionInfo::state()` — must still observe the result
+                        // once the engine folds the event (issue #150; a plain
+                        // `pending()` here latched such futures unresolved even
+                        // after an `ActivityTaskTimedOut` landed in history).
                         debug!(activity_id = %cmd.activity_id, "activity already scheduled, blocking until completion");
-                        return std::future::pending().await;
+                        let engine = engine.clone();
+                        let activity_id = cmd.activity_id.clone();
+                        return futures::future::poll_fn(move |_cx| {
+                            let engine_lock = engine.lock().unwrap();
+                            // Clock-gated: the result only becomes visible once
+                            // execution has reached the boundary where it was
+                            // observed, so an out-of-band probe cannot see it
+                            // earlier in virtual time than the original
+                            // execution did (which would diverge on replay).
+                            match engine_lock.consume_activity_result_if_reached(&activity_id) {
+                                Some(Ok(data)) => std::task::Poll::Ready(Ok(data)),
+                                Some(Err(crate::registry::ActivityError::Cancelled {
+                                    details,
+                                })) => std::task::Poll::Ready(Err(WorkflowError::Cancelled {
+                                    details,
+                                })),
+                                Some(Err(e)) => {
+                                    std::task::Poll::Ready(Err(WorkflowError::ActivityFailed(
+                                        activity_error_to_failure_info(&e),
+                                    )))
+                                }
+                                None => std::task::Poll::Pending,
+                            }
+                        })
+                        .await;
                     }
 
                     // New activity, will be included in pending decisions
@@ -901,6 +957,10 @@ impl CommandSink for ReplayCommandSink {
                             activity_type: cmd.activity_type.clone(),
                             args: cmd.args.clone(),
                             options: cmd.options.clone(),
+                            // Snapshot of the live propagation context at schedule
+                            // time, carried to the in-process executor the same way
+                            // a regular activity's schedule decision carries it.
+                            header: outbound_header.clone(),
                         });
 
                         // Store the result sender so we can signal when complete
@@ -2139,7 +2199,7 @@ impl WorkflowExecutor {
                         args: submission.args,
                         options: submission.options,
                         workflow_info: workflow_info.clone(),
-                        header: None,
+                        header: submission.header,
                         attempt: 0,
                         scheduled_time: std::time::SystemTime::now(),
                         result_sender: result_tx,
@@ -2490,6 +2550,57 @@ mod tests {
         }
     }
 
+    /// Runs a single local activity — used to assert the started-event header's
+    /// propagation context reaches the local activity's `ActivityContext`.
+    #[derive(Clone)]
+    struct LocalActivityPropagationWorkflow;
+
+    impl Workflow for LocalActivityPropagationWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let options = crabdance_workflow::LocalActivityOptions {
+                    schedule_to_close_timeout: std::time::Duration::from_secs(10),
+                    retry_policy: None,
+                };
+                ctx.execute_local_activity("la_propagation_probe", None, options)
+                    .await?;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// Local activity that records the `traceparent` its `ActivityContext`
+    /// observed, so the test can assert the workflow's propagation context
+    /// reached it.
+    #[derive(Clone)]
+    struct PropagationProbeActivity {
+        observed: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl crate::registry::Activity for PropagationProbeActivity {
+        fn execute(
+            &self,
+            ctx: &crabdance_activity::ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::ActivityError>> + Send>>
+        {
+            let observed = self.observed.clone();
+            let value = ctx
+                .propagation_context()
+                .get(crabdance_core::TRACEPARENT_HEADER)
+                .map(|v| v.to_vec());
+            Box::pin(async move {
+                *observed.lock().unwrap() = value;
+                Ok(Vec::new())
+            })
+        }
+    }
+
     #[derive(Clone)]
     struct TimeWorkflow;
 
@@ -2792,7 +2903,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -2807,8 +2918,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 2,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-1".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -2891,8 +3001,8 @@ mod tests {
                         crabdance_proto::shared::DecisionTaskCompletedEventAttributes {
                             scheduled_event_id: 2,
                             started_event_id: 3,
-                            identity: "test-worker".to_string(),
                             binary_checksum: "checksum".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -2911,7 +3021,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -2926,8 +3036,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 5,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-2".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3050,7 +3159,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3065,8 +3174,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 2,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-1".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3197,7 +3305,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3212,8 +3320,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 2,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-1".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3272,6 +3379,163 @@ mod tests {
         );
     }
 
+    /// End-to-end (executor-level) propagation into a *local* activity: a
+    /// `traceparent` on the started event's `header` is extracted into the
+    /// workflow's propagation context, snapshotted onto the local-activity
+    /// task's header when the workflow schedules it, and extracted again into
+    /// the local `ActivityContext` — so `ctx.propagation_context()` works inside
+    /// local activities like regular ones (issue #152; Go carries the workflow
+    /// header on `localActivityTask.header`).
+    #[tokio::test]
+    async fn test_started_event_header_flows_to_local_activity_context() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "LocalActivityPropagationWorkflow",
+            Box::new(LocalActivityPropagationWorkflow),
+        );
+        let observed = Arc::new(Mutex::new(None));
+        registry.register_activity(
+            "la_propagation_probe",
+            Box::new(PropagationProbeActivity {
+                observed: observed.clone(),
+            }),
+        );
+
+        // Local activity executor draining the shared queue in the background,
+        // configured with the same propagators as the workflow worker.
+        let local_activity_queue = LocalActivityQueue::new();
+        let la_executor = crate::executor::local_activity::LocalActivityExecutor::new(
+            registry.clone(),
+            local_activity_queue.clone(),
+            None,
+        )
+        .with_context_propagators(vec![Arc::new(crabdance_core::W3CTraceContextPropagator)]);
+        tokio::spawn(async move { la_executor.run().await });
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let options = WorkerOptions {
+            context_propagators: vec![Arc::new(crabdance_core::W3CTraceContextPropagator)],
+            ..Default::default()
+        };
+        let executor = WorkflowExecutor::new(
+            registry,
+            cache,
+            options,
+            "test-list".to_string(),
+            local_activity_queue,
+            None,
+        );
+
+        let mut header_fields = HashMap::new();
+        header_fields.insert(
+            crabdance_core::TRACEPARENT_HEADER.to_string(),
+            b"00-la-trace-01".to_vec(),
+        );
+
+        let t0 = 1_000_000_000_000i64;
+        let events = vec![
+            HistoryEvent {
+                event_id: 1,
+                event_type: EventType::WorkflowExecutionStarted,
+                attributes: Some(EventAttributes::WorkflowExecutionStartedEventAttributes(
+                    Box::new(WorkflowExecutionStartedEventAttributes {
+                        workflow_type: Some(WorkflowType {
+                            name: "LocalActivityPropagationWorkflow".to_string(),
+                        }),
+                        task_list: Some(crabdance_proto::shared::TaskList {
+                            name: "test-list".to_string(),
+                            kind: crabdance_proto::shared::TaskListKind::Normal,
+                        }),
+                        execution_start_to_close_timeout_seconds: 10,
+                        task_start_to_close_timeout_seconds: 10,
+                        identity: "test-identity".to_string(),
+                        header: Some(crabdance_proto::shared::Header {
+                            fields: header_fields,
+                        }),
+                        ..Default::default()
+                    }),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+            HistoryEvent {
+                event_id: 2,
+                event_type: EventType::DecisionTaskScheduled,
+                attributes: Some(EventAttributes::DecisionTaskScheduledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::DecisionTaskScheduledEventAttributes {
+                            task_list: Some(crabdance_proto::shared::TaskList {
+                                name: "test-list".to_string(),
+                                kind: crabdance_proto::shared::TaskListKind::Normal,
+                            }),
+                            start_to_close_timeout_seconds: 10,
+                            ..Default::default()
+                        },
+                    ),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+            HistoryEvent {
+                event_id: 3,
+                event_type: EventType::DecisionTaskStarted,
+                attributes: Some(EventAttributes::DecisionTaskStartedEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::DecisionTaskStartedEventAttributes {
+                            scheduled_event_id: 2,
+                            ..Default::default()
+                        },
+                    ),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+        ];
+
+        let task = PollForDecisionTaskResponse {
+            task_token: vec![1],
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: "la-header-wf".to_string(),
+                run_id: "la-header-run".to_string(),
+            }),
+            workflow_type: Some(WorkflowType {
+                name: "LocalActivityPropagationWorkflow".to_string(),
+            }),
+            history: Some(History { events }),
+            previous_started_event_id: 0,
+            started_event_id: 3,
+            attempt: 0,
+            backlog_count_hint: 0,
+            queries: None,
+            next_page_token: Some(vec![]),
+            query: None,
+            workflow_execution_task_list: None,
+            scheduled_timestamp: Some(t0),
+            started_timestamp: Some(t0),
+            next_event_id: 0,
+            total_history_bytes: 0,
+        };
+
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        // The local activity ran to completion within this decision task, so the
+        // workflow completed — sanity that the whole flow actually executed.
+        assert!(
+            decisions.iter().any(|d| d.decision_type
+                == crabdance_proto::shared::DecisionType::CompleteWorkflowExecution),
+            "workflow should complete after its local activity, got {decisions:?}"
+        );
+
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some(&b"00-la-trace-01"[..]),
+            "the local activity must observe the traceparent propagated from the started event"
+        );
+    }
+
     #[tokio::test]
     async fn test_workflow_executor_replay() {
         let registry = Arc::new(WorkflowRegistry::new());
@@ -3325,7 +3589,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3340,8 +3604,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 2,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-1".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3357,8 +3620,8 @@ mod tests {
                         crabdance_proto::shared::DecisionTaskCompletedEventAttributes {
                             scheduled_event_id: 2,
                             started_event_id: 3,
-                            identity: "test-worker".to_string(),
                             binary_checksum: "checksum".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3372,8 +3635,8 @@ mod tests {
                 attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                     Box::new(
                         crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
-                            header: None,
-                            activity_id: "0".to_string(), // ID generated by sequence is 0
+                            activity_id: "0".to_string(),
+                            // ID generated by sequence is 0
                             activity_type: Some(ActivityType {
                                 name: "test_activity".to_string(),
                             }),
@@ -3381,13 +3644,8 @@ mod tests {
                                 name: "test-list".to_string(),
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
-                            input: None,
-                            schedule_to_close_timeout_seconds: None,
-                            schedule_to_start_timeout_seconds: None,
-                            start_to_close_timeout_seconds: None,
-                            heartbeat_timeout_seconds: None,
                             decision_task_completed_event_id: 4,
-                            retry_policy: None,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3404,8 +3662,7 @@ mod tests {
                             scheduled_event_id: 5,
                             identity: "test-worker".to_string(),
                             request_id: "req-2".to_string(),
-                            attempt: 0,
-                            last_failure_details: None,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3422,7 +3679,7 @@ mod tests {
                             scheduled_event_id: 5,
                             started_event_id: 6,
                             result: Some(vec![4, 5, 6]),
-                            identity: "test-worker".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3441,7 +3698,7 @@ mod tests {
                                 kind: crabdance_proto::shared::TaskListKind::Normal,
                             }),
                             start_to_close_timeout_seconds: 10,
-                            attempt: 0,
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3456,8 +3713,7 @@ mod tests {
                     Box::new(
                         crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                             scheduled_event_id: 8,
-                            identity: "test-worker".to_string(),
-                            request_id: "req-3".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -3557,7 +3813,7 @@ mod tests {
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
                         start_to_close_timeout_seconds: 10,
-                        attempt: 0,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -3575,8 +3831,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::DecisionTaskStartedEventAttributes {
                         scheduled_event_id: event_id - 1,
-                        identity: "test-worker".to_string(),
-                        request_id: format!("req-{event_id}"),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -3595,8 +3850,8 @@ mod tests {
                     crabdance_proto::shared::DecisionTaskCompletedEventAttributes {
                         scheduled_event_id: event_id - 2,
                         started_event_id: event_id - 1,
-                        identity: "test-worker".to_string(),
                         binary_checksum: "checksum".to_string(),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -3653,7 +3908,7 @@ mod tests {
                     timer_id: timer_id.to_string(),
                     started_event_id,
                     decision_task_completed_event_id: event_id - 1,
-                    identity: "test-worker".to_string(),
+                    ..Default::default()
                 },
             ))),
             timestamp: ts,
@@ -3674,7 +3929,6 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
-                        header: None,
                         activity_id: activity_id.to_string(),
                         activity_type: Some(ActivityType {
                             name: activity_type.to_string(),
@@ -3683,13 +3937,8 @@ mod tests {
                             name: "test-list".to_string(),
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
-                        input: None,
-                        schedule_to_close_timeout_seconds: None,
-                        schedule_to_start_timeout_seconds: None,
-                        start_to_close_timeout_seconds: None,
-                        heartbeat_timeout_seconds: None,
                         decision_task_completed_event_id: event_id - 1,
-                        retry_policy: None,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -3719,7 +3968,7 @@ mod tests {
                     marker_name: crabdance_workflow::context::SIDE_EFFECT_MARKER_NAME.to_string(),
                     details: Some(details),
                     decision_task_completed_event_id: event_id - 1,
-                    header: None,
+                    ..Default::default()
                 },
             ))),
             timestamp: ts,
@@ -4142,7 +4391,7 @@ mod tests {
                         result: Some(vec![1, 2, 3]),
                         scheduled_event_id,
                         started_event_id: scheduled_event_id + 1,
-                        identity: "test-worker".to_string(),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -4161,10 +4410,7 @@ mod tests {
                 Box::new(
                     crabdance_proto::shared::ActivityTaskStartedEventAttributes {
                         scheduled_event_id,
-                        identity: "test-worker".to_string(),
-                        request_id: "req-1".to_string(),
-                        attempt: 0,
-                        last_failure_details: None,
+                        ..Default::default()
                     },
                 ),
             )),
@@ -4199,11 +4445,10 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskCanceledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskCanceledEventAttributes {
-                        details: None,
                         latest_cancel_requested_event_id: event_id - 1,
                         scheduled_event_id,
                         started_event_id: scheduled_event_id + 1,
-                        identity: "test-worker".to_string(),
+                        ..Default::default()
                     },
                 ),
             )),
@@ -4326,7 +4571,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "go".to_string(),
                             input: Some(b"confirmed".to_vec()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4412,7 +4657,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4473,7 +4718,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4599,7 +4844,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4671,7 +4916,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),
@@ -4749,7 +4994,7 @@ mod tests {
                         crabdance_proto::shared::WorkflowExecutionSignaledEventAttributes {
                             signal_name: "cancel".to_string(),
                             input: Some(Vec::new()),
-                            identity: "test-caller".to_string(),
+                            ..Default::default()
                         },
                     ),
                 )),

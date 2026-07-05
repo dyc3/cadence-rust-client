@@ -1,7 +1,15 @@
 //! Shared types used across the Cadence protocol.
 //!
-//! These types are generated from Thrift definitions and represent the
-//! core data structures for workflow execution, history events, and more.
+//! These types are **hand-written mirrors** of the Thrift/proto shapes used by
+//! the Cadence Go client (pinned to upstream cadence-go-client v1.4.0) — they
+//! are *not* generated. They represent the core data structures for workflow
+//! execution, history events, and more; keep them in sync with the reference
+//! clone in `./cadence-go-client` when adding fields.
+//!
+//! [`EventType`] discriminants are pinned to the Thrift `EventType` numbering
+//! the Cadence server uses on the wire (issue #94); see the doc comment on
+//! [`EventType`] and `tests/event_type_discriminants.rs` before renumbering
+//! or reordering variants.
 
 use serde::{Deserialize, Serialize};
 
@@ -467,9 +475,10 @@ pub struct StartChildWorkflowExecutionInitiatedEventAttributes {
     pub parent_close_policy: Option<ParentClosePolicy>,
     /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
     /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
-    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
-    /// history loader passes the CLI's base64 string through opaquely
-    /// (never decoded).
+    /// path decodes the wire bytes as UTF-8 (lossily), and the CLI-JSON
+    /// history loader base64-decodes the CLI's form, keeping the decoded
+    /// string when it is valid UTF-8 (and the raw CLI string otherwise) so
+    /// both ingestion paths agree on worker-generated ids (#146).
     pub control: Option<String>,
 }
 
@@ -801,9 +810,11 @@ pub struct SignalExternalWorkflowExecutionInitiatedEventAttributes {
     pub decision_task_completed_event_id: i64,
     /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
     /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
-    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
-    /// history loader passes the CLI's base64 string through opaquely
-    /// (never decoded).
+    /// path decodes the wire bytes as UTF-8 (lossily), and the CLI-JSON
+    /// history loader base64-decodes the CLI's form, keeping the decoded
+    /// string when it is valid UTF-8 (and the raw CLI string otherwise) so
+    /// both ingestion paths agree on ids like `"sig-0"` and control-based
+    /// replay correlation matches (#146).
     pub control: Option<String>,
     pub child_workflow_only: bool,
     pub domain: Option<String>,
@@ -817,9 +828,9 @@ pub struct SignalExternalWorkflowExecutionFailedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
     /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
-    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
-    /// history loader passes the CLI's base64 string through opaquely
-    /// (never decoded).
+    /// path decodes the wire bytes as UTF-8 (lossily); the CLI-JSON history
+    /// loader does not parse this event type today, so no JSON-boundary
+    /// decoding applies (#146).
     pub control: Option<String>,
 }
 
@@ -830,9 +841,10 @@ pub struct ExternalWorkflowExecutionSignaledEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
     /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
-    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
-    /// history loader passes the CLI's base64 string through opaquely
-    /// (never decoded).
+    /// path decodes the wire bytes as UTF-8 (lossily), and the CLI-JSON
+    /// history loader base64-decodes the CLI's form, keeping the decoded
+    /// string when it is valid UTF-8 (and the raw CLI string otherwise) so
+    /// both ingestion paths agree on worker-generated ids (#146).
     pub control: Option<String>,
 }
 
@@ -843,9 +855,11 @@ pub struct RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
     /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
-    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
-    /// history loader passes the CLI's base64 string through opaquely
-    /// (never decoded).
+    /// path decodes the wire bytes as UTF-8 (lossily), and the CLI-JSON
+    /// history loader base64-decodes the CLI's form, keeping the decoded
+    /// string when it is valid UTF-8 (and the raw CLI string otherwise) so
+    /// both ingestion paths agree on ids like `"cancel-0"` and control-based
+    /// replay correlation matches (#146).
     pub control: Option<String>,
     pub child_workflow_only: bool,
 }
@@ -858,9 +872,9 @@ pub struct RequestCancelExternalWorkflowExecutionFailedEventAttributes {
     pub workflow_execution: Option<WorkflowExecution>,
     /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
     /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
-    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
-    /// history loader passes the CLI's base64 string through opaquely
-    /// (never decoded).
+    /// path decodes the wire bytes as UTF-8 (lossily); the CLI-JSON history
+    /// loader does not parse this event type today, so no JSON-boundary
+    /// decoding applies (#146).
     pub control: Option<String>,
 }
 
@@ -958,9 +972,9 @@ pub struct StartChildWorkflowExecutionFailedEventAttributes {
     pub cause: Option<String>, // ChildWorkflowExecutionFailedCause
     /// Opaque correlation token, modeled as `binary` in Thrift and `bytes`
     /// in the api-v1 proto. This client keeps it as a `String`: the gRPC
-    /// path decodes the wire bytes as UTF-8 (lossily), while the CLI-JSON
-    /// history loader passes the CLI's base64 string through opaquely
-    /// (never decoded).
+    /// path decodes the wire bytes as UTF-8 (lossily); the CLI-JSON history
+    /// loader does not parse this event type today, so no JSON-boundary
+    /// decoding applies (#146).
     pub control: Option<String>,
     pub initiated_event_id: i64,
     pub decision_task_completed_event_id: i64,

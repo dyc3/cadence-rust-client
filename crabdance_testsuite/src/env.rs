@@ -12,14 +12,22 @@
 //! mock matching ([`with_args`](MockCallBuilder::with_args), match-any default),
 //! fluent per-call configuration ([`returns`](MockCallBuilder::returns) /
 //! [`errors`](MockCallBuilder::errors) / [`runs`](MockCallBuilder::runs) /
-//! [`after`](MockCallBuilder::after) on the virtual clock) with matcher-scoped
-//! cardinality (`.once()` / `.times(n)`) checked by
+//! [`after`](MockCallBuilder::after) on the virtual clock, with `.runs` closures and
+//! completion listeners firing at the delayed *delivery* time, as in Go) with
+//! matcher-scoped cardinality (`.once()` / `.times(n)`) checked by
 //! [`assert_expectations`](TestRunResult::assert_expectations), fallthrough to real
-//! [`register_activity`](WorkflowTestEnv::register_activity) implementations when no
+//! [`register_activity`](WorkflowTestEnv::register_activity) /
+//! [`register_workflow`](WorkflowTestEnv::register_workflow) implementations when no
 //! mock matches, lifecycle listeners,
 //! [`register_delayed_callback`](WorkflowTestEnv::register_delayed_callback)
-//! that fires at workflow time, cron `last_completion_result`, and per-attempt
-//! activity results for retry simulation.
+//! that fires at workflow time, cron `last_completion_result`, per-attempt
+//! activity results for retry simulation, and a header/propagation seam
+//! ([`set_start_header`](WorkflowTestEnv::set_start_header) +
+//! [`set_context_propagators`](WorkflowTestEnv::set_context_propagators), Go's
+//! `SetHeader`): the start header is extracted into the workflow's propagation
+//! context before it runs, and every outbound activity/child invocation's injected
+//! header is observable via
+//! [`activity_outbound_header`](TestRunResult::activity_outbound_header).
 //!
 //! ```ignore
 //! let mut env = WorkflowTestEnv::new();
@@ -43,13 +51,17 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
-use crabdance_core::{WorkflowExecution, WorkflowInfo, WorkflowType};
-use crabdance_workflow::commands::WorkflowCommand;
+use crabdance_core::{
+    ContextPropagator, PropagationCarrier, PropagationContext, WorkflowExecution, WorkflowInfo,
+    WorkflowType,
+};
+use crabdance_workflow::commands::{StartChildWorkflowCommand, WorkflowCommand};
 use crabdance_workflow::context::{QueryError, WorkflowContext};
 use crabdance_workflow::future::{
     ActivityFailureInfo, ActivityFailureType, DefaultWorkflowError, WorkflowError,
@@ -59,6 +71,17 @@ use crabdance_workflow::{
 };
 
 type ActivityClosure = Arc<dyn Fn(Option<Vec<u8>>) -> Result<Vec<u8>, String> + Send + Sync>;
+/// A registered *real* workflow implementation, runnable as a child workflow when no
+/// child mock matches (Go's `RegisterWorkflow` fallthrough). Receives the child's own
+/// live [`WorkflowContext`] and the invocation's input bytes.
+type WorkflowClosure = Arc<
+    dyn Fn(
+            WorkflowContext,
+            Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>
+        + Send
+        + Sync,
+>;
 /// A lifecycle listener taking the operation's name (activity/child id).
 type NameListener = Arc<dyn Fn(&str) + Send + Sync>;
 /// A lifecycle listener taking the name and whether the operation succeeded.
@@ -183,6 +206,10 @@ pub struct WorkflowTestEnv {
     /// Real activity implementations, executed when no mock call matches (Go's
     /// `RegisterActivity` fallthrough).
     registered_activities: HashMap<String, ActivityClosure>,
+    /// Real workflow implementations keyed by workflow *type*, executed as a nested
+    /// in-memory run when a child workflow is invoked with no matching mock (Go's
+    /// `RegisterWorkflow` fallthrough).
+    registered_workflows: HashMap<String, WorkflowClosure>,
     signals: Vec<(String, Vec<u8>)>,
     change_versions: HashMap<String, i32>,
     start_time_nanos: i64,
@@ -192,6 +219,13 @@ pub struct WorkflowTestEnv {
     last_completion_result: Option<Vec<u8>>,
     /// Callbacks to fire at workflow-time offsets (drained on `execute`).
     delayed_callbacks: Mutex<Vec<DelayedEntry>>,
+    /// The workflow's start header (Go's `SetHeader`): extracted through the
+    /// configured propagators into the workflow's propagation context before it runs.
+    start_header: PropagationCarrier,
+    /// Propagators run against the start header on the way in and against the live
+    /// propagation context on every outbound activity/child scheduling (the worker's
+    /// `context_propagators` seam).
+    context_propagators: Vec<Arc<dyn ContextPropagator>>,
 }
 
 /// Fluent configuration for a single mock call, returned by
@@ -236,8 +270,9 @@ impl MockCallBuilder<'_> {
     /// Resolve by running `func` against the invocation's input bytes — it can inspect
     /// the args and compute the result (Go's `.Run(fn)` + returning from the mock).
     ///
-    /// Note: the closure runs when the operation is *scheduled*; with
-    /// [`after`](Self::after) only the delivery of its result is delayed.
+    /// With [`after`](Self::after) the closure runs at the *delivery* deadline on the
+    /// virtual clock — after the wait, exactly like Go's `.After(d)` + `.Run(fn)` —
+    /// not when the operation is scheduled.
     pub fn runs<F>(self, func: F) -> Self
     where
         F: Fn(Option<Vec<u8>>) -> Result<Vec<u8>, String> + Send + Sync + 'static,
@@ -341,6 +376,28 @@ impl WorkflowTestEnv {
         self
     }
 
+    /// Register a *real* workflow implementation by workflow **type**, executed as a
+    /// nested in-memory run whenever a child workflow of that type is invoked and no
+    /// child mock matches (Go's `RegisterWorkflow` fallthrough).
+    ///
+    /// The child runs against the same mock tables, registered activities and
+    /// listeners as the parent, on its own driver: its start time is the parent's
+    /// current virtual time, and any virtual time it consumes (timers, `.after`
+    /// delays) advances the parent's clock when its result is delivered. An
+    /// invocation with neither a matching mock nor a registered implementation fails
+    /// the operation with a clear message.
+    pub fn register_workflow<F, Fut>(&mut self, workflow_type: &str, func: F) -> &mut Self
+    where
+        F: Fn(WorkflowContext, Option<Vec<u8>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static,
+    {
+        self.registered_workflows.insert(
+            workflow_type.to_string(),
+            Arc::new(move |ctx, args| Box::pin(func(ctx, args))),
+        );
+        self
+    }
+
     /// Mock an activity to always return `result` (encoded bytes).
     /// Shorthand for `on_activity_call(activity_type).returns(result)`.
     pub fn on_activity(&mut self, activity_type: &str, result: Vec<u8>) -> MockCallBuilder<'_> {
@@ -421,6 +478,42 @@ impl WorkflowTestEnv {
     /// (Go's `SetLastCompletionResult`).
     pub fn set_last_completion_result(&mut self, result: Vec<u8>) -> &mut Self {
         self.last_completion_result = Some(result);
+        self
+    }
+
+    /// Set the workflow's start header (Go's `SetHeader`). Before the workflow runs
+    /// it is extracted through the configured
+    /// [`context propagators`](Self::set_context_propagators) into the workflow's
+    /// propagation context — mirroring how the worker seeds the context from the
+    /// started event's header. Without propagators nothing is extracted.
+    pub fn set_start_header(&mut self, header: PropagationCarrier) -> &mut Self {
+        self.start_header = header;
+        self
+    }
+
+    /// Set a single start-header field (convenience over
+    /// [`set_start_header`](Self::set_start_header)).
+    pub fn set_start_header_field(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<Vec<u8>>,
+    ) -> &mut Self {
+        self.start_header.insert(key.into(), value.into());
+        self
+    }
+
+    /// Configure the `ContextPropagator`s the environment runs at the header
+    /// boundaries (the worker's `context_propagators` option): extracting the start
+    /// header into the workflow's propagation context on the way in, and injecting
+    /// the live propagation context into every outbound activity / child-workflow
+    /// header — observable via
+    /// [`TestRunResult::activity_outbound_header`] /
+    /// [`TestRunResult::child_outbound_header`].
+    pub fn set_context_propagators(
+        &mut self,
+        propagators: Vec<Arc<dyn ContextPropagator>>,
+    ) -> &mut Self {
+        self.context_propagators = propagators;
         self
     }
 
@@ -532,18 +625,36 @@ impl WorkflowTestEnv {
         let executed = Arc::new(Mutex::new(Vec::new()));
         let task_lists = Arc::new(Mutex::new(HashMap::new()));
         let call_counts = Arc::new(Mutex::new(HashMap::new()));
+        let outbound_headers = Arc::new(Mutex::new(Vec::new()));
         let resolver = Arc::new(MockResolver {
-            activity_mocks: self.activity_mocks.clone(),
-            child_mocks: self.child_mocks.clone(),
-            registered_activities: self.registered_activities.clone(),
+            activity_mocks: Arc::new(self.activity_mocks.clone()),
+            child_mocks: Arc::new(self.child_mocks.clone()),
+            registered_activities: Arc::new(self.registered_activities.clone()),
+            registered_workflows: Arc::new(self.registered_workflows.clone()),
             executed_activities: executed.clone(),
             scheduled_task_lists: task_lists.clone(),
             call_counts: call_counts.clone(),
             listeners: self.listeners.clone(),
+            driver_context: Mutex::new(None),
+            propagators: self.context_propagators.clone(),
+            outbound_headers: outbound_headers.clone(),
         });
 
-        let driver = WorkflowDriver::new(self.workflow_info(), resolver);
+        let driver = WorkflowDriver::new(self.workflow_info(), resolver.clone());
+        // The resolver needs the driving context for real child-workflow execution
+        // (current virtual time) and for injecting outbound propagation headers; the
+        // driver is constructed with the resolver, so the slot is filled immediately
+        // afterwards, before the workflow runs.
+        *resolver.driver_context.lock().unwrap() = Some(driver.context());
         let ctx = driver.context();
+
+        // Seed the workflow's propagation context by extracting the start header
+        // through the configured propagators — exactly what the worker does with the
+        // started event's header (Go's SetHeader + ContextPropagators).
+        ctx.set_propagation_context(extract_propagation(
+            &self.start_header,
+            &self.context_propagators,
+        ));
 
         for (name, payload) in &self.signals {
             ctx.add_signal(name, payload.clone());
@@ -574,6 +685,7 @@ impl WorkflowTestEnv {
         // around once the run finishes).
         let query_context = driver.context();
         let observed_call_counts = call_counts.lock().unwrap().clone();
+        let observed_outbound_headers = outbound_headers.lock().unwrap().clone();
         TestRunResult {
             outcome,
             executed_activities,
@@ -582,6 +694,7 @@ impl WorkflowTestEnv {
             expectations: self.collect_expectations(),
             call_counts: observed_call_counts,
             query_context,
+            outbound_headers: observed_outbound_headers,
         }
     }
 
@@ -614,40 +727,90 @@ impl WorkflowTestEnv {
 }
 
 struct MockResolver {
-    activity_mocks: HashMap<String, Vec<MockCall>>,
-    child_mocks: HashMap<String, Vec<MockCall>>,
-    registered_activities: HashMap<String, ActivityClosure>,
+    activity_mocks: Arc<HashMap<String, Vec<MockCall>>>,
+    child_mocks: Arc<HashMap<String, Vec<MockCall>>>,
+    registered_activities: Arc<HashMap<String, ActivityClosure>>,
+    /// Real workflow implementations keyed by workflow type (child fallthrough).
+    registered_workflows: Arc<HashMap<String, WorkflowClosure>>,
     executed_activities: Arc<Mutex<Vec<String>>>,
     /// The task list each activity type was last scheduled on (for session routing).
     scheduled_task_lists: Arc<Mutex<HashMap<String, String>>>,
     /// Per-mock-call invocation counter — drives `Seq` behavior, `.times(n)` call
-    /// selection, and matcher-scoped `assert_expectations`.
+    /// selection, and matcher-scoped `assert_expectations`. Shared with nested real
+    /// child runs, so child-side mock invocations count toward the same
+    /// expectations (Go runs everything in one environment).
     call_counts: Arc<Mutex<HashMap<CallKey, usize>>>,
     listeners: Listeners,
+    /// The context of the driver this resolver serves, filled right after driver
+    /// construction — the source of current virtual time (and parent identity) for
+    /// real child-workflow execution, and of the live propagation context injected
+    /// into outbound headers.
+    driver_context: Mutex<Option<WorkflowContext>>,
+    /// Propagators injecting the live propagation context into every outbound
+    /// activity / child-workflow header (the worker's outbound seam).
+    propagators: Vec<Arc<dyn ContextPropagator>>,
+    /// Every outbound header observation, in scheduling order — shared with nested
+    /// real child runs so their outbound invocations are observable too.
+    outbound_headers: Arc<Mutex<Vec<OutboundHeaderRecord>>>,
 }
+
+/// One outbound header observation: the mock table, the operation's name (activity
+/// type or child-workflow id), and the header the invocation would have been sent
+/// with (`None` when nothing is propagated — no propagators, or an empty carrier).
+type OutboundHeaderRecord = (MockKind, String, Option<PropagationCarrier>);
+
+/// Extract `header` through `propagators` into a fresh [`PropagationContext`] —
+/// the same merge the worker performs on a started event's header (no propagators
+/// means nothing is extracted).
+fn extract_propagation(
+    header: &PropagationCarrier,
+    propagators: &[Arc<dyn ContextPropagator>],
+) -> PropagationContext {
+    let mut merged = PropagationContext::new();
+    for propagator in propagators {
+        let extracted = propagator.extract(header);
+        for (key, value) in extracted.iter() {
+            merged.set(key.clone(), value.clone());
+        }
+    }
+    merged
+}
+
+/// The evaluation of a matched mock call, deferred so `.runs` closures execute at
+/// delivery time when the call carries an `.after` delay.
+type MockComputation = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
 
 /// The outcome of dispatching one invocation against the mock tables.
 enum Dispatched {
-    /// A mock call matched; its raw result plus the call's optional virtual-time delay.
+    /// A mock call matched: `compute` evaluates its behavior (running any `.runs`
+    /// closure) and is invoked at delivery time — immediately without a delay,
+    /// at the virtual `.after` deadline with one.
     Mock {
-        result: Result<Vec<u8>, String>,
+        compute: MockComputation,
         delay: Option<Duration>,
     },
-    /// No mock call matched, but a registered real implementation ran.
-    Real(Result<Vec<u8>, String>),
-    /// Neither a matching mock nor a real implementation: a harness misconfiguration.
+    /// No mock call matched; `registered` is how many mock calls exist for the name
+    /// (for diagnostics). The caller decides the fallthrough (real implementation)
+    /// or the misconfiguration error.
+    NoMatch { registered: usize },
+    /// A matched call has no configured behavior: a harness misconfiguration.
     Misconfigured(String),
 }
 
 /// Build a production-equivalent activity failure (so a workflow that matches on
 /// `WorkflowError::ActivityFailed` behaves the same in-test as on a real worker).
-fn activity_failure(reason: impl Into<String>) -> DefaultWorkflowError {
+fn activity_failure(reason: String) -> DefaultWorkflowError {
     WorkflowError::ActivityFailed(ActivityFailureInfo {
         failure_type: ActivityFailureType::ExecutionFailed,
-        message: reason.into(),
+        message: reason,
         details: None,
         retryable: false,
     })
+}
+
+/// Build a production-equivalent child-workflow failure.
+fn child_failure(reason: String) -> DefaultWorkflowError {
+    WorkflowError::child_workflow_failed(reason)
 }
 
 /// Render invocation args for diagnostics.
@@ -660,9 +823,9 @@ fn describe_args(args: &Option<Vec<u8>>) -> String {
 
 impl MockResolver {
     /// Dispatch one invocation: find the matching mock call (registration order,
-    /// preferring calls whose `.times(n)` budget is not yet exhausted), falling
-    /// through to a registered real activity implementation when no mock matches,
-    /// and to a clear misconfiguration error when neither exists.
+    /// preferring calls whose `.times(n)` budget is not yet exhausted) and package
+    /// its behavior as a deferred computation. Fallthrough decisions (real
+    /// implementations, misconfiguration errors) are the caller's.
     fn dispatch(&self, kind: MockKind, name: &str, args: &Option<Vec<u8>>) -> Dispatched {
         let mocks = match kind {
             MockKind::Activity => &self.activity_mocks,
@@ -677,77 +840,341 @@ impl MockResolver {
             .map(|(index, _)| index)
             .collect();
 
-        if let Some(&first) = matching.first() {
-            let (chosen, prior) = {
-                let mut counts = self.call_counts.lock().unwrap();
-                // Prefer the first matching call that can still absorb an invocation;
-                // once all matching budgets are exhausted, reuse the first match (the
-                // over-call is then surfaced by `assert_expectations`).
-                let chosen = matching
-                    .iter()
-                    .copied()
-                    .find(|&index| {
-                        let prior = counts
-                            .get(&(kind, name.to_string(), index))
-                            .copied()
-                            .unwrap_or(0);
-                        calls[index].expected_calls.is_none_or(|n| prior < n)
-                    })
-                    .unwrap_or(first);
-                let prior = counts.entry((kind, name.to_string(), chosen)).or_insert(0);
-                let before = *prior;
-                *prior += 1;
-                (chosen, before)
+        let Some(&first) = matching.first() else {
+            return Dispatched::NoMatch {
+                registered: calls.len(),
             };
+        };
 
-            let call = &calls[chosen];
-            let result = match &call.behavior {
-                MockBehavior::Value(v) => v.clone(),
-                MockBehavior::Func(func) => func(args.clone()),
-                MockBehavior::Seq(results) => results[prior.min(results.len() - 1)].clone(),
-                MockBehavior::Unset => {
-                    return Dispatched::Misconfigured(format!(
-                        "mock call for {} '{name}' (args {}) has no configured result; \
-                         use .returns(...), .errors(...) or .runs(...)",
-                        kind.noun(),
-                        call.matcher.describe(),
-                    ))
-                }
-            };
-            return Dispatched::Mock {
-                result,
-                delay: call.delay,
-            };
+        let (chosen, prior) = {
+            let mut counts = self.call_counts.lock().unwrap();
+            // Prefer the first matching call that can still absorb an invocation;
+            // once all matching budgets are exhausted, reuse the first match (the
+            // over-call is then surfaced by `assert_expectations`).
+            let chosen = matching
+                .iter()
+                .copied()
+                .find(|&index| {
+                    let prior = counts
+                        .get(&(kind, name.to_string(), index))
+                        .copied()
+                        .unwrap_or(0);
+                    calls[index].expected_calls.is_none_or(|n| prior < n)
+                })
+                .unwrap_or(first);
+            let prior = counts.entry((kind, name.to_string(), chosen)).or_insert(0);
+            let before = *prior;
+            *prior += 1;
+            (chosen, before)
+        };
+
+        let call = &calls[chosen];
+        if matches!(call.behavior, MockBehavior::Unset) {
+            return Dispatched::Misconfigured(format!(
+                "mock call for {} '{name}' (args {}) has no configured result; \
+                 use .returns(...), .errors(...) or .runs(...)",
+                kind.noun(),
+                call.matcher.describe(),
+            ));
         }
 
-        // No mock call matched: fall through to the real implementation if one is
-        // registered (activities only).
-        if kind == MockKind::Activity {
-            if let Some(real) = self.registered_activities.get(name) {
-                return Dispatched::Real(real(args.clone()));
-            }
+        // Package the behavior evaluation so it runs at delivery time: immediately
+        // for undelayed calls, at the virtual `.after` deadline for delayed ones
+        // (Go runs the mock fn after the wait).
+        let behavior = call.behavior.clone();
+        let args = args.clone();
+        let compute: MockComputation = Box::new(move || match behavior {
+            MockBehavior::Value(v) => v,
+            MockBehavior::Func(func) => func(args),
+            MockBehavior::Seq(results) => results[prior.min(results.len() - 1)].clone(),
+            MockBehavior::Unset => unreachable!("Unset behavior rejected at dispatch"),
+        });
+        Dispatched::Mock {
+            compute,
+            delay: call.delay,
         }
+    }
 
-        if calls.is_empty() {
-            Dispatched::Misconfigured(match kind {
+    /// The clear failure for an invocation with neither a matching mock nor a real
+    /// implementation to fall back to.
+    fn misconfiguration_message(
+        &self,
+        kind: MockKind,
+        name: &str,
+        args: &Option<Vec<u8>>,
+        registered: usize,
+    ) -> String {
+        if registered == 0 {
+            match kind {
                 MockKind::Activity => format!(
                     "no mock registered and no real implementation registered for \
                      activity '{name}'; mock it with on_activity_call(...) or register \
                      it with register_activity(...)"
                 ),
-                MockKind::ChildWorkflow => {
-                    format!("no mock registered for child workflow '{name}'")
-                }
-            })
+                MockKind::ChildWorkflow => format!(
+                    "no mock registered for child workflow '{name}' and no real \
+                     workflow implementation registered for its type; mock it with \
+                     on_child_workflow_call(...) or register the workflow type with \
+                     register_workflow(...)"
+                ),
+            }
         } else {
-            Dispatched::Misconfigured(format!(
-                "no mock call for {} '{name}' matches args {} ({} mock call(s) \
+            format!(
+                "no mock call for {} '{name}' matches args {} ({registered} mock call(s) \
                  registered), and no real implementation to fall back to",
                 kind.noun(),
                 describe_args(args),
-                calls.len(),
-            ))
+            )
         }
+    }
+
+    /// Fire the completion listeners for `kind` with the operation's success.
+    fn notify_completed(&self, kind: MockKind, name: &str, ok: bool) {
+        let listeners = match kind {
+            MockKind::Activity => &self.listeners.activity_completed,
+            MockKind::ChildWorkflow => &self.listeners.child_completed,
+        };
+        for listener in listeners {
+            listener(name, ok);
+        }
+    }
+
+    /// Turn a dispatched mock/fallthrough outcome into a [`Resolution`], firing the
+    /// completion listeners at *delivery* time: immediately for undelayed results,
+    /// at the virtual `.after` deadline for delayed ones (aligning listener timing
+    /// with Go, where completion callbacks fire when the result is delivered).
+    ///
+    /// `map_failure` converts a simulated/real failure reason into the
+    /// production-equivalent error; misconfigurations use `WorkflowError::message`.
+    fn resolve_dispatched(
+        &self,
+        kind: MockKind,
+        name: &str,
+        compute: MockComputation,
+        delay: Option<Duration>,
+        map_failure: fn(String) -> DefaultWorkflowError,
+    ) -> Resolution {
+        match delay {
+            None => {
+                let result = compute();
+                self.notify_completed(kind, name, result.is_ok());
+                Resolution::Done(result.map_err(map_failure))
+            }
+            // Defer the whole evaluation — behavior, listeners, mapping — to the
+            // call's virtual-clock deadline (`.after(...)`).
+            Some(delay) => {
+                let listeners = match kind {
+                    MockKind::Activity => self.listeners.activity_completed.clone(),
+                    MockKind::ChildWorkflow => self.listeners.child_completed.clone(),
+                };
+                let name = name.to_string();
+                Resolution::DelayedFn(
+                    delay,
+                    Box::new(move || {
+                        let result = compute();
+                        for listener in &listeners {
+                            listener(&name, result.is_ok());
+                        }
+                        result.map_err(map_failure)
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Resolve an invocation that matched no mock call and has no real
+    /// implementation: fail the operation with a clear message (listeners still
+    /// observe the completion, as unsuccessful).
+    fn resolve_misconfigured(&self, kind: MockKind, name: &str, message: String) -> Resolution {
+        self.notify_completed(kind, name, false);
+        Resolution::Done(Err(WorkflowError::message(message)))
+    }
+
+    /// A resolver for a nested real child-workflow run, sharing the parent's mock
+    /// tables, registrations, observation state and listeners (one environment,
+    /// as in Go). The child driver's context is filled in by the caller.
+    fn child_resolver(&self) -> MockResolver {
+        MockResolver {
+            activity_mocks: self.activity_mocks.clone(),
+            child_mocks: self.child_mocks.clone(),
+            registered_activities: self.registered_activities.clone(),
+            registered_workflows: self.registered_workflows.clone(),
+            executed_activities: self.executed_activities.clone(),
+            scheduled_task_lists: self.scheduled_task_lists.clone(),
+            call_counts: self.call_counts.clone(),
+            listeners: self.listeners.clone(),
+            driver_context: Mutex::new(None),
+            propagators: self.propagators.clone(),
+            outbound_headers: self.outbound_headers.clone(),
+        }
+    }
+
+    /// Build the header carrier for an outbound boundary by injecting the live
+    /// propagation context through the configured propagators, and record the
+    /// observation. Returns `None` when nothing is propagated (no propagators, or
+    /// an empty carrier) — the same semantics as the worker's outbound header.
+    fn capture_outbound_header(&self, kind: MockKind, name: &str) -> Option<PropagationCarrier> {
+        let header = if self.propagators.is_empty() {
+            None
+        } else {
+            let carrier = self
+                .driver_context
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("driver context is set before the workflow runs")
+                .inject_propagation(&self.propagators);
+            if carrier.is_empty() {
+                None
+            } else {
+                Some(carrier)
+            }
+        };
+        self.outbound_headers
+            .lock()
+            .unwrap()
+            .push((kind, name.to_string(), header.clone()));
+        header
+    }
+
+    /// Execute a registered *real* workflow implementation as the child (Go's
+    /// real-workflow fallthrough): a nested in-memory driver run against the shared
+    /// mock tables. The child starts at the parent's current virtual time; any
+    /// virtual time it consumes is replayed onto the parent's clock by delivering
+    /// the result through a delayed resolution of the elapsed duration.
+    fn execute_real_child(
+        &self,
+        workflow: WorkflowClosure,
+        c: &StartChildWorkflowCommand,
+        outbound_header: Option<PropagationCarrier>,
+    ) -> Resolution {
+        let parent_ctx = self
+            .driver_context
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("driver context is set before the workflow runs");
+        let parent_info = parent_ctx.workflow_info().clone();
+        let start_nanos = parent_ctx.now().timestamp_nanos_opt().unwrap_or(0);
+
+        let child_info = child_workflow_info(&parent_info, c, start_nanos);
+        let child_resolver = Arc::new(self.child_resolver());
+        let child_driver = WorkflowDriver::new(child_info, child_resolver.clone());
+        *child_resolver.driver_context.lock().unwrap() = Some(child_driver.context());
+        let child_ctx = child_driver.context();
+
+        // The child receives the parent's outbound header the way a real worker
+        // would: extracted through the propagators into its propagation context.
+        if let Some(header) = &outbound_header {
+            child_ctx.set_propagation_context(extract_propagation(header, &self.propagators));
+        }
+
+        let outcome = child_driver.run(workflow(child_ctx, c.args.clone()));
+        let elapsed_nanos = child_driver.now_nanos().saturating_sub(start_nanos);
+
+        let workflow_id = c.workflow_id.clone();
+        // Error details cross the parent/child boundary as failure reasons here,
+        // mirroring the wire (a real child's failure reaches the parent as a
+        // ChildWorkflowExecutionFailed reason string).
+        let result: Result<Vec<u8>, DefaultWorkflowError> = match outcome {
+            DriverOutcome::Completed(Ok(bytes)) => Ok(bytes),
+            DriverOutcome::Completed(Err(e)) => {
+                Err(WorkflowError::child_workflow_failed(e.to_string()))
+            }
+            DriverOutcome::ContinuedAsNew(_) => Err(WorkflowError::message(format!(
+                "real child workflow '{workflow_id}' continued as new, which the \
+                 in-memory child run does not simulate; mock the child with \
+                 on_child_workflow_call(...) to model its final result"
+            ))),
+            DriverOutcome::Blocked => Err(WorkflowError::message(format!(
+                "real child workflow '{workflow_id}' blocked on an external event \
+                 that this run never delivers (e.g. a signal); mock the child with \
+                 on_child_workflow_call(...) or deliver the event in the child"
+            ))),
+        };
+
+        // Deliver at the child's elapsed virtual duration so the parent's clock
+        // advances by the time the child consumed; listeners fire at delivery.
+        if elapsed_nanos > 0 {
+            let listeners = self.listeners.child_completed.clone();
+            Resolution::DelayedFn(
+                Duration::from_nanos(elapsed_nanos as u64),
+                Box::new(move || {
+                    for listener in &listeners {
+                        listener(&workflow_id, result.is_ok());
+                    }
+                    result
+                }),
+            )
+        } else {
+            self.notify_completed(MockKind::ChildWorkflow, &workflow_id, result.is_ok());
+            Resolution::Done(result)
+        }
+    }
+}
+
+/// Derive the nested child run's [`WorkflowInfo`] from the parent's, the start
+/// command, and the child's start time (the parent's current virtual time).
+fn child_workflow_info(
+    parent: &WorkflowInfo,
+    c: &StartChildWorkflowCommand,
+    start_nanos: i64,
+) -> WorkflowInfo {
+    let start_time = chrono::DateTime::from_timestamp(
+        start_nanos.div_euclid(1_000_000_000),
+        start_nanos.rem_euclid(1_000_000_000) as u32,
+    )
+    .unwrap_or_default();
+    let zero = Duration::from_secs(0);
+
+    WorkflowInfo {
+        workflow_execution: WorkflowExecution {
+            workflow_id: c.workflow_id.clone(),
+            run_id: format!(
+                "{}-child-{}",
+                parent.workflow_execution.run_id, c.workflow_id
+            ),
+        },
+        workflow_type: WorkflowType {
+            name: c.workflow_type.clone(),
+        },
+        task_list: c
+            .options
+            .task_list
+            .clone()
+            .unwrap_or_else(|| parent.task_list.clone()),
+        start_time,
+        execution_start_to_close_timeout: if c.options.execution_start_to_close_timeout > zero {
+            c.options.execution_start_to_close_timeout
+        } else {
+            parent.execution_start_to_close_timeout
+        },
+        task_start_to_close_timeout: if c.options.task_start_to_close_timeout > zero {
+            c.options.task_start_to_close_timeout
+        } else {
+            parent.task_start_to_close_timeout
+        },
+        attempt: 1,
+        continued_execution_run_id: None,
+        parent_workflow_execution: Some(parent.workflow_execution.clone()),
+        cron_schedule: None,
+        memo: None,
+        search_attributes: None,
+        domain: c
+            .options
+            .domain
+            .clone()
+            .unwrap_or_else(|| parent.domain.clone()),
+        original_run_id: None,
+        parent_workflow_domain: Some(parent.domain.clone()),
+        retry_policy: c.options.retry_policy.clone(),
+        first_execution_run_id: None,
+        binary_checksum: None,
+        decision_started_event_id: 0,
+        history_bytes_server: 0,
+        history_count: 0,
+        total_history_bytes: 0,
+        last_completion_result: None,
     }
 }
 
@@ -766,51 +1193,87 @@ impl CommandResolver for MockResolver {
                 for listener in &self.listeners.activity_scheduled {
                     listener(&c.activity_type);
                 }
+                // Snapshot the outbound propagation header at schedule time — the
+                // header this invocation would have been sent with on a real worker
+                // (observable via TestRunResult::activity_outbound_header).
+                self.capture_outbound_header(MockKind::Activity, &c.activity_type);
 
-                let dispatched = self.dispatch(MockKind::Activity, &c.activity_type, &c.args);
-                let (result, delay, misconfigured) = match dispatched {
-                    Dispatched::Mock { result, delay } => (result, delay, false),
-                    Dispatched::Real(result) => (result, None, false),
-                    Dispatched::Misconfigured(message) => (Err(message), None, true),
-                };
-                for listener in &self.listeners.activity_completed {
-                    listener(&c.activity_type, result.is_ok());
-                }
-                let mapped = match result {
-                    Ok(bytes) => Ok(bytes),
-                    // Distinguish a misconfiguration from a simulated/real failure.
-                    Err(message) if misconfigured => Err(WorkflowError::message(message)),
-                    Err(reason) => Err(activity_failure(reason)),
-                };
-                match delay {
-                    // Deliver at the call's virtual-clock deadline (`.after(...)`).
-                    Some(delay) => Resolution::DelayedDone(delay, mapped),
-                    None => Resolution::Done(mapped),
+                match self.dispatch(MockKind::Activity, &c.activity_type, &c.args) {
+                    Dispatched::Mock { compute, delay } => self.resolve_dispatched(
+                        MockKind::Activity,
+                        &c.activity_type,
+                        compute,
+                        delay,
+                        activity_failure,
+                    ),
+                    Dispatched::NoMatch { registered } => {
+                        // Fall through to the registered real implementation.
+                        if let Some(real) = self.registered_activities.get(&c.activity_type) {
+                            let result = real(c.args.clone());
+                            self.notify_completed(
+                                MockKind::Activity,
+                                &c.activity_type,
+                                result.is_ok(),
+                            );
+                            Resolution::Done(result.map_err(activity_failure))
+                        } else {
+                            let message = self.misconfiguration_message(
+                                MockKind::Activity,
+                                &c.activity_type,
+                                &c.args,
+                                registered,
+                            );
+                            self.resolve_misconfigured(
+                                MockKind::Activity,
+                                &c.activity_type,
+                                message,
+                            )
+                        }
+                    }
+                    Dispatched::Misconfigured(message) => {
+                        self.resolve_misconfigured(MockKind::Activity, &c.activity_type, message)
+                    }
                 }
             }
             WorkflowCommand::StartChildWorkflow(c) => {
                 for listener in &self.listeners.child_scheduled {
                     listener(&c.workflow_id);
                 }
+                // Snapshot the outbound propagation header at schedule time (the
+                // worker injects it when emitting the schedule decision).
+                let outbound_header =
+                    self.capture_outbound_header(MockKind::ChildWorkflow, &c.workflow_id);
 
-                let dispatched = self.dispatch(MockKind::ChildWorkflow, &c.workflow_id, &c.args);
-                let (result, delay, misconfigured) = match dispatched {
-                    Dispatched::Mock { result, delay } => (result, delay, false),
-                    // No real fallthrough for children; `dispatch` never returns it.
-                    Dispatched::Real(result) => (result, None, false),
-                    Dispatched::Misconfigured(message) => (Err(message), None, true),
-                };
-                for listener in &self.listeners.child_completed {
-                    listener(&c.workflow_id, result.is_ok());
-                }
-                let mapped = match result {
-                    Ok(bytes) => Ok(bytes),
-                    Err(message) if misconfigured => Err(WorkflowError::message(message)),
-                    Err(reason) => Err(WorkflowError::child_workflow_failed(reason)),
-                };
-                match delay {
-                    Some(delay) => Resolution::DelayedDone(delay, mapped),
-                    None => Resolution::Done(mapped),
+                match self.dispatch(MockKind::ChildWorkflow, &c.workflow_id, &c.args) {
+                    Dispatched::Mock { compute, delay } => self.resolve_dispatched(
+                        MockKind::ChildWorkflow,
+                        &c.workflow_id,
+                        compute,
+                        delay,
+                        child_failure,
+                    ),
+                    Dispatched::NoMatch { registered } => {
+                        // Fall through to the registered real workflow implementation
+                        // (keyed by workflow *type*; mocks key by workflow id).
+                        if let Some(workflow) = self.registered_workflows.get(&c.workflow_type) {
+                            self.execute_real_child(workflow.clone(), c, outbound_header)
+                        } else {
+                            let message = self.misconfiguration_message(
+                                MockKind::ChildWorkflow,
+                                &c.workflow_id,
+                                &c.args,
+                                registered,
+                            );
+                            self.resolve_misconfigured(
+                                MockKind::ChildWorkflow,
+                                &c.workflow_id,
+                                message,
+                            )
+                        }
+                    }
+                    Dispatched::Misconfigured(message) => {
+                        self.resolve_misconfigured(MockKind::ChildWorkflow, &c.workflow_id, message)
+                    }
                 }
             }
             WorkflowCommand::StartTimer(_) => {
@@ -841,6 +1304,8 @@ pub struct TestRunResult {
     /// A context clone sharing the query-handler registry the workflow populated, so
     /// queries remain answerable after the run completes.
     query_context: WorkflowContext,
+    /// Every outbound header observation (activity and child scheduling), in order.
+    outbound_headers: Vec<OutboundHeaderRecord>,
 }
 
 impl TestRunResult {
@@ -894,6 +1359,43 @@ impl TestRunResult {
     /// the workflow's default task list.
     pub fn activity_task_list(&self, activity_type: &str) -> Option<String> {
         self.scheduled_task_lists.get(activity_type).cloned()
+    }
+
+    /// The propagation header the *last* invocation of `activity_type` would have
+    /// been sent with — the live propagation context injected through the
+    /// environment's configured propagators at schedule time, exactly as the worker
+    /// attaches it to the schedule decision. `None` when the activity was never
+    /// invoked or nothing was propagated (no propagators, or an empty carrier).
+    pub fn activity_outbound_header(&self, activity_type: &str) -> Option<PropagationCarrier> {
+        self.last_outbound_header(MockKind::Activity, activity_type)
+    }
+
+    /// The propagation header the *last* invocation of child workflow `workflow_id`
+    /// would have been sent with (see
+    /// [`activity_outbound_header`](Self::activity_outbound_header)).
+    pub fn child_outbound_header(&self, workflow_id: &str) -> Option<PropagationCarrier> {
+        self.last_outbound_header(MockKind::ChildWorkflow, workflow_id)
+    }
+
+    /// The outbound propagation headers of every invocation of `activity_type`, in
+    /// scheduling order (`None` entries mean that invocation propagated nothing).
+    pub fn activity_outbound_headers(
+        &self,
+        activity_type: &str,
+    ) -> Vec<Option<PropagationCarrier>> {
+        self.outbound_headers
+            .iter()
+            .filter(|(kind, name, _)| *kind == MockKind::Activity && name == activity_type)
+            .map(|(_, _, header)| header.clone())
+            .collect()
+    }
+
+    fn last_outbound_header(&self, kind: MockKind, name: &str) -> Option<PropagationCarrier> {
+        self.outbound_headers
+            .iter()
+            .rev()
+            .find(|(k, n, _)| *k == kind && n == name)
+            .and_then(|(_, _, header)| header.clone())
     }
 
     /// How many times the workflow scheduled an activity of the given type.
@@ -1870,5 +2372,442 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(secs, 20);
+    }
+
+    // -------------------------------------------------------------------------------
+    // Issue #149: mock parity remainders — `.runs` and completion listeners at
+    // delayed *delivery* time, and real child-workflow fallthrough.
+    // -------------------------------------------------------------------------------
+
+    #[test]
+    fn runs_closure_under_after_executes_at_delivery_time() {
+        // Go runs the mock fn *after* the wait: a 5s timer must observe virtual time
+        // before the 10s-delayed `.runs` closure executes.
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_mock = log.clone();
+
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.on_activity_call("slow")
+            .runs(move |_| {
+                log_mock.lock().unwrap().push("runs");
+                Ok(Vec::new())
+            })
+            .after(Duration::from_secs(10));
+
+        let log_wf = log.clone();
+        let run = env.execute(|ctx| async move {
+            let activity = ctx.execute_activity("slow", None, Default::default());
+            let timer = ctx.sleep(Duration::from_secs(5));
+            futures::pin_mut!(activity, timer);
+            let activity = match futures::future::select(timer, activity).await {
+                futures::future::Either::Left((_, activity)) => {
+                    log_wf.lock().unwrap().push("timer");
+                    activity
+                }
+                futures::future::Either::Right(_) => {
+                    panic!("the 10s-delayed activity must not beat the 5s timer")
+                }
+            };
+            activity.await?;
+            Ok(Vec::new())
+        });
+
+        assert!(run.is_ok());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["timer", "runs"],
+            "the .runs closure must execute at the delayed virtual delivery time, \
+             not when the activity is scheduled"
+        );
+    }
+
+    #[test]
+    fn completion_listener_under_after_fires_at_delivery_time() {
+        let completed = Arc::new(Mutex::new(false));
+        let observed_at_5s: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.on_activity_call("slow")
+            .returns(Vec::new())
+            .after(Duration::from_secs(10));
+        let completed_listener = completed.clone();
+        env.on_activity_completed(move |_, _| *completed_listener.lock().unwrap() = true);
+        // Probe at t=5s: the activity was scheduled at t=0 but delivers at t=10s,
+        // so the completion listener must not have fired yet.
+        let completed_probe = completed.clone();
+        let observed_probe = observed_at_5s.clone();
+        env.register_delayed_callback(Duration::from_secs(5), move |_ctx| {
+            *observed_probe.lock().unwrap() = Some(*completed_probe.lock().unwrap());
+        });
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("slow", None, Default::default())
+                .await?;
+            Ok(Vec::new())
+        });
+
+        assert!(run.is_ok());
+        assert_eq!(
+            *observed_at_5s.lock().unwrap(),
+            Some(false),
+            "the completion listener must not fire at schedule time"
+        );
+        assert!(
+            *completed.lock().unwrap(),
+            "the completion listener fires once the result is delivered"
+        );
+    }
+
+    #[test]
+    fn real_child_workflow_executes_when_registered() {
+        let mut env = WorkflowTestEnv::new();
+        // The real child implementation doubles its input via a mocked activity —
+        // proving the nested run shares the parent's mock tables.
+        env.register_workflow("Child", |ctx, args| async move {
+            ctx.execute_activity("double", args, Default::default())
+                .await
+        });
+        env.on_activity_call("double").runs(|args| {
+            let n: i32 = serde_json::from_slice(&args.unwrap()).unwrap();
+            Ok(serde_json::to_vec(&(n * 2)).unwrap())
+        });
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", json_args(&21), options)
+                .await
+        });
+
+        assert!(
+            run.was_activity_executed("double"),
+            "the real child's activity runs against the shared mock tables"
+        );
+        let n: i32 = serde_json::from_slice(&run.unwrap_output()).unwrap();
+        assert_eq!(n, 42, "the real child implementation must run");
+    }
+
+    #[test]
+    fn real_child_workflow_virtual_time_advances_parent_clock() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.register_workflow("Child", |ctx, _args| async move {
+            ctx.sleep(Duration::from_secs(30)).await;
+            Ok(b"done".to_vec())
+        });
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            let out = ctx.execute_child_workflow("Child", None, options).await?;
+            assert_eq!(out, b"done".to_vec());
+            Ok(ctx.now().timestamp().to_string().into_bytes())
+        });
+
+        let secs: i64 = String::from_utf8(run.unwrap_output())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            secs, 30,
+            "the child's 30s of virtual time must advance the parent's clock"
+        );
+    }
+
+    #[test]
+    fn child_mock_wins_over_registered_real_workflow() {
+        let mut env = WorkflowTestEnv::new();
+        env.register_workflow("Child", |ctx, _args| async move {
+            ctx.execute_activity("real_marker", None, Default::default())
+                .await
+        });
+        env.on_child_workflow("child-1", b"mocked".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", None, options).await
+        });
+
+        assert!(
+            !run.was_activity_executed("real_marker"),
+            "a matching mock must preempt the registered real implementation"
+        );
+        assert_eq!(run.unwrap_output(), b"mocked".to_vec());
+    }
+
+    #[test]
+    fn real_child_workflow_failure_propagates_to_parent() {
+        let mut env = WorkflowTestEnv::new();
+        env.register_workflow("Child", |_ctx, _args| async move {
+            Err(WorkflowError::message("child exploded"))
+        });
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", None, options).await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => assert!(e.to_string().contains("child exploded"), "got: {e}"),
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn real_child_workflow_blocked_surfaces_clear_error() {
+        let mut env = WorkflowTestEnv::new();
+        env.register_workflow("Child", |ctx, _args| async move {
+            let mut channel = ctx.get_signal_channel("never");
+            let _ = channel.recv().await;
+            Ok(Vec::new())
+        });
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", None, options).await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => {
+                let message = e.to_string();
+                assert!(
+                    message.contains("blocked on an external event"),
+                    "got: {message}"
+                );
+                assert!(message.contains("'child-1'"), "got: {message}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unmocked_unregistered_child_fails_with_clear_message() {
+        let env = WorkflowTestEnv::new();
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "ghost-child".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Ghost", None, options).await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => {
+                let message = e.to_string();
+                assert!(
+                    message.contains("no mock registered for child workflow 'ghost-child'"),
+                    "got: {message}"
+                );
+                assert!(message.contains("register_workflow"), "got: {message}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn real_child_completion_listener_fires_with_child_result() {
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let completed_listener = completed.clone();
+
+        let mut env = WorkflowTestEnv::new();
+        env.register_workflow("Child", |_ctx, _args| async move { Ok(b"ok".to_vec()) });
+        env.on_child_completed(move |id, ok| {
+            completed_listener
+                .lock()
+                .unwrap()
+                .push((id.to_string(), ok))
+        });
+
+        let run = env.execute(|ctx| async move {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", None, options).await
+        });
+
+        assert!(run.is_ok());
+        assert_eq!(
+            *completed.lock().unwrap(),
+            vec![("child-1".to_string(), true)]
+        );
+    }
+
+    // -------------------------------------------------------------------------------
+    // Issue #151: header/propagation seam (Go's SetHeader + ContextPropagators).
+    // -------------------------------------------------------------------------------
+
+    use crabdance_core::{W3CTraceContextPropagator, TRACEPARENT_HEADER};
+
+    #[test]
+    fn start_header_reaches_workflow_propagation_context() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_context_propagators(vec![Arc::new(W3CTraceContextPropagator)]);
+        env.set_start_header_field(TRACEPARENT_HEADER, b"00-abc-def-01".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            // The worker seeds the propagation context from the started event's
+            // header; the env must do the same with the configured start header.
+            let value = ctx
+                .propagation_context()
+                .get(TRACEPARENT_HEADER)
+                .map(|v| v.to_vec())
+                .unwrap_or_default();
+            Ok(value)
+        });
+
+        assert_eq!(run.unwrap_output(), b"00-abc-def-01".to_vec());
+    }
+
+    #[test]
+    fn start_header_without_propagators_extracts_nothing() {
+        let mut env = WorkflowTestEnv::new();
+        // A header alone does nothing: extraction runs through propagators, and
+        // none are configured (worker parity).
+        env.set_start_header_field(TRACEPARENT_HEADER, b"00-abc-def-01".to_vec());
+
+        let run =
+            env.execute(|ctx| async move { Ok(vec![ctx.propagation_context().is_empty() as u8]) });
+
+        assert_eq!(run.unwrap_output(), vec![1]);
+    }
+
+    #[test]
+    fn workflow_injected_context_reaches_mocked_activity_outbound_header() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_context_propagators(vec![Arc::new(W3CTraceContextPropagator)]);
+        env.on_activity("op", b"ok".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let mut pc = crabdance_core::PropagationContext::new();
+            pc.set(TRACEPARENT_HEADER, b"00-11-22-01".to_vec());
+            ctx.set_propagation_context(pc);
+            ctx.execute_activity("op", None, Default::default()).await
+        });
+
+        let header = run
+            .activity_outbound_header("op")
+            .expect("the mocked activity's outbound header must be observable");
+        assert_eq!(
+            header.get(TRACEPARENT_HEADER).map(|v| v.as_slice()),
+            Some(&b"00-11-22-01"[..]),
+            "the header carries the context the workflow injected"
+        );
+    }
+
+    #[test]
+    fn outbound_header_absent_without_propagators() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity("op", b"ok".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let mut pc = crabdance_core::PropagationContext::new();
+            pc.set(TRACEPARENT_HEADER, b"00-11-22-01".to_vec());
+            ctx.set_propagation_context(pc);
+            ctx.execute_activity("op", None, Default::default()).await
+        });
+
+        assert!(
+            run.activity_outbound_header("op").is_none(),
+            "with no propagators nothing is injected, so the header stays unset \
+             (the worker's outbound-header semantics)"
+        );
+    }
+
+    #[test]
+    fn w3c_start_header_round_trips_to_outbound_headers_and_real_child() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_context_propagators(vec![Arc::new(W3CTraceContextPropagator)]);
+        env.set_start_header_field(TRACEPARENT_HEADER, b"00-abc-def-01".to_vec());
+        env.on_activity("op", b"ok".to_vec());
+        // The real child reports what reached *its* propagation context.
+        env.register_workflow("Child", |ctx, _args| async move {
+            Ok(ctx
+                .propagation_context()
+                .get(TRACEPARENT_HEADER)
+                .map(|v| v.to_vec())
+                .unwrap_or_default())
+        });
+
+        let run = env.execute(|ctx| async move {
+            // The workflow never touches the propagation context: the start header
+            // must flow through to every outbound boundary unchanged.
+            ctx.execute_activity("op", None, Default::default()).await?;
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("Child", None, options).await
+        });
+
+        // Outbound activity header carries the start header's trace context...
+        let activity_header = run
+            .activity_outbound_header("op")
+            .expect("activity outbound header captured");
+        assert_eq!(
+            activity_header
+                .get(TRACEPARENT_HEADER)
+                .map(|v| v.as_slice()),
+            Some(&b"00-abc-def-01"[..])
+        );
+        // ...as does the child scheduling...
+        let child_header = run
+            .child_outbound_header("child-1")
+            .expect("child outbound header captured");
+        assert_eq!(
+            child_header.get(TRACEPARENT_HEADER).map(|v| v.as_slice()),
+            Some(&b"00-abc-def-01"[..])
+        );
+        // ...and the real child extracted it into its own propagation context,
+        // completing the round trip through the W3C scaffold.
+        assert_eq!(run.unwrap_output(), b"00-abc-def-01".to_vec());
+    }
+
+    #[test]
+    fn activity_outbound_headers_lists_every_invocation_in_order() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_context_propagators(vec![Arc::new(W3CTraceContextPropagator)]);
+        env.on_activity("op", b"ok".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            // First invocation: nothing propagated yet.
+            ctx.execute_activity("op", None, Default::default()).await?;
+            // Second invocation: after the workflow injects a trace context.
+            let mut pc = crabdance_core::PropagationContext::new();
+            pc.set(TRACEPARENT_HEADER, b"00-late-ctx-01".to_vec());
+            ctx.set_propagation_context(pc);
+            ctx.execute_activity("op", None, Default::default()).await
+        });
+
+        let headers = run.activity_outbound_headers("op");
+        assert_eq!(headers.len(), 2);
+        assert!(
+            headers[0].is_none(),
+            "the first invocation propagated nothing"
+        );
+        assert_eq!(
+            headers[1]
+                .as_ref()
+                .and_then(|h| h.get(TRACEPARENT_HEADER))
+                .map(|v| v.as_slice()),
+            Some(&b"00-late-ctx-01"[..]),
+            "the second invocation carries the injected context"
+        );
     }
 }

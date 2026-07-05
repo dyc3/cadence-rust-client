@@ -549,7 +549,7 @@ mod tests {
                             kind: TaskListKind::Normal,
                         }),
                         start_to_close_timeout_seconds: 10,
-                        attempt: 0,
+                        ..Default::default()
                     }),
                 )),
                 timestamp: 0,
@@ -562,8 +562,7 @@ mod tests {
                 attributes: Some(EventAttributes::DecisionTaskStartedEventAttributes(
                     Box::new(DecisionTaskStartedEventAttributes {
                         scheduled_event_id: 2,
-                        identity: "worker".to_string(),
-                        request_id: "req".to_string(),
+                        ..Default::default()
                     }),
                 )),
                 timestamp: 0,
@@ -617,7 +616,7 @@ mod tests {
                         kind: TaskListKind::Normal,
                     }),
                     start_to_close_timeout_seconds: 10,
-                    attempt: 0,
+                    ..Default::default()
                 },
             )),
         )
@@ -630,8 +629,7 @@ mod tests {
             EventAttributes::DecisionTaskStartedEventAttributes(Box::new(
                 DecisionTaskStartedEventAttributes {
                     scheduled_event_id,
-                    identity: "worker".to_string(),
-                    request_id: "req".to_string(),
+                    ..Default::default()
                 },
             )),
         )
@@ -649,8 +647,7 @@ mod tests {
                 DecisionTaskCompletedEventAttributes {
                     scheduled_event_id,
                     started_event_id,
-                    identity: "worker".to_string(),
-                    binary_checksum: String::new(),
+                    ..Default::default()
                 },
             )),
         )
@@ -667,19 +664,12 @@ mod tests {
             EventType::ActivityTaskScheduled,
             EventAttributes::ActivityTaskScheduledEventAttributes(Box::new(
                 ActivityTaskScheduledEventAttributes {
-                    header: None,
                     activity_id: activity_id.to_string(),
                     activity_type: Some(ActivityType {
                         name: activity_type.to_string(),
                     }),
-                    task_list: None,
-                    input: None,
-                    schedule_to_close_timeout_seconds: None,
-                    schedule_to_start_timeout_seconds: None,
-                    start_to_close_timeout_seconds: None,
-                    heartbeat_timeout_seconds: None,
-                    retry_policy: None,
                     decision_task_completed_event_id,
+                    ..Default::default()
                 },
             )),
         )
@@ -694,7 +684,7 @@ mod tests {
                     result: Some(result),
                     scheduled_event_id,
                     started_event_id: scheduled_event_id,
-                    identity: "worker".to_string(),
+                    ..Default::default()
                 },
             )),
         )
@@ -734,9 +724,8 @@ mod tests {
             EventAttributes::MarkerRecordedEventAttributes(Box::new(
                 MarkerRecordedEventAttributes {
                     marker_name: "Version".to_string(),
-                    details: None,
                     decision_task_completed_event_id,
-                    header: None,
+                    ..Default::default()
                 },
             )),
         )
@@ -905,6 +894,102 @@ mod tests {
             decision_text.contains("FailWorkflowExecution"),
             "error should name the divergent decision, got: {decision_text}"
         );
+    }
+
+    /// Signals an external workflow, then requests its cancellation — the two
+    /// operations whose replay correlation is keyed by the `control` field.
+    /// The context draws ids from the deterministic sequence, so the signal's
+    /// control is `"0"` and the cancellation's is `"1"`.
+    #[derive(Clone)]
+    struct SignalThenCancelWorkflow;
+    impl Workflow for SignalThenCancelWorkflow {
+        fn execute(
+            &self,
+            ctx: crabdance_workflow::context::WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                ctx.signal_external_workflow("target-wf", None, "go", None)
+                    .await
+                    .map_err(|e| crate::registry::WorkflowError::message(e.to_string()))?;
+                ctx.request_cancel_external_workflow("target-wf", None)
+                    .await
+                    .map_err(|e| crate::registry::WorkflowError::message(e.to_string()))?;
+                Ok(vec![])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_json_history_with_base64_control_replays_clean() {
+        // A CLI-exported history carries `control` base64-encoded ("MA==" ==
+        // b"0", "MQ==" == b"1" — the ids the workflow's deterministic sequence
+        // generates), while re-execution keys its signal/cancel state machines
+        // by the UTF-8 id. The loader must decode control at the JSON boundary
+        // or the pre-initiated machines never match and replay spuriously
+        // diverges (#146).
+        let json = r#"[
+            {"eventId":1,"eventType":"WorkflowExecutionStarted",
+             "workflowExecutionStartedEventAttributes":{
+                "workflowType":{"name":"SignalThenCancelWorkflow"},
+                "taskList":{"name":"test-list"},
+                "executionStartToCloseTimeoutSeconds":60,
+                "taskStartToCloseTimeoutSeconds":10,
+                "identity":"cli"}},
+            {"eventId":2,"eventType":"DecisionTaskScheduled",
+             "decisionTaskScheduledEventAttributes":{"taskList":{"name":"test-list"},"startToCloseTimeoutSeconds":10}},
+            {"eventId":3,"eventType":"DecisionTaskStarted",
+             "decisionTaskStartedEventAttributes":{"scheduledEventId":2}},
+            {"eventId":4,"eventType":"DecisionTaskCompleted",
+             "decisionTaskCompletedEventAttributes":{"scheduledEventId":2,"startedEventId":3}},
+            {"eventId":5,"eventType":"SignalExternalWorkflowExecutionInitiated",
+             "signalExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":4,
+                "workflowExecution":{"workflowId":"target-wf"},
+                "signalName":"go","control":"MA=="}},
+            {"eventId":6,"eventType":"ExternalWorkflowExecutionSignaled",
+             "externalWorkflowExecutionSignaledEventAttributes":{
+                "initiatedEventId":5,
+                "workflowExecution":{"workflowId":"target-wf"},
+                "control":"MA=="}},
+            {"eventId":7,"eventType":"DecisionTaskScheduled",
+             "decisionTaskScheduledEventAttributes":{"taskList":{"name":"test-list"},"startToCloseTimeoutSeconds":10}},
+            {"eventId":8,"eventType":"DecisionTaskStarted",
+             "decisionTaskStartedEventAttributes":{"scheduledEventId":7}},
+            {"eventId":9,"eventType":"DecisionTaskCompleted",
+             "decisionTaskCompletedEventAttributes":{"scheduledEventId":7,"startedEventId":8}},
+            {"eventId":10,"eventType":"RequestCancelExternalWorkflowExecutionInitiated",
+             "requestCancelExternalWorkflowExecutionInitiatedEventAttributes":{
+                "decisionTaskCompletedEventId":9,
+                "workflowExecution":{"workflowId":"target-wf"},
+                "control":"MQ=="}},
+            {"eventId":11,"eventType":"ExternalWorkflowExecutionCancelRequested",
+             "externalWorkflowExecutionCancelRequestedEventAttributes":{
+                "initiatedEventId":10,
+                "workflowExecution":{"workflowId":"target-wf"}}},
+            {"eventId":12,"eventType":"DecisionTaskScheduled",
+             "decisionTaskScheduledEventAttributes":{"taskList":{"name":"test-list"},"startToCloseTimeoutSeconds":10}},
+            {"eventId":13,"eventType":"DecisionTaskStarted",
+             "decisionTaskStartedEventAttributes":{"scheduledEventId":12}},
+            {"eventId":14,"eventType":"DecisionTaskCompleted",
+             "decisionTaskCompletedEventAttributes":{"scheduledEventId":12,"startedEventId":13}},
+            {"eventId":15,"eventType":"WorkflowExecutionCompleted",
+             "workflowExecutionCompletedEventAttributes":{"result":"","decisionTaskCompletedEventId":14}}
+        ]"#;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "SignalThenCancelWorkflow",
+            Box::new(SignalThenCancelWorkflow),
+        );
+        let replayer = WorkflowReplayer::new(registry);
+
+        let report = replayer
+            .replay_from_json_string("wf", "run", json)
+            .await
+            .expect("CLI JSON history loads");
+        assert!(report.is_deterministic(), "outcome: {:?}", report.outcome);
     }
 
     /// Records the domain from `workflow_info()` into a shared slot so a test can

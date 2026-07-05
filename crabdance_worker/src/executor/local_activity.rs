@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crabdance_activity::ActivityContext;
-use crabdance_core::{DataConverter, JsonDataConverter, RetryPolicy};
+use crabdance_core::{ContextPropagator, DataConverter, JsonDataConverter, RetryPolicy};
 
 use crate::autoscaler::{RateLimiter, UNLIMITED_RPS};
 use crate::local_activity_queue::{LocalActivityQueue, LocalActivityResult, LocalActivityTask};
@@ -34,6 +34,11 @@ struct ExecutionContext {
     /// Worker-stop signal threaded into each local `ActivityContext` so a
     /// long-running local activity can observe shutdown (Go's `WorkerStopChannel`).
     worker_stop_channel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The worker's configured context propagators, used to extract the
+    /// propagation context from the task's workflow-supplied `header` into each
+    /// local `ActivityContext` (Go runs `contextPropagators` over
+    /// `localActivityTask.header` in `executeLocalActivity`).
+    context_propagators: Vec<Arc<dyn ContextPropagator>>,
 }
 
 /// Local activity executor
@@ -74,6 +79,7 @@ impl LocalActivityExecutor {
                 resources,
                 data_converter: Arc::new(JsonDataConverter),
                 worker_stop_channel: None,
+                context_propagators: Vec::new(),
             }),
             queue,
             concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_LOCAL_ACTIVITIES)),
@@ -96,6 +102,20 @@ impl LocalActivityExecutor {
         Arc::get_mut(&mut self.ctx)
             .expect("worker stop channel must be set before the executor is shared")
             .worker_stop_channel = Some(channel);
+        self
+    }
+
+    /// Configure the worker's context propagators, used to extract the
+    /// propagation context carried on each task's workflow-supplied `header`
+    /// into the local `ActivityContext` — so `ctx.propagation_context()` works
+    /// inside local activities the same way it does for regular ones.
+    pub fn with_context_propagators(
+        mut self,
+        propagators: Vec<Arc<dyn ContextPropagator>>,
+    ) -> Self {
+        Arc::get_mut(&mut self.ctx)
+            .expect("context propagators must be set before the executor is shared")
+            .context_propagators = propagators;
         self
     }
 
@@ -354,6 +374,17 @@ impl ExecutionContext {
         if let Some(channel) = &self.worker_stop_channel {
             ctx.set_worker_stop_channel(channel.clone());
         }
+
+        // Extract the workflow's propagation context from the task's header
+        // through the configured propagators, so the local activity observes the
+        // same trace context / baggage a regular activity would (Go extracts
+        // `localActivityTask.header` via `contextPropagators` in
+        // `executeLocalActivity`). Empty when no propagators are configured or
+        // the workflow carried nothing.
+        ctx.set_propagation_context(crate::interceptor::extract_propagation(
+            &task.header,
+            &self.context_propagators,
+        ));
 
         info!(
             activity_type = %task.activity_type,

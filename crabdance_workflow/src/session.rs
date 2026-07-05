@@ -50,6 +50,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crabdance_core::RetryPolicy;
+
 use crate::future::{DefaultWorkflowError, WorkflowError};
 
 /// Name of the internal activity that establishes a session on a worker.
@@ -68,6 +70,28 @@ pub fn session_creation_tasklist(base: &str) -> String {
 /// The host-specific resource task list a session's activities are pinned to.
 pub fn resource_specific_tasklist(resource_id: &str, host: &str) -> String {
     format!("{resource_id}@{host}")
+}
+
+/// The retry policy applied to the session-creation activity, mirroring Go's
+/// `createSession` retry policy: a full session worker fails the creation
+/// activity with "too many outstanding sessions", and the server retries it
+/// with gentle backoff until a token frees up or `creation_timeout` expires.
+/// Genuine failures — panics, generic failures, start-to-close and heartbeat
+/// timeouts (worker death) — are non-retryable so they surface immediately.
+pub fn session_creation_retry_policy(creation_timeout: Duration) -> RetryPolicy {
+    RetryPolicy {
+        initial_interval: Duration::from_secs(1),
+        backoff_coefficient: 1.1,
+        maximum_interval: Duration::from_secs(10),
+        maximum_attempts: 0, // bounded by the expiration interval, not a count
+        non_retryable_error_types: vec![
+            "cadenceInternal:Panic".to_string(),
+            "cadenceInternal:Generic".to_string(),
+            "cadenceInternal:Timeout START_TO_CLOSE".to_string(),
+            "cadenceInternal:Timeout HEARTBEAT".to_string(),
+        ],
+        expiration_interval: creation_timeout,
+    }
 }
 
 /// The error returned when executing an activity in a session that has failed
@@ -130,15 +154,35 @@ pub enum SessionState {
 pub(crate) type CreationFuture =
     Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>;
 
+/// How an established session watches its long-running creation activity for a
+/// later failure (worker death → heartbeat timeout).
+pub(crate) enum CreationWatch {
+    /// A retained still-pending creation-activity future, polled with a no-op
+    /// waker (test environments, where resolution is injected directly via
+    /// [`SessionInfo::attach_creation_future`]).
+    Future(CreationFuture),
+    /// Out-of-band observation through the worker's command sink
+    /// ([`crate::context::CommandSink::watch_activity`]), which gates outcome
+    /// visibility by the workflow's deterministic clock so a re-execution
+    /// observes the failure at the same virtual time as the original run.
+    /// (Polling the raw activity future instead would consume the recorded
+    /// result at whatever point the probe happens to run first — earlier on
+    /// re-execution than in the original — and diverge.)
+    Sink {
+        sink: Arc<dyn crate::context::CommandSink>,
+        activity_id: String,
+    },
+}
+
 /// State shared between every clone of a [`SessionInfo`]: the lifecycle state and
-/// the pending creation-activity future whose resolution drives Open → Failed.
+/// the creation-activity watch whose resolution drives Open → Failed.
 struct SessionShared {
     state: Mutex<SessionState>,
     /// `Some` while the (long-running) creation activity is still in flight;
     /// `None` once it resolved, was cleared by `complete_session`, or when the
     /// session was established from a short-running creation activity's result
     /// (the in-memory test environment).
-    creation: Mutex<Option<CreationFuture>>,
+    creation: Mutex<Option<CreationWatch>>,
 }
 
 impl fmt::Debug for SessionShared {
@@ -199,10 +243,25 @@ impl SessionInfo {
         *self.shared.state.lock().unwrap()
     }
 
-    /// Retain the still-running creation activity's future so a later failure
-    /// (worker death → heartbeat timeout) marks the session failed.
+    /// Retain a still-pending creation-activity future so a later failure
+    /// (worker death → heartbeat timeout) marks the session failed. Test seam:
+    /// production establishment watches through the sink instead
+    /// ([`attach_creation_watch`](Self::attach_creation_watch)).
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn attach_creation_future(&self, future: CreationFuture) {
-        *self.shared.creation.lock().unwrap() = Some(future);
+        *self.shared.creation.lock().unwrap() = Some(CreationWatch::Future(future));
+    }
+
+    /// Watch the still-running creation activity through the command sink's
+    /// replay-gated [`watch_activity`](crate::context::CommandSink::watch_activity)
+    /// seam (the worker path). Falls back to nothing on sinks that do not
+    /// support out-of-band observation.
+    pub(crate) fn attach_creation_watch(
+        &self,
+        sink: Arc<dyn crate::context::CommandSink>,
+        activity_id: String,
+    ) {
+        *self.shared.creation.lock().unwrap() = Some(CreationWatch::Sink { sink, activity_id });
     }
 
     /// Mark the session closed and stop watching the creation activity (it
@@ -212,37 +271,45 @@ impl SessionInfo {
         *self.shared.state.lock().unwrap() = SessionState::Closed;
     }
 
-    /// Poll the retained creation-activity future (without blocking): a resolved
-    /// failure that is not a cancellation means the session worker is gone
-    /// (heartbeat timeout / execution timeout), so the session is marked failed.
-    /// Mirrors Go's `createSession` watcher, which ignores `CanceledError` (the
+    /// Check the creation-activity watch (without blocking): a resolved failure
+    /// that is not a cancellation means the session worker is gone (heartbeat
+    /// timeout / execution timeout), so the session is marked failed. Mirrors
+    /// Go's `createSession` watcher, which ignores `CanceledError` (the
     /// creation activity is cancelled as part of normal completion).
     fn check_creation_activity(&self) {
         let mut slot = self.shared.creation.lock().unwrap();
-        let Some(future) = slot.as_mut() else {
-            return;
+        let result = match slot.as_mut() {
+            None => return,
+            Some(CreationWatch::Future(future)) => {
+                let waker = futures::task::noop_waker();
+                let mut cx = std::task::Context::from_waker(&waker);
+                match future.as_mut().poll(&mut cx) {
+                    Poll::Pending => return,
+                    Poll::Ready(result) => result,
+                }
+            }
+            Some(CreationWatch::Sink { sink, activity_id }) => {
+                match sink.watch_activity(activity_id) {
+                    crate::context::ActivityWatchState::Unsupported
+                    | crate::context::ActivityWatchState::Pending => return,
+                    crate::context::ActivityWatchState::Ready(result) => result,
+                }
+            }
         };
-        let waker = futures::task::noop_waker();
-        let mut cx = std::task::Context::from_waker(&waker);
-        match future.as_mut().poll(&mut cx) {
-            Poll::Pending => {}
-            Poll::Ready(result) => {
-                *slot = None;
-                drop(slot);
-                match result {
-                    // Completed normally: the session ended through
-                    // complete_session, which owns the Closed transition.
-                    Ok(_) => {}
-                    // Cancelled: normal teardown, not a failure.
-                    Err(err) if err.is_cancelled() => {}
-                    // Any other failure — heartbeat timeout on worker death,
-                    // execution timeout — fails the session.
-                    Err(_) => {
-                        let mut state = self.shared.state.lock().unwrap();
-                        if *state == SessionState::Open {
-                            *state = SessionState::Failed;
-                        }
-                    }
+        *slot = None;
+        drop(slot);
+        match result {
+            // Completed normally: the session ended through
+            // complete_session, which owns the Closed transition.
+            Ok(_) => {}
+            // Cancelled: normal teardown, not a failure.
+            Err(err) if err.is_cancelled() => {}
+            // Any other failure — heartbeat timeout on worker death,
+            // execution timeout — fails the session.
+            Err(_) => {
+                let mut state = self.shared.state.lock().unwrap();
+                if *state == SessionState::Open {
+                    *state = SessionState::Failed;
                 }
             }
         }
@@ -265,6 +332,27 @@ pub struct SessionCreationResponse {
     pub tasklist: String,
     pub host_name: String,
     pub resource_id: String,
+}
+
+/// The wire form of one open session, as answered by the built-in
+/// `__open_sessions` query. Field names match Go, which JSON-encodes
+/// `SessionInfo`'s exported fields (`SessionID`, `HostName`), so a Go client
+/// querying a Rust worker (or vice versa) decodes the same shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSessionInfo {
+    #[serde(rename = "SessionID")]
+    pub session_id: String,
+    #[serde(rename = "HostName")]
+    pub host_name: String,
+}
+
+impl From<&SessionInfo> for OpenSessionInfo {
+    fn from(info: &SessionInfo) -> Self {
+        Self {
+            session_id: info.session_id.clone(),
+            host_name: info.host_name.clone(),
+        }
+    }
 }
 
 /// The serialized form of a recreate token.
@@ -340,6 +428,20 @@ mod tests {
         session.attach_creation_future(Box::pin(std::future::pending()));
         assert_eq!(session.state(), SessionState::Open);
         assert_eq!(session.state(), SessionState::Open, "repeat polls are safe");
+    }
+
+    /// The `__open_sessions` answer uses Go's exported field names, so Go and
+    /// Rust clients decode each other's answers.
+    #[test]
+    fn test_open_session_info_serializes_go_field_names() {
+        let info = OpenSessionInfo {
+            session_id: "sess-1".to_string(),
+            host_name: "host-a".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            serde_json::json!({"SessionID": "sess-1", "HostName": "host-a"})
+        );
     }
 
     #[test]
@@ -557,5 +659,167 @@ mod tests {
                 activity_type: "after".to_string(),
             }]
         );
+    }
+
+    /// The creation activity is scheduled with Go's retry policy: resource
+    /// exhaustion ("too many outstanding sessions") is retried with backoff
+    /// bounded by the session's creation timeout, while panics, generic
+    /// failures, and start-to-close/heartbeat timeouts are non-retryable.
+    #[test]
+    fn test_creation_activity_carries_retry_policy_bounded_by_creation_timeout() {
+        let captured: Arc<Mutex<Option<crabdance_core::ActivityOptions>>> =
+            Arc::new(Mutex::new(None));
+        let captured_in = captured.clone();
+        let resolver = Arc::new(move |command: &WorkflowCommand| match command {
+            WorkflowCommand::ScheduleActivity(c)
+                if c.activity_type == SESSION_CREATION_ACTIVITY =>
+            {
+                *captured_in.lock().unwrap() = Some(c.options.clone());
+                Resolution::Done(Err(heartbeat_timeout_failure()))
+            }
+            _ => Resolution::Blocked,
+        });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let _ = ctx
+                .create_session(
+                    "",
+                    SessionOptions {
+                        creation_timeout: Duration::from_secs(45),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            Ok(Vec::new())
+        });
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+
+        let options = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("creation activity scheduled");
+        let policy = options
+            .retry_policy
+            .expect("creation activity carries a retry policy");
+        assert_eq!(policy.initial_interval, Duration::from_secs(1));
+        assert!((policy.backoff_coefficient - 1.1).abs() < f64::EPSILON);
+        assert_eq!(policy.maximum_interval, Duration::from_secs(10));
+        assert_eq!(policy.maximum_attempts, 0);
+        assert_eq!(
+            policy.expiration_interval,
+            Duration::from_secs(45),
+            "retry is bounded by the session's creation timeout"
+        );
+        // Genuine failures must not be retried — in particular the heartbeat
+        // timeout that signals worker death.
+        for reason in [
+            "cadenceInternal:Panic",
+            "cadenceInternal:Generic",
+            "cadenceInternal:Timeout START_TO_CLOSE",
+            "cadenceInternal:Timeout HEARTBEAT",
+        ] {
+            assert!(
+                policy
+                    .non_retryable_error_types
+                    .contains(&reason.to_string()),
+                "{reason} must be non-retryable"
+            );
+        }
+    }
+
+    /// The built-in `__open_sessions` query (Go's `QueryTypeOpenSessions` served
+    /// from the environment's `AddSession`/`RemoveSession` registry): empty
+    /// before creation, lists the session while open, empty again after
+    /// completion.
+    #[test]
+    fn test_open_sessions_query_tracks_session_lifecycle() {
+        use crabdance_core::QUERY_TYPE_OPEN_SESSIONS;
+
+        let ctx_slot: Arc<Mutex<Option<WorkflowContext>>> = Arc::new(Mutex::new(None));
+        let resolver = Arc::new(FakeSessionWorker {
+            ctx: ctx_slot.clone(),
+            response: SessionCreationResponse {
+                tasklist: "res-9@host-b".to_string(),
+                host_name: "host-b".to_string(),
+                resource_id: "res-9".to_string(),
+            },
+        });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+        *ctx_slot.lock().unwrap() = Some(ctx.clone());
+
+        fn open_sessions(ctx: &WorkflowContext) -> Vec<OpenSessionInfo> {
+            let bytes = ctx
+                .query(crabdance_core::QUERY_TYPE_OPEN_SESSIONS, Vec::new())
+                .expect("__open_sessions is a built-in query");
+            serde_json::from_slice(&bytes).expect("decode open sessions")
+        }
+
+        // The built-in is always registered (and listed among known types).
+        assert!(ctx
+            .known_query_types()
+            .contains(&QUERY_TYPE_OPEN_SESSIONS.to_string()));
+
+        let outcome = driver.run(async move {
+            assert!(open_sessions(&ctx).is_empty(), "no session yet");
+
+            let session = ctx.create_session("", SessionOptions::default()).await?;
+            assert_eq!(
+                open_sessions(&ctx),
+                vec![OpenSessionInfo {
+                    session_id: session.session_id.clone(),
+                    host_name: "host-b".to_string(),
+                }],
+                "the open session is listed"
+            );
+
+            ctx.complete_session(&session).await;
+            assert!(
+                open_sessions(&ctx).is_empty(),
+                "completion removes the session (Go's RemoveSession)"
+            );
+            Ok(Vec::new())
+        });
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+    }
+
+    /// A session whose worker died (creation future fails with a heartbeat
+    /// timeout) is pruned from the `__open_sessions` answer — the query
+    /// observes the Open → Failed transition, matching Go's `RemoveSession`
+    /// in the creation-future watcher.
+    #[test]
+    fn test_open_sessions_query_prunes_failed_session() {
+        let ctx_slot: Arc<Mutex<Option<WorkflowContext>>> = Arc::new(Mutex::new(None));
+        let resolver = Arc::new(FakeSessionWorker {
+            ctx: ctx_slot.clone(),
+            response: SessionCreationResponse {
+                tasklist: "res-9@host-b".to_string(),
+                host_name: "host-b".to_string(),
+                resource_id: "res-9".to_string(),
+            },
+        });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+        *ctx_slot.lock().unwrap() = Some(ctx.clone());
+
+        let outcome = driver.run(async move {
+            let session = ctx.create_session("", SessionOptions::default()).await?;
+
+            // Worker death: the retained creation future resolves with a
+            // heartbeat-timeout failure.
+            session.attach_creation_future(Box::pin(async { Err(heartbeat_timeout_failure()) }));
+
+            let bytes = ctx
+                .query(crabdance_core::QUERY_TYPE_OPEN_SESSIONS, Vec::new())
+                .expect("query answers");
+            let open: Vec<OpenSessionInfo> = serde_json::from_slice(&bytes).unwrap();
+            assert!(open.is_empty(), "failed session must be pruned");
+            assert_eq!(session.state(), SessionState::Failed);
+            Ok(Vec::new())
+        });
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
     }
 }
