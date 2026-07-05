@@ -193,13 +193,7 @@ impl From<pb::WorkflowExecutionStartedEventAttributes>
     for api_types::WorkflowExecutionStartedEventAttributes
 {
     fn from(pb: pb::WorkflowExecutionStartedEventAttributes) -> Self {
-        let initiator = match pb.initiator {
-            0 => Some(api_types::ContinueAsNewInitiator::Decider),
-            1 => Some(api_types::ContinueAsNewInitiator::Retry),
-            2 => Some(api_types::ContinueAsNewInitiator::CronSchedule),
-            3 => Some(api_types::ContinueAsNewInitiator::Workflow),
-            _ => None,
-        };
+        let initiator = continue_as_new_initiator_from_pb(pb.initiator);
 
         let parent_execution_info = pb.parent_execution_info;
         let parent_workflow_domain = parent_execution_info
@@ -615,20 +609,8 @@ impl From<pb::StartChildWorkflowExecutionInitiatedEventAttributes>
     for api_types::StartChildWorkflowExecutionInitiatedEventAttributes
 {
     fn from(pb: pb::StartChildWorkflowExecutionInitiatedEventAttributes) -> Self {
-        let workflow_id_reuse_policy = match pb.workflow_id_reuse_policy {
-            0 => api_types::WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
-            1 => api_types::WorkflowIdReusePolicy::AllowDuplicate,
-            2 => api_types::WorkflowIdReusePolicy::RejectDuplicate,
-            3 => api_types::WorkflowIdReusePolicy::TerminateIfRunning,
-            _ => api_types::WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
-        };
-
-        let parent_close_policy = match pb.parent_close_policy {
-            0 => api_types::ParentClosePolicy::Terminate,
-            1 => api_types::ParentClosePolicy::RequestCancel,
-            2 => api_types::ParentClosePolicy::Abandon,
-            _ => api_types::ParentClosePolicy::Terminate,
-        };
+        let workflow_id_reuse_policy = reuse_policy_from_pb(pb.workflow_id_reuse_policy);
+        let parent_close_policy = parent_close_policy_from_pb(pb.parent_close_policy);
 
         api_types::StartChildWorkflowExecutionInitiatedEventAttributes {
             domain: pb.domain,
@@ -645,11 +627,11 @@ impl From<pb::StartChildWorkflowExecutionInitiatedEventAttributes>
             )
             .unwrap_or(0),
             decision_task_completed_event_id: pb.decision_task_completed_event_id,
-            workflow_id_reuse_policy: Some(workflow_id_reuse_policy),
+            workflow_id_reuse_policy,
             retry_policy: pb.retry_policy.map(Into::into),
             cron_schedule: Some(pb.cron_schedule).filter(|s| !s.is_empty()),
             header: pb.header.map(pb_header_to_api),
-            parent_close_policy: Some(parent_close_policy),
+            parent_close_policy,
             control: if pb.control.is_empty() {
                 None
             } else {
@@ -1221,9 +1203,11 @@ mod tests {
                 nanos: 0,
             }),
             decision_task_completed_event_id: 321,
-            workflow_id_reuse_policy: 2, // RejectDuplicate
+            // Wire discriminants (see generated `WorkflowIdReusePolicy`/`ParentClosePolicy`):
+            // RejectDuplicate is wire 3, RequestCancel is wire 2 — NOT the domain ordinals.
+            workflow_id_reuse_policy: pb::WorkflowIdReusePolicy::RejectDuplicate as i32,
             cron_schedule: "0 * * * *".to_string(),
-            parent_close_policy: 1, // RequestCancel
+            parent_close_policy: pb::ParentClosePolicy::RequestCancel as i32,
             control: b"control-data".to_vec(),
             ..Default::default()
         };
@@ -1477,6 +1461,50 @@ mod tests {
                 assert_eq!(a.initiated_event_id, 9);
             }
             other => panic!("expected StartChildWorkflowExecutionFailed attributes, got {other:?}"),
+        }
+    }
+
+    /// Replay regression for issue #159: a child workflow's reuse/parent-close policies
+    /// must survive the full encode → wire → decode loop unchanged. This mirrors how the
+    /// top-level start path is exercised end-to-end, but deterministically: the child
+    /// decision path (`decision.rs`) encodes these enums with the very helpers used here
+    /// (`reuse_policy_to_pb` / `parent_close_policy_to_pb`), so feeding their output back
+    /// through the history-event decode proves encode and decode agree on the wire
+    /// contract — no shifted or scrambled discriminants.
+    #[test]
+    fn test_child_workflow_policies_survive_replay_roundtrip() {
+        for reuse in [
+            api_types::WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
+            api_types::WorkflowIdReusePolicy::AllowDuplicate,
+            api_types::WorkflowIdReusePolicy::RejectDuplicate,
+            api_types::WorkflowIdReusePolicy::TerminateIfRunning,
+        ] {
+            for parent in [
+                api_types::ParentClosePolicy::Terminate,
+                api_types::ParentClosePolicy::RequestCancel,
+                api_types::ParentClosePolicy::Abandon,
+            ] {
+                // Encode exactly as the child-workflow decision path does.
+                let pb = pb::StartChildWorkflowExecutionInitiatedEventAttributes {
+                    workflow_id: "child".to_string(),
+                    workflow_id_reuse_policy: reuse_policy_to_pb(Some(reuse)),
+                    parent_close_policy: parent_close_policy_to_pb(Some(parent)),
+                    ..Default::default()
+                };
+
+                let api: api_types::StartChildWorkflowExecutionInitiatedEventAttributes = pb.into();
+
+                assert_eq!(
+                    api.workflow_id_reuse_policy,
+                    Some(reuse),
+                    "reuse policy {reuse:?} must survive the replay round-trip"
+                );
+                assert_eq!(
+                    api.parent_close_policy,
+                    Some(parent),
+                    "parent close policy {parent:?} must survive the replay round-trip"
+                );
+            }
         }
     }
 }

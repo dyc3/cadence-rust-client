@@ -5,26 +5,10 @@ use crate::workflow_service as api;
 
 use super::helpers::*;
 
-/// Map the domain [`WorkflowIdReusePolicy`](crate::shared::WorkflowIdReusePolicy) to
-/// the wire enum's `i32` discriminant.
-///
-/// The domain enum (`crate::shared`) and the generated wire enum use DIFFERENT
-/// numbering — the wire enum has an extra `Invalid = 0` variant, so every domain
-/// variant sits one below its wire counterpart. A raw `as i32` cast therefore shifts
-/// each policy by one (e.g. domain `RejectDuplicate = 2` would arrive as wire
-/// `AllowDuplicate = 2`), silently corrupting the caller's intent. Map by name.
-fn reuse_policy_to_pb(policy: Option<crate::shared::WorkflowIdReusePolicy>) -> i32 {
-    use crate::shared::WorkflowIdReusePolicy as Domain;
-    match policy {
-        Some(Domain::AllowDuplicateFailedOnly) => {
-            pb::WorkflowIdReusePolicy::AllowDuplicateFailedOnly as i32
-        }
-        Some(Domain::AllowDuplicate) => pb::WorkflowIdReusePolicy::AllowDuplicate as i32,
-        Some(Domain::RejectDuplicate) => pb::WorkflowIdReusePolicy::RejectDuplicate as i32,
-        Some(Domain::TerminateIfRunning) => pb::WorkflowIdReusePolicy::TerminateIfRunning as i32,
-        None => pb::WorkflowIdReusePolicy::Invalid as i32,
-    }
-}
+// The domain→wire `WorkflowIdReusePolicy` mapping lives in `super::helpers` as
+// `reuse_policy_to_pb` (imported via the glob above) so the top-level start, child-workflow,
+// and history-decode paths all share the same by-name mapping. See that helper for why a
+// raw `as i32` cast is wrong here.
 
 // ============================================================================
 // Start Workflow Execution
@@ -219,8 +203,8 @@ impl From<api::QueryWorkflowRequest> for pb::QueryWorkflowRequest {
             domain: req.domain,
             workflow_execution: req.execution.map(Into::into),
             query: req.query.map(Into::into),
-            query_reject_condition: req.query_reject_condition.map(|c| c as i32).unwrap_or(0),
-            query_consistency_level: req.query_consistency_level.map(|c| c as i32).unwrap_or(0),
+            query_reject_condition: query_reject_condition_to_pb(req.query_reject_condition),
+            query_consistency_level: query_consistency_level_to_pb(req.query_consistency_level),
         }
     }
 }
@@ -230,14 +214,7 @@ impl From<pb::QueryWorkflowResponse> for api::QueryWorkflowResponse {
         api::QueryWorkflowResponse {
             query_result: payload_to_bytes(resp.query_result),
             query_rejected: resp.query_rejected.map(|qr| api::QueryRejected {
-                close_status: Some(match qr.close_status {
-                    1 => api::WorkflowExecutionCloseStatus::Failed,
-                    2 => api::WorkflowExecutionCloseStatus::Canceled,
-                    3 => api::WorkflowExecutionCloseStatus::Terminated,
-                    4 => api::WorkflowExecutionCloseStatus::ContinuedAsNew,
-                    5 => api::WorkflowExecutionCloseStatus::TimedOut,
-                    _ => api::WorkflowExecutionCloseStatus::Completed,
-                }),
+                close_status: close_status_from_pb(qr.close_status),
             }),
         }
     }
@@ -263,9 +240,11 @@ impl From<api::GetWorkflowExecutionHistoryRequest> for pb::GetWorkflowExecutionH
             page_size: req.page_size,
             next_page_token: req.next_page_token.unwrap_or_default(),
             wait_for_new_event: req.wait_for_new_event,
-            history_event_filter_type: req.history_event_filter_type.map(|t| t as i32).unwrap_or(0),
+            history_event_filter_type: history_event_filter_type_to_pb(
+                req.history_event_filter_type,
+            ),
             skip_archival: req.skip_archival,
-            query_consistency_level: req.query_consistency_level.map(|c| c as i32).unwrap_or(0),
+            query_consistency_level: query_consistency_level_to_pb(req.query_consistency_level),
         }
     }
 }
@@ -289,7 +268,7 @@ impl From<api::DescribeWorkflowExecutionRequest> for pb::DescribeWorkflowExecuti
         pb::DescribeWorkflowExecutionRequest {
             domain: req.domain,
             workflow_execution: req.execution.map(Into::into),
-            query_consistency_level: req.query_consistency_level.map(|c| c as i32).unwrap_or(0),
+            query_consistency_level: query_consistency_level_to_pb(req.query_consistency_level),
         }
     }
 }
@@ -343,15 +322,7 @@ pub(super) fn pb_workflow_execution_info_to_api(
         workflow_type: info.r#type.map(Into::into),
         start_time: info.start_time.and_then(timestamp_to_nanos),
         close_time: info.close_time.and_then(timestamp_to_nanos),
-        close_status: match info.close_status {
-            1 => Some(api::WorkflowExecutionCloseStatus::Completed),
-            2 => Some(api::WorkflowExecutionCloseStatus::Failed),
-            3 => Some(api::WorkflowExecutionCloseStatus::Canceled),
-            4 => Some(api::WorkflowExecutionCloseStatus::Terminated),
-            5 => Some(api::WorkflowExecutionCloseStatus::ContinuedAsNew),
-            6 => Some(api::WorkflowExecutionCloseStatus::TimedOut),
-            _ => None,
-        },
+        close_status: close_status_from_pb(info.close_status),
         history_length: info.history_length,
         parent_domain_id: info
             .parent_execution_info
@@ -385,10 +356,7 @@ fn pb_pending_child_to_api(child: pb::PendingChildExecutionInfo) -> api::Pending
 
 fn pb_pending_decision_to_api(dec: pb::PendingDecisionInfo) -> api::PendingDecisionInfo {
     api::PendingDecisionInfo {
-        state: Some(match dec.state {
-            1 => api::PendingDecisionState::Started,
-            _ => api::PendingDecisionState::Scheduled,
-        }),
+        state: pending_decision_state_from_pb(dec.state),
         scheduled_timestamp: dec.scheduled_time.and_then(timestamp_to_nanos),
         started_timestamp: dec.started_time.and_then(timestamp_to_nanos),
         attempt: dec.attempt,
@@ -400,11 +368,7 @@ fn pb_pending_activity_to_api(act: pb::PendingActivityInfo) -> api::PendingActiv
     api::PendingActivityInfo {
         activity_id: act.activity_id,
         activity_type: act.activity_type.map(Into::into),
-        state: Some(match act.state {
-            1 => api::PendingActivityState::Started,
-            2 => api::PendingActivityState::CancelRequested,
-            _ => api::PendingActivityState::Scheduled,
-        }),
+        state: pending_activity_state_from_pb(act.state),
         scheduled_timestamp: act.scheduled_time.and_then(timestamp_to_nanos),
         last_started_timestamp: act.last_started_time.and_then(timestamp_to_nanos),
         last_heartbeat_timestamp: act.last_heartbeat_time.and_then(timestamp_to_nanos),
@@ -495,7 +459,7 @@ impl From<api::ListClosedWorkflowExecutionsRequest> for pb::ListClosedWorkflowEx
             req.status_filter.map(|status_filter| {
                 pb::list_closed_workflow_executions_request::Filters::StatusFilter(
                     pb::StatusFilter {
-                        status: status_filter as i32,
+                        status: close_status_to_pb(Some(status_filter)),
                     },
                 )
             })
@@ -586,7 +550,7 @@ impl From<api::DescribeTaskListRequest> for pb::DescribeTaskListRequest {
         pb::DescribeTaskListRequest {
             domain: req.domain,
             task_list: req.task_list.map(Into::into),
-            task_list_type: req.task_list_type as i32,
+            task_list_type: task_list_type_to_pb(Some(req.task_list_type)),
             include_task_list_status: req.include_task_list_status,
         }
     }

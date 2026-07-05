@@ -99,6 +99,11 @@ impl From<api::RespondDecisionTaskFailedRequest> for pb::RespondDecisionTaskFail
     fn from(req: api::RespondDecisionTaskFailedRequest) -> Self {
         pb::RespondDecisionTaskFailedRequest {
             task_token: req.task_token,
+            // FIXME(#161): this is the one remaining domain→wire enum cast that is NOT
+            // fixed by-name. Unlike the other #159 enums, `DecisionTaskFailedCause` is
+            // Thrift-shaped in the domain (extra `Invalid`, renamed variants, and variants
+            // with no proto counterpart), so it needs a domain-enum realignment rather
+            // than a mechanical by-name map. Tracked in #161; left as a raw cast until then.
             cause: req.cause as i32,
             details: bytes_to_payload(req.details),
             identity: req.identity,
@@ -223,7 +228,7 @@ fn api_decision_to_pb(d: api_types::Decision) -> pb::Decision {
                         a.backoff_start_interval_in_seconds,
                     ),
                     retry_policy: a.retry_policy.map(Into::into),
-                    initiator: a.initiator.map(|i| i as i32).unwrap_or(0),
+                    initiator: continue_as_new_initiator_to_pb(a.initiator),
                     failure: a.failure_details.map(|details| pb::Failure {
                         reason: String::new(),
                         details,
@@ -253,12 +258,9 @@ fn api_decision_to_pb(d: api_types::Decision) -> pb::Decision {
                     task_start_to_close_timeout: seconds_to_duration(
                         a.task_start_to_close_timeout_seconds,
                     ),
-                    parent_close_policy: a.parent_close_policy.map(|p| p as i32).unwrap_or(0),
+                    parent_close_policy: parent_close_policy_to_pb(a.parent_close_policy),
                     control: a.control.map(|s| s.into_bytes()).unwrap_or_default(),
-                    workflow_id_reuse_policy: a
-                        .workflow_id_reuse_policy
-                        .map(|p| p as i32)
-                        .unwrap_or(0),
+                    workflow_id_reuse_policy: reuse_policy_to_pb(a.workflow_id_reuse_policy),
                     retry_policy: a.retry_policy.map(Into::into),
                     cron_schedule: a.cron_schedule.unwrap_or_default(),
                     header: a.header.map(api_header_to_pb),
@@ -328,5 +330,96 @@ impl From<api::RespondQueryTaskCompletedRequest> for pb::RespondQueryTaskComplet
 impl From<pb::RespondQueryTaskCompletedResponse> for api::RespondQueryTaskCompletedResponse {
     fn from(_: pb::RespondQueryTaskCompletedResponse) -> Self {
         api::RespondQueryTaskCompletedResponse {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for issue #159: the child-workflow `StartChildWorkflowExecution`
+    /// decision must encode `workflow_id_reuse_policy` and `parent_close_policy` to the
+    /// correct WIRE discriminants (by name), not the shifted/scrambled values a raw
+    /// `as i32` cast produced. This mirrors the top-level start-path fix.
+    #[test]
+    fn test_start_child_decision_encodes_policies_by_name() {
+        let decision = api_types::Decision {
+            decision_type: api_types::DecisionType::StartChildWorkflowExecution,
+            attributes: Some(
+                api_types::DecisionAttributes::StartChildWorkflowExecutionDecisionAttributes(
+                    Box::new(api_types::StartChildWorkflowExecutionDecisionAttributes {
+                        domain: "d".to_string(),
+                        workflow_id: "child".to_string(),
+                        workflow_type: None,
+                        task_list: None,
+                        input: None,
+                        execution_start_to_close_timeout_seconds: None,
+                        task_start_to_close_timeout_seconds: None,
+                        parent_close_policy: Some(api_types::ParentClosePolicy::RequestCancel),
+                        control: None,
+                        decision_task_completed_event_id: 0,
+                        workflow_id_reuse_policy: Some(
+                            api_types::WorkflowIdReusePolicy::RejectDuplicate,
+                        ),
+                        retry_policy: None,
+                        cron_schedule: None,
+                        memo: None,
+                        search_attributes: None,
+                        header: None,
+                    }),
+                ),
+            ),
+        };
+
+        let pb_decision = api_decision_to_pb(decision);
+        let attrs = match pb_decision.attributes {
+            Some(pb::decision::Attributes::StartChildWorkflowExecutionDecisionAttributes(a)) => a,
+            other => panic!("unexpected attributes: {other:?}"),
+        };
+
+        // RejectDuplicate is wire discriminant 3 (domain ordinal is 2) — the raw cast
+        // would have sent 2, i.e. AllowDuplicate, silently permitting duplicate starts.
+        assert_eq!(
+            attrs.workflow_id_reuse_policy,
+            pb::WorkflowIdReusePolicy::RejectDuplicate as i32
+        );
+        // RequestCancel is wire discriminant 2 (domain ordinal is 1); the enums are
+        // reordered, so a raw cast would have sent Abandon.
+        assert_eq!(
+            attrs.parent_close_policy,
+            pb::ParentClosePolicy::RequestCancel as i32
+        );
+    }
+
+    /// Regression for issue #159: the ContinueAsNew `initiator` must encode by name.
+    #[test]
+    fn test_continue_as_new_decision_encodes_initiator_by_name() {
+        let decision = api_types::Decision {
+            decision_type: api_types::DecisionType::ContinueAsNewWorkflowExecution,
+            attributes: Some(
+                api_types::DecisionAttributes::ContinueAsNewWorkflowExecutionDecisionAttributes(
+                    Box::new(
+                        api_types::ContinueAsNewWorkflowExecutionDecisionAttributes {
+                            initiator: Some(api_types::ContinueAsNewInitiator::CronSchedule),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            ),
+        };
+
+        let pb_decision = api_decision_to_pb(decision);
+        let attrs = match pb_decision.attributes {
+            Some(pb::decision::Attributes::ContinueAsNewWorkflowExecutionDecisionAttributes(a)) => {
+                a
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        };
+
+        // CronSchedule is wire discriminant 3 (domain ordinal is 2).
+        assert_eq!(
+            attrs.initiator,
+            pb::ContinueAsNewInitiator::CronSchedule as i32
+        );
     }
 }
