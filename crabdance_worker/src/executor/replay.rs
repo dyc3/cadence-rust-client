@@ -525,6 +525,30 @@ impl ReplayEngine {
                         .insert(event.event_id, decision_id);
                 }
             }
+            EventType::StartChildWorkflowExecutionFailed => {
+                if let Some(EventAttributes::StartChildWorkflowExecutionFailedEventAttributes(
+                    attrs,
+                )) = &event.attributes
+                {
+                    let initiated_id = attrs.initiated_event_id;
+                    if let Some(decision_id) =
+                        self.scheduled_event_id_to_decision_id.get(&initiated_id)
+                    {
+                        self.decisions_helper
+                            .handle_child_workflow_initiation_failed(&decision_id.id);
+                    }
+                    // Go resolves the child future with
+                    // WorkflowExecutionAlreadyStartedError ("Workflow execution
+                    // already started" — WORKFLOW_ALREADY_RUNNING is the only
+                    // cause); surface the same failure, keeping the recorded
+                    // cause for context.
+                    let error = ActivityError::execution_failed(format!(
+                        "Workflow execution already started: {:?}",
+                        attrs.cause
+                    ));
+                    self.record_event_result(initiated_id, event.event_id, Err(error));
+                }
+            }
             EventType::ChildWorkflowExecutionStarted => {
                 if let Some(EventAttributes::ChildWorkflowExecutionStartedEventAttributes(attrs)) =
                     &event.attributes
@@ -2031,6 +2055,91 @@ mod tests {
     }
 
     #[test]
+    fn test_start_child_workflow_failed_resolves_child_result_as_error() {
+        // A StartChildWorkflowExecutionFailed after the Initiated event must
+        // resolve the child result with the already-started failure (mirroring
+        // Go's handleStartChildWorkflowExecutionFailed) and drive the child
+        // state machine to a terminal state (#155).
+        let mut engine = ReplayEngine::new();
+
+        let initiated = HistoryEvent {
+            event_id: 10,
+            timestamp: 1000010000,
+            event_type: EventType::StartChildWorkflowExecutionInitiated,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::StartChildWorkflowExecutionInitiatedEventAttributes(Box::new(
+                    StartChildWorkflowExecutionInitiatedEventAttributes {
+                        domain: "test-domain".to_string(),
+                        workflow_id: "child-dup".to_string(),
+                        workflow_type: Some(WorkflowType {
+                            name: "ChildWorkflow".to_string(),
+                        }),
+                        decision_task_completed_event_id: 9,
+                        ..Default::default()
+                    },
+                )),
+            ),
+        };
+
+        let start_failed = HistoryEvent {
+            event_id: 11,
+            timestamp: 1000011000,
+            event_type: EventType::StartChildWorkflowExecutionFailed,
+            version: 0,
+            task_id: 1,
+            attributes: Some(
+                EventAttributes::StartChildWorkflowExecutionFailedEventAttributes(Box::new(
+                    crabdance_proto::shared::StartChildWorkflowExecutionFailedEventAttributes {
+                        domain: "test-domain".to_string(),
+                        workflow_id: "child-dup".to_string(),
+                        workflow_type: Some(WorkflowType {
+                            name: "ChildWorkflow".to_string(),
+                        }),
+                        cause: Some(
+                            "CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_RUNNING"
+                                .to_string(),
+                        ),
+                        control: None,
+                        initiated_event_id: 10,
+                        decision_task_completed_event_id: 9,
+                    },
+                )),
+            ),
+        };
+
+        engine.replay_history(&[initiated, start_failed]).unwrap();
+
+        let result = engine
+            .get_child_workflow_result("child-dup")
+            .expect("start-child failure records a result");
+        match result {
+            Err(ActivityError::ExecutionFailed(msg)) => {
+                let text = msg.to_string();
+                assert!(
+                    text.contains("already started"),
+                    "error should surface the already-started failure, got: {text}"
+                );
+                assert!(
+                    text.contains("WORKFLOW_ALREADY_RUNNING"),
+                    "error should keep the recorded cause, got: {text}"
+                );
+            }
+            other => panic!("expected ExecutionFailed error, got {other:?}"),
+        }
+
+        // The pre-initiated machine reached a terminal state, mirroring Go's
+        // base initiation-failed transition (Initiated -> Completed).
+        let decision_id = DecisionId::new(StateMachineDecisionType::ChildWorkflow, "child-dup");
+        let machine = engine
+            .decisions_helper
+            .get_decision(&decision_id)
+            .expect("child machine exists");
+        assert!(machine.is_done(), "machine state: {:?}", machine.state());
+    }
+
+    #[test]
     fn test_activity_canceled_stores_cancelled_error() {
         let mut engine = ReplayEngine::new();
 
@@ -2224,14 +2333,7 @@ mod tests {
                     activity_type: Some(ActivityType {
                         name: activity_type.to_string(),
                     }),
-                    task_list: None,
-                    input: None,
-                    schedule_to_close_timeout_seconds: None,
-                    schedule_to_start_timeout_seconds: None,
-                    start_to_close_timeout_seconds: None,
-                    heartbeat_timeout_seconds: None,
-                    retry_policy: None,
-                    header: None,
+                    ..Default::default()
                 }),
             )),
         }
@@ -2421,15 +2523,13 @@ mod tests {
             attributes: Some(
                 DecisionAttributes::SignalExternalWorkflowExecutionDecisionAttributes(Box::new(
                     SignalExternalWorkflowExecutionDecisionAttributes {
-                        domain: String::new(),
                         workflow_execution: Some(WorkflowExecution {
                             workflow_id: workflow_id.to_string(),
                             run_id: String::new(),
                         }),
                         signal_name: signal_name.to_string(),
-                        input: None,
                         control: Some(signal_id.to_string()),
-                        child_workflow_only: false,
+                        ..Default::default()
                     },
                 )),
             ),
@@ -2486,13 +2586,12 @@ mod tests {
             attributes: Some(
                 DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
                     Box::new(RequestCancelExternalWorkflowExecutionDecisionAttributes {
-                        domain: String::new(),
                         workflow_execution: Some(WorkflowExecution {
                             workflow_id: workflow_id.to_string(),
                             run_id: String::new(),
                         }),
                         control: Some(cancel_id.to_string()),
-                        child_workflow_only: false,
+                        ..Default::default()
                     }),
                 ),
             ),
@@ -2561,15 +2660,13 @@ mod tests {
         let decision = Box::new(SignalExternalWorkflowDecisionStateMachine::new(
             "sig-0".to_string(),
             SignalExternalWorkflowExecutionDecisionAttributes {
-                domain: String::new(),
                 workflow_execution: Some(WorkflowExecution {
                     workflow_id: "target-wf".to_string(),
                     run_id: String::new(),
                 }),
                 signal_name: "go".to_string(),
-                input: None,
                 control: Some("sig-0".to_string()),
-                child_workflow_only: false,
+                ..Default::default()
             },
         ));
         assert!(!engine.decisions_helper.add_decision(decision));
@@ -2664,13 +2761,12 @@ mod tests {
         let decision = Box::new(RequestCancelExternalWorkflowDecisionStateMachine::new(
             "cancel-0".to_string(),
             RequestCancelExternalWorkflowExecutionDecisionAttributes {
-                domain: String::new(),
                 workflow_execution: Some(WorkflowExecution {
                     workflow_id: "target-wf".to_string(),
                     run_id: String::new(),
                 }),
                 control: Some("cancel-0".to_string()),
-                child_workflow_only: false,
+                ..Default::default()
             },
         ));
         assert!(!engine.decisions_helper.add_decision(decision));

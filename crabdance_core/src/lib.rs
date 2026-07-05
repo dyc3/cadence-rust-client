@@ -21,8 +21,9 @@ pub use error_encoding::{
 };
 pub use interceptor::{Interceptor, InterceptorChain, InterceptorContext, Operation, Outcome};
 pub use propagation::{
-    ContextPropagator, NoopContextPropagator, PropagationCarrier, PropagationContext,
-    W3CTraceContextPropagator, BAGGAGE_HEADER, TRACEPARENT_HEADER, TRACESTATE_HEADER,
+    current_propagation_context, with_propagation_context, ContextPropagator,
+    NoopContextPropagator, PropagationCarrier, PropagationContext, W3CTraceContextPropagator,
+    BAGGAGE_HEADER, TRACEPARENT_HEADER, TRACESTATE_HEADER,
 };
 pub use resources::*;
 pub use types::*;

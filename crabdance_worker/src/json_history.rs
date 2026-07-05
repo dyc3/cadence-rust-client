@@ -32,8 +32,11 @@ use crabdance_proto::shared::{
     EventType, ExternalWorkflowExecutionCancelRequestedEventAttributes,
     ExternalWorkflowExecutionSignaledEventAttributes, Header, HistoryEvent,
     MarkerRecordedEventAttributes, Memo,
+    RequestCancelExternalWorkflowExecutionFailedEventAttributes,
     RequestCancelExternalWorkflowExecutionInitiatedEventAttributes, RetryPolicy, SearchAttributes,
+    SignalExternalWorkflowExecutionFailedEventAttributes,
     SignalExternalWorkflowExecutionInitiatedEventAttributes,
+    StartChildWorkflowExecutionFailedEventAttributes,
     StartChildWorkflowExecutionInitiatedEventAttributes, TaskList, TaskListKind, TimeoutType,
     TimerFiredEventAttributes, TimerStartedEventAttributes, WorkflowExecution,
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
@@ -180,6 +183,8 @@ struct RawEvent {
     start_child_workflow_execution_initiated_event_attributes:
         Option<RawStartChildWorkflowInitiated>,
     #[serde(default)]
+    start_child_workflow_execution_failed_event_attributes: Option<RawStartChildWorkflowFailed>,
+    #[serde(default)]
     child_workflow_execution_started_event_attributes: Option<RawChildWorkflowStarted>,
     #[serde(default)]
     child_workflow_execution_completed_event_attributes: Option<RawChildWorkflowCompleted>,
@@ -197,10 +202,15 @@ struct RawEvent {
     signal_external_workflow_execution_initiated_event_attributes:
         Option<RawSignalExternalInitiated>,
     #[serde(default)]
+    signal_external_workflow_execution_failed_event_attributes: Option<RawSignalExternalFailed>,
+    #[serde(default)]
     external_workflow_execution_signaled_event_attributes: Option<RawExternalWorkflowSignaled>,
     #[serde(default)]
     request_cancel_external_workflow_execution_initiated_event_attributes:
         Option<RawRequestCancelExternalInitiated>,
+    #[serde(default)]
+    request_cancel_external_workflow_execution_failed_event_attributes:
+        Option<RawRequestCancelExternalFailed>,
     #[serde(default)]
     external_workflow_execution_cancel_requested_event_attributes:
         Option<RawExternalWorkflowCancelRequested>,
@@ -366,6 +376,19 @@ impl RawEvent {
                     },
                 )?,
             ),
+            "StartChildWorkflowExecutionFailed" => (
+                EventType::StartChildWorkflowExecutionFailed,
+                convert_opt(
+                    &self.start_child_workflow_execution_failed_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::StartChildWorkflowExecutionFailedEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
             "ChildWorkflowExecutionStarted" => (
                 EventType::ChildWorkflowExecutionStarted,
                 convert_opt(
@@ -457,6 +480,19 @@ impl RawEvent {
                     },
                 )?,
             ),
+            "SignalExternalWorkflowExecutionFailed" => (
+                EventType::SignalExternalWorkflowExecutionFailed,
+                convert_opt(
+                    &self.signal_external_workflow_execution_failed_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::SignalExternalWorkflowExecutionFailedEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
             "ExternalWorkflowExecutionSignaled" => (
                 EventType::ExternalWorkflowExecutionSignaled,
                 convert_opt(
@@ -477,6 +513,19 @@ impl RawEvent {
                     |a| {
                         Ok(
                             EventAttributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
+                                Box::new(a.convert()),
+                            ),
+                        )
+                    },
+                )?,
+            ),
+            "RequestCancelExternalWorkflowExecutionFailed" => (
+                EventType::RequestCancelExternalWorkflowExecutionFailed,
+                convert_opt(
+                    &self.request_cancel_external_workflow_execution_failed_event_attributes,
+                    |a| {
+                        Ok(
+                            EventAttributes::RequestCancelExternalWorkflowExecutionFailedEventAttributes(
                                 Box::new(a.convert()),
                             ),
                         )
@@ -757,6 +806,22 @@ fn parse_initiator(raw: &Option<String>) -> Option<ContinueAsNewInitiator> {
         Some("CronSchedule") => Some(ContinueAsNewInitiator::CronSchedule),
         Some("Workflow") => Some(ContinueAsNewInitiator::Workflow),
         _ => None,
+    }
+}
+
+/// Normalize a CLI (Thrift-JSON) failed-event `cause` enum name onto the string
+/// the gRPC pb→api path stores (the api-v1 enum's `as_str_name()`), so both
+/// ingestion paths agree on the cause text. Thrift JSON encodes the enum by its
+/// bare member name (e.g. `"WORKFLOW_ALREADY_COMPLETED"`); the pb form is the
+/// same member name under the proto enum's prefix. A name not in `known`
+/// (including Thrift's numeric fallback for unrecognized values) is kept
+/// verbatim: lossless, and replay treats the cause as opaque text.
+fn normalize_failed_cause(raw: &Option<String>, prefix: &str, known: &[&str]) -> Option<String> {
+    let name = raw.as_ref()?;
+    if known.contains(&name.as_str()) {
+        Some(format!("{prefix}{name}"))
+    } else {
+        Some(name.clone())
     }
 }
 
@@ -1293,6 +1358,48 @@ impl RawStartChildWorkflowInitiated {
     }
 }
 
+/// `StartChildWorkflowExecutionFailedEventAttributes` in the CLI's Thrift JSON
+/// (Go `.gen/go/shared/shared.go`): `domain`, `workflowId`, `workflowType`,
+/// `cause`, `control`, `initiatedEventId`, `decisionTaskCompletedEventId`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawStartChildWorkflowFailed {
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    workflow_id: String,
+    #[serde(default)]
+    workflow_type: Option<RawWorkflowType>,
+    #[serde(default)]
+    cause: Option<String>,
+    #[serde(default)]
+    control: Option<String>,
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    decision_task_completed_event_id: i64,
+}
+
+impl RawStartChildWorkflowFailed {
+    fn convert(&self) -> StartChildWorkflowExecutionFailedEventAttributes {
+        StartChildWorkflowExecutionFailedEventAttributes {
+            domain: self.domain.clone(),
+            workflow_id: self.workflow_id.clone(),
+            workflow_type: self.workflow_type.as_ref().map(|w| WorkflowType {
+                name: w.name.clone(),
+            }),
+            cause: normalize_failed_cause(
+                &self.cause,
+                "CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_",
+                &["WORKFLOW_ALREADY_RUNNING"],
+            ),
+            control: decode_control(&self.control),
+            initiated_event_id: self.initiated_event_id,
+            decision_task_completed_event_id: self.decision_task_completed_event_id,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawChildWorkflowStarted {
@@ -1524,6 +1631,45 @@ impl RawSignalExternalInitiated {
     }
 }
 
+/// `SignalExternalWorkflowExecutionFailedEventAttributes` in the CLI's Thrift
+/// JSON (Go `.gen/go/shared/shared.go`): `cause`,
+/// `decisionTaskCompletedEventId`, `domain`, `workflowExecution`,
+/// `initiatedEventId`, `control`. The Thrift `domain` is accepted but dropped:
+/// the internal mirror does not model it, matching the gRPC pb→api conversion.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSignalExternalFailed {
+    #[serde(default)]
+    cause: Option<String>,
+    #[serde(default)]
+    decision_task_completed_event_id: i64,
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    control: Option<String>,
+}
+
+impl RawSignalExternalFailed {
+    fn convert(&self) -> SignalExternalWorkflowExecutionFailedEventAttributes {
+        SignalExternalWorkflowExecutionFailedEventAttributes {
+            cause: normalize_failed_cause(
+                &self.cause,
+                "SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_",
+                &[
+                    "UNKNOWN_EXTERNAL_WORKFLOW_EXECUTION",
+                    "WORKFLOW_ALREADY_COMPLETED",
+                ],
+            ),
+            decision_task_completed_event_id: self.decision_task_completed_event_id,
+            initiated_event_id: self.initiated_event_id,
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            control: decode_control(&self.control),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawExternalWorkflowSignaled {
@@ -1571,6 +1717,45 @@ impl RawRequestCancelExternalInitiated {
             workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
             control: decode_control(&self.control),
             child_workflow_only: self.child_workflow_only,
+        }
+    }
+}
+
+/// `RequestCancelExternalWorkflowExecutionFailedEventAttributes` in the CLI's
+/// Thrift JSON (Go `.gen/go/shared/shared.go`): `cause`,
+/// `decisionTaskCompletedEventId`, `domain`, `workflowExecution`,
+/// `initiatedEventId`, `control`. The Thrift `domain` is accepted but dropped:
+/// the internal mirror does not model it, matching the gRPC pb→api conversion.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRequestCancelExternalFailed {
+    #[serde(default)]
+    cause: Option<String>,
+    #[serde(default)]
+    decision_task_completed_event_id: i64,
+    #[serde(default)]
+    workflow_execution: Option<RawWorkflowExecution>,
+    #[serde(default)]
+    initiated_event_id: i64,
+    #[serde(default)]
+    control: Option<String>,
+}
+
+impl RawRequestCancelExternalFailed {
+    fn convert(&self) -> RequestCancelExternalWorkflowExecutionFailedEventAttributes {
+        RequestCancelExternalWorkflowExecutionFailedEventAttributes {
+            cause: normalize_failed_cause(
+                &self.cause,
+                "CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_",
+                &[
+                    "UNKNOWN_EXTERNAL_WORKFLOW_EXECUTION",
+                    "WORKFLOW_ALREADY_COMPLETED",
+                ],
+            ),
+            decision_task_completed_event_id: self.decision_task_completed_event_id,
+            initiated_event_id: self.initiated_event_id,
+            workflow_execution: self.workflow_execution.as_ref().map(|e| e.convert()),
+            control: decode_control(&self.control),
         }
     }
 }
@@ -2024,6 +2209,130 @@ mod tests {
             events[3].attributes,
             Some(EventAttributes::ExternalWorkflowExecutionCancelRequestedEventAttributes(_))
         ));
+    }
+
+    /// The three *Failed event types the loader previously rejected outright
+    /// (#155). Field mapping: Thrift-JSON cause enum names normalize to the
+    /// string the gRPC pb→api path stores, and base64 `control` decodes to the
+    /// worker-generated UTF-8 id per #146's convention. `"c2lnLTA="` ==
+    /// b"sig-0", `"Y2FuY2VsLTA="` == b"cancel-0", `"MA=="` == b"0".
+    #[test]
+    fn converts_failed_external_and_child_start_events() {
+        let json = r#"[
+            {"eventId":6,"eventType":"SignalExternalWorkflowExecutionFailed",
+             "signalExternalWorkflowExecutionFailedEventAttributes":{
+                "cause":"UNKNOWN_EXTERNAL_WORKFLOW_EXECUTION",
+                "decisionTaskCompletedEventId":4,"domain":"d",
+                "workflowExecution":{"workflowId":"other-wf","runId":"other-run"},
+                "initiatedEventId":5,"control":"c2lnLTA="}},
+            {"eventId":8,"eventType":"RequestCancelExternalWorkflowExecutionFailed",
+             "requestCancelExternalWorkflowExecutionFailedEventAttributes":{
+                "cause":"WORKFLOW_ALREADY_COMPLETED",
+                "decisionTaskCompletedEventId":4,"domain":"d",
+                "workflowExecution":{"workflowId":"other-wf","runId":"other-run"},
+                "initiatedEventId":7,"control":"Y2FuY2VsLTA="}},
+            {"eventId":10,"eventType":"StartChildWorkflowExecutionFailed",
+             "startChildWorkflowExecutionFailedEventAttributes":{
+                "domain":"d","workflowId":"child-1","workflowType":{"name":"ChildFlow"},
+                "cause":"WORKFLOW_ALREADY_RUNNING","control":"MA==",
+                "initiatedEventId":9,"decisionTaskCompletedEventId":4}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        assert_eq!(events.len(), 3);
+
+        assert_eq!(
+            events[0].event_type,
+            EventType::SignalExternalWorkflowExecutionFailed
+        );
+        match &events[0].attributes {
+            Some(EventAttributes::SignalExternalWorkflowExecutionFailedEventAttributes(a)) => {
+                assert_eq!(
+                    a.cause.as_deref(),
+                    Some("SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNKNOWN_EXTERNAL_WORKFLOW_EXECUTION")
+                );
+                assert_eq!(a.decision_task_completed_event_id, 4);
+                assert_eq!(a.initiated_event_id, 5);
+                let we = a.workflow_execution.as_ref().unwrap();
+                assert_eq!(we.workflow_id, "other-wf");
+                assert_eq!(we.run_id, "other-run");
+                assert_eq!(a.control.as_deref(), Some("sig-0"));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+
+        assert_eq!(
+            events[1].event_type,
+            EventType::RequestCancelExternalWorkflowExecutionFailed
+        );
+        match &events[1].attributes {
+            Some(EventAttributes::RequestCancelExternalWorkflowExecutionFailedEventAttributes(
+                a,
+            )) => {
+                assert_eq!(
+                    a.cause.as_deref(),
+                    Some("CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_COMPLETED")
+                );
+                assert_eq!(a.decision_task_completed_event_id, 4);
+                assert_eq!(a.initiated_event_id, 7);
+                let we = a.workflow_execution.as_ref().unwrap();
+                assert_eq!(we.workflow_id, "other-wf");
+                assert_eq!(a.control.as_deref(), Some("cancel-0"));
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+
+        assert_eq!(
+            events[2].event_type,
+            EventType::StartChildWorkflowExecutionFailed
+        );
+        match &events[2].attributes {
+            Some(EventAttributes::StartChildWorkflowExecutionFailedEventAttributes(a)) => {
+                assert_eq!(a.domain, "d");
+                assert_eq!(a.workflow_id, "child-1");
+                assert_eq!(a.workflow_type.as_ref().unwrap().name, "ChildFlow");
+                assert_eq!(
+                    a.cause.as_deref(),
+                    Some("CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_RUNNING")
+                );
+                assert_eq!(a.control.as_deref(), Some("0"));
+                assert_eq!(a.initiated_event_id, 9);
+                assert_eq!(a.decision_task_completed_event_id, 4);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+    }
+
+    /// A cause name the loader does not recognize — including Thrift's numeric
+    /// fallback for out-of-range enum values — is kept verbatim rather than
+    /// prefixed or dropped; absent cause/control/execution fields stay absent.
+    #[test]
+    fn unknown_failed_cause_kept_verbatim_and_absent_fields_stay_absent() {
+        let json = r#"[
+            {"eventId":6,"eventType":"SignalExternalWorkflowExecutionFailed",
+             "signalExternalWorkflowExecutionFailedEventAttributes":{
+                "cause":"5","initiatedEventId":5}},
+            {"eventId":8,"eventType":"StartChildWorkflowExecutionFailed",
+             "startChildWorkflowExecutionFailedEventAttributes":{
+                "workflowId":"child-1","initiatedEventId":7}}
+        ]"#;
+        let events = extract_history_from_json(json, 0).unwrap();
+        match &events[0].attributes {
+            Some(EventAttributes::SignalExternalWorkflowExecutionFailedEventAttributes(a)) => {
+                assert_eq!(a.cause.as_deref(), Some("5"));
+                assert_eq!(a.control, None);
+                assert_eq!(a.workflow_execution, None);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
+        match &events[1].attributes {
+            Some(EventAttributes::StartChildWorkflowExecutionFailedEventAttributes(a)) => {
+                assert_eq!(a.cause, None);
+                assert_eq!(a.control, None);
+                assert_eq!(a.workflow_id, "child-1");
+                assert_eq!(a.initiated_event_id, 7);
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
     }
 
     #[test]

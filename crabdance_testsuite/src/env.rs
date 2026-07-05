@@ -29,6 +29,14 @@
 //! header is observable via
 //! [`activity_outbound_header`](TestRunResult::activity_outbound_header).
 //!
+//! Child-workflow mocks are keyed by workflow **type**, matching Go's `OnWorkflow`
+//! (see [`on_child_workflow_call`](WorkflowTestEnv::on_child_workflow_call)); a call
+//! can be narrowed to one child instance with
+//! [`with_workflow_id`](MockCallBuilder::with_workflow_id). Real (registered)
+//! children run on nested drivers: continue-as-new re-runs the continued type/input
+//! until a final outcome, and signals reach a running real child through
+//! [`register_delayed_callback_for_child`](WorkflowTestEnv::register_delayed_callback_for_child).
+//!
 //! ```ignore
 //! let mut env = WorkflowTestEnv::new();
 //! env.on_activity_call("double")
@@ -88,6 +96,12 @@ type NameListener = Arc<dyn Fn(&str) + Send + Sync>;
 type NameSuccessListener = Arc<dyn Fn(&str, bool) + Send + Sync>;
 /// A delayed callback: a relative workflow-time delay and a one-shot closure.
 type DelayedEntry = (Duration, Box<dyn FnOnce(&WorkflowContext) + Send>);
+/// A one-shot callback addressed to a real child run (receives the *child's*
+/// live [`WorkflowContext`]).
+type ChildCallback = Box<dyn FnOnce(&WorkflowContext) + Send>;
+/// Child-addressed callbacks grouped by workflow id, each with its absolute
+/// virtual-clock deadline (unix-epoch nanoseconds).
+type ChildCallbackMap = HashMap<String, Vec<(i64, ChildCallback)>>;
 
 /// Matches a mock call against an invocation's serialized arguments (Go's
 /// `mock.Anything` / argument-equality semantics).
@@ -154,6 +168,20 @@ struct MockCall {
     /// Expected invocation count for this specific call, checked by
     /// [`TestRunResult::assert_expectations`].
     expected_calls: Option<usize>,
+    /// Child-workflow mocks only: restrict this call to invocations with this
+    /// workflow **id** (set via [`MockCallBuilder::with_workflow_id`]). `None`
+    /// matches any instance of the mocked workflow type.
+    child_workflow_id: Option<String>,
+}
+
+impl MockCall {
+    /// Whether this call accepts the invocation's instance id (`None` for
+    /// activities, `Some(workflow_id)` for child workflows).
+    fn matches_instance(&self, instance_id: Option<&str>) -> bool {
+        self.child_workflow_id
+            .as_deref()
+            .is_none_or(|expected| instance_id == Some(expected))
+    }
 }
 
 /// Which mock table a call lives in (used to key per-call invocation counts).
@@ -181,6 +209,9 @@ struct Expectation {
     kind: MockKind,
     name: String,
     matcher: ArgMatcher,
+    /// Child-workflow mocks only: the `.with_workflow_id(...)` restriction, echoed
+    /// in assertion messages.
+    child_workflow_id: Option<String>,
     index: usize,
     expected: usize,
 }
@@ -201,7 +232,10 @@ struct Listeners {
 pub struct WorkflowTestEnv {
     /// Configured mock calls per activity type, in registration order.
     activity_mocks: HashMap<String, Vec<MockCall>>,
-    /// Configured mock calls per child-workflow id, in registration order.
+    /// Configured mock calls per child-workflow **type**, in registration order
+    /// (Go's `OnWorkflow` keys mocks by the workflow function's registered name).
+    /// Individual calls may further restrict themselves to a specific workflow id
+    /// via [`MockCallBuilder::with_workflow_id`].
     child_mocks: HashMap<String, Vec<MockCall>>,
     /// Real activity implementations, executed when no mock call matches (Go's
     /// `RegisterActivity` fallthrough).
@@ -219,6 +253,9 @@ pub struct WorkflowTestEnv {
     last_completion_result: Option<Vec<u8>>,
     /// Callbacks to fire at workflow-time offsets (drained on `execute`).
     delayed_callbacks: Mutex<Vec<DelayedEntry>>,
+    /// Callbacks addressed to a *real child* run by workflow id, fired at
+    /// workflow-time offsets on the child's own driver (drained on `execute`).
+    delayed_child_callbacks: Mutex<Vec<(String, Duration, ChildCallback)>>,
     /// The workflow's start header (Go's `SetHeader`): extracted through the
     /// configured propagators into the workflow's propagation context before it runs.
     start_header: PropagationCarrier,
@@ -238,6 +275,7 @@ pub struct WorkflowTestEnv {
 /// wins. Register more-specific matchers before a catch-all `Any` mock.
 pub struct MockCallBuilder<'a> {
     call: &'a mut MockCall,
+    kind: MockKind,
 }
 
 impl MockCallBuilder<'_> {
@@ -246,6 +284,27 @@ impl MockCallBuilder<'_> {
     /// Without `with_args*`, the call matches any arguments (Go's `mock.Anything`).
     pub fn with_args(self, args: serde_json::Value) -> Self {
         self.call.matcher = ArgMatcher::Json(args);
+        self
+    }
+
+    /// Child-workflow mocks only: match this call only when the invocation's
+    /// [`ChildWorkflowOptions::workflow_id`](crabdance_core::ChildWorkflowOptions)
+    /// equals `workflow_id`.
+    ///
+    /// Child mocks are keyed by workflow **type**
+    /// ([`on_child_workflow_call`](WorkflowTestEnv::on_child_workflow_call), matching
+    /// Go's `OnWorkflow`); this matcher narrows a call to one specific child
+    /// *instance*, e.g. to give two children of the same type different results.
+    ///
+    /// # Panics
+    /// Panics when chained on an activity mock — activities have no workflow id.
+    pub fn with_workflow_id(self, workflow_id: &str) -> Self {
+        assert!(
+            self.kind == MockKind::ChildWorkflow,
+            "with_workflow_id is a child-workflow matcher; activity mocks are keyed \
+             by activity type only"
+        );
+        self.call.child_workflow_id = Some(workflow_id.to_string());
         self
     }
 
@@ -343,23 +402,36 @@ impl WorkflowTestEnv {
     /// args yielding different results. Calls match in registration order (see
     /// [`MockCallBuilder`]).
     pub fn on_activity_call(&mut self, activity_type: &str) -> MockCallBuilder<'_> {
-        Self::new_mock_call(&mut self.activity_mocks, activity_type)
+        Self::new_mock_call(&mut self.activity_mocks, activity_type, MockKind::Activity)
     }
 
-    /// Register a new mock call for a child workflow (by workflow id) and return its
-    /// fluent configuration, mirroring [`on_activity_call`](Self::on_activity_call).
-    pub fn on_child_workflow_call(&mut self, workflow_id: &str) -> MockCallBuilder<'_> {
-        Self::new_mock_call(&mut self.child_mocks, workflow_id)
+    /// Register a new mock call for a child workflow — keyed by workflow **type**,
+    /// exactly like Go's `OnWorkflow` — and return its fluent configuration,
+    /// mirroring [`on_activity_call`](Self::on_activity_call).
+    ///
+    /// The keying rule: mocks and [`register_workflow`](Self::register_workflow)
+    /// fallthroughs both key by the workflow *type* the parent passes to
+    /// `execute_child_workflow`. A mock therefore matches every child instance of
+    /// that type; chain [`with_workflow_id`](MockCallBuilder::with_workflow_id) to
+    /// restrict a call to one specific child workflow id.
+    pub fn on_child_workflow_call(&mut self, workflow_type: &str) -> MockCallBuilder<'_> {
+        Self::new_mock_call(
+            &mut self.child_mocks,
+            workflow_type,
+            MockKind::ChildWorkflow,
+        )
     }
 
     fn new_mock_call<'a>(
         mocks: &'a mut HashMap<String, Vec<MockCall>>,
         name: &str,
+        kind: MockKind,
     ) -> MockCallBuilder<'a> {
         let calls = mocks.entry(name.to_string()).or_default();
         calls.push(MockCall::default());
         MockCallBuilder {
             call: calls.last_mut().expect("call just pushed"),
+            kind,
         }
     }
 
@@ -378,7 +450,8 @@ impl WorkflowTestEnv {
 
     /// Register a *real* workflow implementation by workflow **type**, executed as a
     /// nested in-memory run whenever a child workflow of that type is invoked and no
-    /// child mock matches (Go's `RegisterWorkflow` fallthrough).
+    /// child mock matches (Go's `RegisterWorkflow` fallthrough; mocks are also keyed
+    /// by type — see [`on_child_workflow_call`](Self::on_child_workflow_call)).
     ///
     /// The child runs against the same mock tables, registered activities and
     /// listeners as the parent, on its own driver: its start time is the parent's
@@ -386,6 +459,13 @@ impl WorkflowTestEnv {
     /// delays) advances the parent's clock when its result is delivered. An
     /// invocation with neither a matching mock nor a registered implementation fails
     /// the operation with a clear message.
+    ///
+    /// A real child that **continues as new** is re-run in place with the
+    /// continue-as-new type and input (looked up in this same registry), repeating
+    /// until it completes, fails or blocks; the parent observes only the final
+    /// result, as against a real server. Signals can be delivered into the running
+    /// child with
+    /// [`register_delayed_callback_for_child`](Self::register_delayed_callback_for_child).
     pub fn register_workflow<F, Fut>(&mut self, workflow_type: &str, func: F) -> &mut Self
     where
         F: Fn(WorkflowContext, Option<Vec<u8>>) -> Fut + Send + Sync + 'static,
@@ -439,20 +519,28 @@ impl WorkflowTestEnv {
             .returns_sequence(results)
     }
 
-    /// Mock a child workflow (by workflow id) to return `result`.
-    /// Shorthand for `on_child_workflow_call(workflow_id).returns(result)`.
-    pub fn on_child_workflow(&mut self, workflow_id: &str, result: Vec<u8>) -> MockCallBuilder<'_> {
-        self.on_child_workflow_call(workflow_id).returns(result)
+    /// Mock a child workflow (by workflow **type** — see
+    /// [`on_child_workflow_call`](Self::on_child_workflow_call) for the keying rule)
+    /// to return `result`.
+    /// Shorthand for `on_child_workflow_call(workflow_type).returns(result)`.
+    pub fn on_child_workflow(
+        &mut self,
+        workflow_type: &str,
+        result: Vec<u8>,
+    ) -> MockCallBuilder<'_> {
+        self.on_child_workflow_call(workflow_type).returns(result)
     }
 
-    /// Mock a child workflow (by workflow id) to fail with `reason`.
-    /// Shorthand for `on_child_workflow_call(workflow_id).errors(reason)`.
+    /// Mock a child workflow (by workflow **type** — see
+    /// [`on_child_workflow_call`](Self::on_child_workflow_call) for the keying rule)
+    /// to fail with `reason`.
+    /// Shorthand for `on_child_workflow_call(workflow_type).errors(reason)`.
     pub fn on_child_workflow_error(
         &mut self,
-        workflow_id: &str,
+        workflow_type: &str,
         reason: &str,
     ) -> MockCallBuilder<'_> {
-        self.on_child_workflow_call(workflow_id).errors(reason)
+        self.on_child_workflow_call(workflow_type).errors(reason)
     }
 
     /// Queue a signal to be delivered to the workflow before it runs.
@@ -528,6 +616,40 @@ impl WorkflowTestEnv {
             .lock()
             .unwrap()
             .push((delay, Box::new(callback)));
+        self
+    }
+
+    /// Register a callback addressed to a **real child** run (identified by its
+    /// workflow id), fired after `delay` of workflow (mock-clock) time on the
+    /// environment's shared virtual timeline. The callback receives the *child's*
+    /// live [`WorkflowContext`] — the seam for delivering a signal into a nested
+    /// real child, which [`register_delayed_callback`](Self::register_delayed_callback)
+    /// cannot reach (its callbacks run against the parent context, and the parent's
+    /// clock is paused while the nested child runs).
+    ///
+    /// Semantics:
+    /// - `delay` is measured from the environment's start time, the same timeline as
+    ///   `register_delayed_callback`; if the child starts later than the deadline,
+    ///   the callback fires as soon as the child would otherwise block.
+    /// - Callbacks survive a child continue-as-new: one left unfired when a run
+    ///   continues as new is delivered into the continued run.
+    /// - Callbacks address *real* child runs only. If the child is mocked (or never
+    ///   invoked), no nested run exists and the callback is never delivered — mock
+    ///   the child's final result instead of signaling it.
+    pub fn register_delayed_callback_for_child<F>(
+        &mut self,
+        workflow_id: &str,
+        delay: Duration,
+        callback: F,
+    ) -> &mut Self
+    where
+        F: FnOnce(&WorkflowContext) + Send + 'static,
+    {
+        self.delayed_child_callbacks.lock().unwrap().push((
+            workflow_id.to_string(),
+            delay,
+            Box::new(callback),
+        ));
         self
     }
 
@@ -626,6 +748,19 @@ impl WorkflowTestEnv {
         let task_lists = Arc::new(Mutex::new(HashMap::new()));
         let call_counts = Arc::new(Mutex::new(HashMap::new()));
         let outbound_headers = Arc::new(Mutex::new(Vec::new()));
+        // Child-addressed callbacks, grouped by workflow id with absolute
+        // virtual-clock deadlines (drained: like delayed_callbacks, they are
+        // one-shot per environment).
+        let child_callbacks: ChildCallbackMap = {
+            let mut grouped: ChildCallbackMap = HashMap::new();
+            for (workflow_id, delay, cb) in self.delayed_child_callbacks.lock().unwrap().drain(..) {
+                grouped
+                    .entry(workflow_id)
+                    .or_default()
+                    .push((self.start_time_nanos + delay.as_nanos() as i64, cb));
+            }
+            grouped
+        };
         let resolver = Arc::new(MockResolver {
             activity_mocks: Arc::new(self.activity_mocks.clone()),
             child_mocks: Arc::new(self.child_mocks.clone()),
@@ -638,6 +773,7 @@ impl WorkflowTestEnv {
             driver_context: Mutex::new(None),
             propagators: self.context_propagators.clone(),
             outbound_headers: outbound_headers.clone(),
+            child_callbacks: Arc::new(Mutex::new(child_callbacks)),
         });
 
         let driver = WorkflowDriver::new(self.workflow_info(), resolver.clone());
@@ -709,6 +845,7 @@ impl WorkflowTestEnv {
                             kind,
                             name: name.clone(),
                             matcher: call.matcher.clone(),
+                            child_workflow_id: call.child_workflow_id.clone(),
                             index,
                             expected,
                         })
@@ -752,6 +889,10 @@ struct MockResolver {
     /// Every outbound header observation, in scheduling order — shared with nested
     /// real child runs so their outbound invocations are observable too.
     outbound_headers: Arc<Mutex<Vec<OutboundHeaderRecord>>>,
+    /// Callbacks addressed to real child runs, keyed by workflow id with absolute
+    /// virtual-clock deadlines. Shared with nested child resolvers so callbacks can
+    /// target grandchildren too; entries are taken when the addressed child starts.
+    child_callbacks: Arc<Mutex<ChildCallbackMap>>,
 }
 
 /// One outbound header observation: the mock table, the operation's name (activity
@@ -797,6 +938,11 @@ enum Dispatched {
     Misconfigured(String),
 }
 
+/// Upper bound on continue-as-new hops simulated for one real child invocation —
+/// a guard against a child that continues as new forever (which would otherwise
+/// spin the test instead of failing it with a clear message).
+const MAX_CHILD_CONTINUE_AS_NEW_RUNS: usize = 1_000;
+
 /// Build a production-equivalent activity failure (so a workflow that matches on
 /// `WorkflowError::ActivityFailed` behaves the same in-test as on a real worker).
 fn activity_failure(reason: String) -> DefaultWorkflowError {
@@ -826,7 +972,18 @@ impl MockResolver {
     /// preferring calls whose `.times(n)` budget is not yet exhausted) and package
     /// its behavior as a deferred computation. Fallthrough decisions (real
     /// implementations, misconfiguration errors) are the caller's.
-    fn dispatch(&self, kind: MockKind, name: &str, args: &Option<Vec<u8>>) -> Dispatched {
+    ///
+    /// `name` is the mock-table key — the activity type, or the child workflow
+    /// **type** (Go keys workflow mocks by type). `instance_id` is the child's
+    /// workflow id (`None` for activities), checked against any
+    /// `.with_workflow_id(...)` restriction on a call.
+    fn dispatch(
+        &self,
+        kind: MockKind,
+        name: &str,
+        args: &Option<Vec<u8>>,
+        instance_id: Option<&str>,
+    ) -> Dispatched {
         let mocks = match kind {
             MockKind::Activity => &self.activity_mocks,
             MockKind::ChildWorkflow => &self.child_mocks,
@@ -836,7 +993,7 @@ impl MockResolver {
         let matching: Vec<usize> = calls
             .iter()
             .enumerate()
-            .filter(|(_, call)| call.matcher.matches(args))
+            .filter(|(_, call)| call.matcher.matches(args) && call.matches_instance(instance_id))
             .map(|(index, _)| index)
             .collect();
 
@@ -896,14 +1053,19 @@ impl MockResolver {
     }
 
     /// The clear failure for an invocation with neither a matching mock nor a real
-    /// implementation to fall back to.
+    /// implementation to fall back to. For child workflows, `name` is the workflow
+    /// **type** (the mock-table key) and `instance_id` the invocation's workflow id.
     fn misconfiguration_message(
         &self,
         kind: MockKind,
         name: &str,
         args: &Option<Vec<u8>>,
+        instance_id: Option<&str>,
         registered: usize,
     ) -> String {
+        let instance = instance_id
+            .map(|id| format!(" (workflow id '{id}')"))
+            .unwrap_or_default();
         if registered == 0 {
             match kind {
                 MockKind::Activity => format!(
@@ -912,16 +1074,16 @@ impl MockResolver {
                      it with register_activity(...)"
                 ),
                 MockKind::ChildWorkflow => format!(
-                    "no mock registered for child workflow '{name}' and no real \
-                     workflow implementation registered for its type; mock it with \
-                     on_child_workflow_call(...) or register the workflow type with \
+                    "no mock registered for child workflow type '{name}'{instance} and \
+                     no real workflow implementation registered for it; mock the type \
+                     with on_child_workflow_call(...) or register it with \
                      register_workflow(...)"
                 ),
             }
         } else {
             format!(
-                "no mock call for {} '{name}' matches args {} ({registered} mock call(s) \
-                 registered), and no real implementation to fall back to",
+                "no mock call for {} '{name}'{instance} matches args {} ({registered} \
+                 mock call(s) registered), and no real implementation to fall back to",
                 kind.noun(),
                 describe_args(args),
             )
@@ -1006,6 +1168,7 @@ impl MockResolver {
             driver_context: Mutex::new(None),
             propagators: self.propagators.clone(),
             outbound_headers: self.outbound_headers.clone(),
+            child_callbacks: self.child_callbacks.clone(),
         }
     }
 
@@ -1042,6 +1205,13 @@ impl MockResolver {
     /// mock tables. The child starts at the parent's current virtual time; any
     /// virtual time it consumes is replayed onto the parent's clock by delivering
     /// the result through a delayed resolution of the elapsed duration.
+    ///
+    /// Continue-as-new is simulated by re-running the continued type/input on a
+    /// fresh nested driver (same workflow id, chained run ids) until the child
+    /// completes, fails or blocks — the parent observes only the final outcome, as
+    /// against a real server. Callbacks registered via
+    /// `register_delayed_callback_for_child` fire on the child's driver at their
+    /// absolute virtual deadlines; unfired ones carry over continue-as-new hops.
     fn execute_real_child(
         &self,
         workflow: WorkflowClosure,
@@ -1056,42 +1226,112 @@ impl MockResolver {
             .expect("driver context is set before the workflow runs");
         let parent_info = parent_ctx.workflow_info().clone();
         let start_nanos = parent_ctx.now().timestamp_nanos_opt().unwrap_or(0);
-
-        let child_info = child_workflow_info(&parent_info, c, start_nanos);
-        let child_resolver = Arc::new(self.child_resolver());
-        let child_driver = WorkflowDriver::new(child_info, child_resolver.clone());
-        *child_resolver.driver_context.lock().unwrap() = Some(child_driver.context());
-        let child_ctx = child_driver.context();
-
-        // The child receives the parent's outbound header the way a real worker
-        // would: extracted through the propagators into its propagation context.
-        if let Some(header) = &outbound_header {
-            child_ctx.set_propagation_context(extract_propagation(header, &self.propagators));
-        }
-
-        let outcome = child_driver.run(workflow(child_ctx, c.args.clone()));
-        let elapsed_nanos = child_driver.now_nanos().saturating_sub(start_nanos);
-
         let workflow_id = c.workflow_id.clone();
+
+        // Callbacks addressed to this child instance, each in a take-once slot so
+        // a callback left unfired when a run continues as new is re-offered to the
+        // continued run (each fires at most once).
+        let callback_slots: Vec<(i64, Arc<Mutex<Option<ChildCallback>>>)> = self
+            .child_callbacks
+            .lock()
+            .unwrap()
+            .remove(&workflow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(deadline, cb)| (deadline, Arc::new(Mutex::new(Some(cb)))))
+            .collect();
+
+        let mut current_workflow = workflow;
+        let mut current_type = c.workflow_type.clone();
+        let mut current_args = c.args.clone();
+        let mut run_start = start_nanos;
+        let mut run_index = 1usize;
+        let mut continued_from: Option<String> = None;
+
         // Error details cross the parent/child boundary as failure reasons here,
         // mirroring the wire (a real child's failure reaches the parent as a
         // ChildWorkflowExecutionFailed reason string).
-        let result: Result<Vec<u8>, DefaultWorkflowError> = match outcome {
-            DriverOutcome::Completed(Ok(bytes)) => Ok(bytes),
-            DriverOutcome::Completed(Err(e)) => {
-                Err(WorkflowError::child_workflow_failed(e.to_string()))
+        let result: Result<Vec<u8>, DefaultWorkflowError> = loop {
+            let child_info = child_workflow_info(
+                &parent_info,
+                c,
+                &current_type,
+                run_start,
+                run_index,
+                continued_from.clone(),
+            );
+            let child_run_id = child_info.workflow_execution.run_id.clone();
+            let child_resolver = Arc::new(self.child_resolver());
+            let child_driver = WorkflowDriver::new(child_info, child_resolver.clone());
+            *child_resolver.driver_context.lock().unwrap() = Some(child_driver.context());
+            let child_ctx = child_driver.context();
+
+            // The child receives the parent's outbound header the way a real worker
+            // would: extracted through the propagators into its propagation context.
+            if let Some(header) = &outbound_header {
+                child_ctx.set_propagation_context(extract_propagation(header, &self.propagators));
             }
-            DriverOutcome::ContinuedAsNew(_) => Err(WorkflowError::message(format!(
-                "real child workflow '{workflow_id}' continued as new, which the \
-                 in-memory child run does not simulate; mock the child with \
-                 on_child_workflow_call(...) to model its final result"
-            ))),
-            DriverOutcome::Blocked => Err(WorkflowError::message(format!(
-                "real child workflow '{workflow_id}' blocked on an external event \
-                 that this run never delivers (e.g. a signal); mock the child with \
-                 on_child_workflow_call(...) or deliver the event in the child"
-            ))),
+
+            let callbacks: Vec<DelayedCallback> = callback_slots
+                .iter()
+                .filter(|(_, slot)| slot.lock().unwrap().is_some())
+                .map(|(deadline, slot)| {
+                    let slot = slot.clone();
+                    let fire: Box<dyn FnOnce(&WorkflowContext) + Send> =
+                        Box::new(move |ctx: &WorkflowContext| {
+                            if let Some(cb) = slot.lock().unwrap().take() {
+                                cb(ctx);
+                            }
+                        });
+                    (*deadline, fire)
+                })
+                .collect();
+
+            let outcome = child_driver
+                .run_with_callbacks(current_workflow(child_ctx, current_args.clone()), callbacks);
+            run_start = child_driver.now_nanos();
+
+            match outcome {
+                DriverOutcome::Completed(Ok(bytes)) => break Ok(bytes),
+                DriverOutcome::Completed(Err(e)) => {
+                    break Err(WorkflowError::child_workflow_failed(e.to_string()))
+                }
+                DriverOutcome::Blocked => {
+                    break Err(WorkflowError::message(format!(
+                        "real child workflow '{workflow_id}' blocked on an external \
+                         event that this run never delivers (e.g. a signal); deliver \
+                         it with register_delayed_callback_for_child(\"{workflow_id}\", \
+                         ...) or mock the child with on_child_workflow_call(...)"
+                    )))
+                }
+                DriverOutcome::ContinuedAsNew(can) => {
+                    if run_index >= MAX_CHILD_CONTINUE_AS_NEW_RUNS {
+                        break Err(WorkflowError::message(format!(
+                            "real child workflow '{workflow_id}' continued as new \
+                             {MAX_CHILD_CONTINUE_AS_NEW_RUNS} times without \
+                             completing; the child may continue-as-new forever — \
+                             bound the chain or mock the child with \
+                             on_child_workflow_call(...)"
+                        )));
+                    }
+                    let Some(next) = self.registered_workflows.get(&can.workflow_type) else {
+                        break Err(WorkflowError::message(format!(
+                            "real child workflow '{workflow_id}' continued as new as \
+                             workflow type '{}', which has no registered \
+                             implementation; register it with register_workflow(...) \
+                             or mock the child with on_child_workflow_call(...)",
+                            can.workflow_type
+                        )));
+                    };
+                    current_workflow = next.clone();
+                    current_type = can.workflow_type;
+                    current_args = can.input;
+                    run_index += 1;
+                    continued_from = Some(child_run_id);
+                }
+            }
         };
+        let elapsed_nanos = run_start.saturating_sub(start_nanos);
 
         // Deliver at the child's elapsed virtual duration so the parent's clock
         // advances by the time the child consumed; listeners fire at delivery.
@@ -1114,11 +1354,18 @@ impl MockResolver {
 }
 
 /// Derive the nested child run's [`WorkflowInfo`] from the parent's, the start
-/// command, and the child's start time (the parent's current virtual time).
+/// command, and the run's start time (the parent's current virtual time for the
+/// first run, the previous run's end time for continue-as-new hops).
+///
+/// `workflow_type` is the run's own type (a continue-as-new may switch types);
+/// `run_index`/`continued_from` chain the run ids across continue-as-new hops.
 fn child_workflow_info(
     parent: &WorkflowInfo,
     c: &StartChildWorkflowCommand,
+    workflow_type: &str,
     start_nanos: i64,
+    run_index: usize,
+    continued_from: Option<String>,
 ) -> WorkflowInfo {
     let start_time = chrono::DateTime::from_timestamp(
         start_nanos.div_euclid(1_000_000_000),
@@ -1127,16 +1374,21 @@ fn child_workflow_info(
     .unwrap_or_default();
     let zero = Duration::from_secs(0);
 
+    let base_run_id = format!(
+        "{}-child-{}",
+        parent.workflow_execution.run_id, c.workflow_id
+    );
     WorkflowInfo {
         workflow_execution: WorkflowExecution {
             workflow_id: c.workflow_id.clone(),
-            run_id: format!(
-                "{}-child-{}",
-                parent.workflow_execution.run_id, c.workflow_id
-            ),
+            run_id: if run_index == 1 {
+                base_run_id.clone()
+            } else {
+                format!("{base_run_id}-can-{run_index}")
+            },
         },
         workflow_type: WorkflowType {
-            name: c.workflow_type.clone(),
+            name: workflow_type.to_string(),
         },
         task_list: c
             .options
@@ -1155,7 +1407,7 @@ fn child_workflow_info(
             parent.task_start_to_close_timeout
         },
         attempt: 1,
-        continued_execution_run_id: None,
+        continued_execution_run_id: continued_from,
         parent_workflow_execution: Some(parent.workflow_execution.clone()),
         cron_schedule: None,
         memo: None,
@@ -1168,7 +1420,11 @@ fn child_workflow_info(
         original_run_id: None,
         parent_workflow_domain: Some(parent.domain.clone()),
         retry_policy: c.options.retry_policy.clone(),
-        first_execution_run_id: None,
+        first_execution_run_id: if run_index == 1 {
+            None
+        } else {
+            Some(base_run_id.clone())
+        },
         binary_checksum: None,
         decision_started_event_id: 0,
         history_bytes_server: 0,
@@ -1198,7 +1454,7 @@ impl CommandResolver for MockResolver {
                 // (observable via TestRunResult::activity_outbound_header).
                 self.capture_outbound_header(MockKind::Activity, &c.activity_type);
 
-                match self.dispatch(MockKind::Activity, &c.activity_type, &c.args) {
+                match self.dispatch(MockKind::Activity, &c.activity_type, &c.args, None) {
                     Dispatched::Mock { compute, delay } => self.resolve_dispatched(
                         MockKind::Activity,
                         &c.activity_type,
@@ -1221,6 +1477,7 @@ impl CommandResolver for MockResolver {
                                 MockKind::Activity,
                                 &c.activity_type,
                                 &c.args,
+                                None,
                                 registered,
                             );
                             self.resolve_misconfigured(
@@ -1244,7 +1501,16 @@ impl CommandResolver for MockResolver {
                 let outbound_header =
                     self.capture_outbound_header(MockKind::ChildWorkflow, &c.workflow_id);
 
-                match self.dispatch(MockKind::ChildWorkflow, &c.workflow_id, &c.args) {
+                // Mocks are keyed by workflow *type* (Go's OnWorkflow keying); the
+                // invocation's workflow id is checked against any per-call
+                // .with_workflow_id(...) restriction. Listeners and observations
+                // stay keyed by the instance's workflow id.
+                match self.dispatch(
+                    MockKind::ChildWorkflow,
+                    &c.workflow_type,
+                    &c.args,
+                    Some(&c.workflow_id),
+                ) {
                     Dispatched::Mock { compute, delay } => self.resolve_dispatched(
                         MockKind::ChildWorkflow,
                         &c.workflow_id,
@@ -1254,14 +1520,15 @@ impl CommandResolver for MockResolver {
                     ),
                     Dispatched::NoMatch { registered } => {
                         // Fall through to the registered real workflow implementation
-                        // (keyed by workflow *type*; mocks key by workflow id).
+                        // (also keyed by workflow *type*).
                         if let Some(workflow) = self.registered_workflows.get(&c.workflow_type) {
                             self.execute_real_child(workflow.clone(), c, outbound_header)
                         } else {
                             let message = self.misconfiguration_message(
                                 MockKind::ChildWorkflow,
-                                &c.workflow_id,
+                                &c.workflow_type,
                                 &c.args,
+                                Some(&c.workflow_id),
                                 registered,
                             );
                             self.resolve_misconfigured(
@@ -1464,16 +1731,22 @@ impl TestRunResult {
             let noun = expectation.kind.noun();
             let name = &expectation.name;
             let expected = expectation.expected;
+            let instance = expectation
+                .child_workflow_id
+                .as_deref()
+                .map(|id| format!(" (workflow id '{id}')"))
+                .unwrap_or_default();
             match &expectation.matcher {
                 ArgMatcher::Any => assert_eq!(
                     actual, expected,
-                    "{noun} '{name}' expected {expected} call(s), got {actual}"
+                    "{noun} '{name}'{instance} expected {expected} call(s), got {actual}"
                 ),
                 matcher => {
                     let args = matcher.describe();
                     assert_eq!(
                         actual, expected,
-                        "{noun} '{name}' with args {args} expected {expected} call(s), got {actual}"
+                        "{noun} '{name}'{instance} with args {args} expected {expected} \
+                         call(s), got {actual}"
                     )
                 }
             }
@@ -2300,11 +2573,12 @@ mod tests {
     #[test]
     fn child_workflow_argument_matching_and_cardinality() {
         let mut env = WorkflowTestEnv::new();
-        env.on_child_workflow_call("child-1")
+        // Mocks are keyed by workflow *type* (Go's OnWorkflow), not workflow id.
+        env.on_child_workflow_call("Child")
             .with_args(serde_json::json!("a"))
             .returns(b"ra".to_vec())
             .once();
-        env.on_child_workflow_call("child-1")
+        env.on_child_workflow_call("Child")
             .with_args(serde_json::json!("b"))
             .returns(b"rb".to_vec())
             .once();
@@ -2328,13 +2602,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "child workflow 'child-1' with args \"b\" expected 1 call(s), got 0")]
+    #[should_panic(expected = "child workflow 'Child' with args \"b\" expected 1 call(s), got 0")]
     fn unmet_child_workflow_expectation_panics() {
         let mut env = WorkflowTestEnv::new();
-        env.on_child_workflow_call("child-1")
+        env.on_child_workflow_call("Child")
             .with_args(serde_json::json!("a"))
             .returns(b"ra".to_vec());
-        env.on_child_workflow_call("child-1")
+        env.on_child_workflow_call("Child")
             .with_args(serde_json::json!("b"))
             .returns(b"rb".to_vec())
             .once();
@@ -2354,7 +2628,7 @@ mod tests {
     fn child_workflow_after_delay_advances_virtual_clock() {
         let mut env = WorkflowTestEnv::new();
         env.set_start_time_nanos(0);
-        env.on_child_workflow_call("child-1")
+        env.on_child_workflow_call("Child")
             .returns(Vec::new())
             .after(Duration::from_secs(20));
 
@@ -2527,7 +2801,7 @@ mod tests {
             ctx.execute_activity("real_marker", None, Default::default())
                 .await
         });
-        env.on_child_workflow("child-1", b"mocked".to_vec());
+        env.on_child_workflow("Child", b"mocked".to_vec());
 
         let run = env.execute(|ctx| async move {
             let options = crabdance_core::ChildWorkflowOptions {
@@ -2611,7 +2885,11 @@ mod tests {
             Some(Err(e)) => {
                 let message = e.to_string();
                 assert!(
-                    message.contains("no mock registered for child workflow 'ghost-child'"),
+                    message.contains("no mock registered for child workflow type 'Ghost'"),
+                    "got: {message}"
+                );
+                assert!(
+                    message.contains("(workflow id 'ghost-child')"),
                     "got: {message}"
                 );
                 assert!(message.contains("register_workflow"), "got: {message}");
@@ -2647,6 +2925,302 @@ mod tests {
             *completed.lock().unwrap(),
             vec![("child-1".to_string(), true)]
         );
+    }
+
+    // -------------------------------------------------------------------------------
+    // Issue #156: type-keyed child mocks (Go's OnWorkflow keying), real-child
+    // continue-as-new simulation, and signal delivery into real children.
+    // -------------------------------------------------------------------------------
+
+    fn child_options(workflow_id: &str) -> crabdance_core::ChildWorkflowOptions {
+        crabdance_core::ChildWorkflowOptions {
+            workflow_id: workflow_id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn child_mock_keyed_by_type_matches_every_instance() {
+        let mut env = WorkflowTestEnv::new();
+        // One type-keyed mock serves every instance of the type (Go's OnWorkflow).
+        env.on_child_workflow("Child", b"mocked".to_vec()).times(2);
+
+        let run = env.execute(|ctx| async move {
+            let first = ctx
+                .execute_child_workflow("Child", None, child_options("child-1"))
+                .await?;
+            let second = ctx
+                .execute_child_workflow("Child", None, child_options("child-2"))
+                .await?;
+            Ok([first, b",".to_vec(), second].concat())
+        });
+
+        run.assert_expectations();
+        assert_eq!(run.unwrap_output(), b"mocked,mocked".to_vec());
+    }
+
+    #[test]
+    fn with_workflow_id_restricts_child_mock_to_instance() {
+        let mut env = WorkflowTestEnv::new();
+        // Instance-specific call first, catch-all for the type after.
+        env.on_child_workflow_call("Child")
+            .with_workflow_id("child-1")
+            .returns(b"special".to_vec())
+            .once();
+        env.on_child_workflow_call("Child")
+            .returns(b"generic".to_vec());
+
+        let run = env.execute(|ctx| async move {
+            let first = ctx
+                .execute_child_workflow("Child", None, child_options("child-1"))
+                .await?;
+            let second = ctx
+                .execute_child_workflow("Child", None, child_options("child-2"))
+                .await?;
+            Ok([first, b",".to_vec(), second].concat())
+        });
+
+        run.assert_expectations();
+        assert_eq!(run.unwrap_output(), b"special,generic".to_vec());
+    }
+
+    #[test]
+    #[should_panic(expected = "with_workflow_id is a child-workflow matcher")]
+    fn with_workflow_id_on_activity_mock_panics() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_activity_call("op").with_workflow_id("child-1");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "child workflow 'Child' (workflow id 'child-1') expected 1 call(s), got 0"
+    )]
+    fn unmet_id_restricted_expectation_names_the_instance() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_child_workflow_call("Child")
+            .with_workflow_id("child-1")
+            .returns(b"never".to_vec())
+            .once();
+
+        let run = env.execute(|_ctx| async move { Ok(Vec::new()) });
+        run.assert_expectations();
+    }
+
+    #[test]
+    fn id_restricted_mock_without_fallback_fails_clearly() {
+        let mut env = WorkflowTestEnv::new();
+        env.on_child_workflow_call("Child")
+            .with_workflow_id("child-1")
+            .returns(b"special".to_vec());
+
+        // A different instance of the same type has no matching call and no real
+        // implementation registered for the type.
+        let run = env.execute(|ctx| async move {
+            ctx.execute_child_workflow("Child", None, child_options("child-2"))
+                .await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => {
+                let message = e.to_string();
+                assert!(
+                    message.contains("no mock call for child workflow 'Child'"),
+                    "got: {message}"
+                );
+                assert!(
+                    message.contains("(workflow id 'child-2')"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn real_child_continue_as_new_reruns_until_completion() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        // Each run consumes 10s of virtual time, then continues as new with n-1
+        // until n reaches zero — the parent must observe only the final result.
+        env.register_workflow("Countdown", |ctx, args| async move {
+            let n: i32 = serde_json::from_slice(&args.unwrap()).unwrap();
+            ctx.sleep(Duration::from_secs(10)).await;
+            if n > 0 {
+                ctx.continue_as_new(
+                    "Countdown",
+                    Some(serde_json::to_vec(&(n - 1)).unwrap()),
+                    Default::default(),
+                )
+                .await
+            } else {
+                Ok(b"done".to_vec())
+            }
+        });
+
+        let run = env.execute(|ctx| async move {
+            let out = ctx
+                .execute_child_workflow(
+                    "Countdown",
+                    Some(serde_json::to_vec(&2).unwrap()),
+                    child_options("countdown-1"),
+                )
+                .await?;
+            assert_eq!(
+                out,
+                b"done".to_vec(),
+                "the parent sees the final run's result"
+            );
+            Ok(ctx.now().timestamp().to_string().into_bytes())
+        });
+
+        let secs: i64 = String::from_utf8(run.unwrap_output())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            secs, 30,
+            "all three runs' virtual time (3 x 10s) must advance the parent's clock"
+        );
+    }
+
+    #[test]
+    fn real_child_continue_as_new_to_unregistered_type_fails_clearly() {
+        let mut env = WorkflowTestEnv::new();
+        env.register_workflow("Child", |ctx, _args| async move {
+            ctx.continue_as_new("OtherType", None, Default::default())
+                .await
+        });
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_child_workflow("Child", None, child_options("child-1"))
+                .await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => {
+                let message = e.to_string();
+                assert!(
+                    message.contains("continued as new as workflow type 'OtherType'"),
+                    "got: {message}"
+                );
+                assert!(
+                    message.contains("no registered implementation"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delayed_child_callback_delivers_signal_into_real_child() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.register_workflow("Waiter", |ctx, _args| async move {
+            let mut channel = ctx.get_signal_channel("go");
+            let payload = channel.recv().await.unwrap_or_default();
+            Ok(payload)
+        });
+        // The callback receives the *child's* context, so the signal lands in the
+        // nested run — the seam register_delayed_callback (parent context) lacks.
+        env.register_delayed_callback_for_child("waiter-1", Duration::from_secs(5), |ctx| {
+            ctx.add_signal("go", b"into-child".to_vec());
+        });
+
+        let run = env.execute(|ctx| async move {
+            let out = ctx
+                .execute_child_workflow("Waiter", None, child_options("waiter-1"))
+                .await?;
+            assert_eq!(out, b"into-child".to_vec());
+            Ok(ctx.now().timestamp().to_string().into_bytes())
+        });
+
+        let secs: i64 = String::from_utf8(run.unwrap_output())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            secs, 5,
+            "the child's wait until the t=5s signal must advance the parent's clock"
+        );
+    }
+
+    #[test]
+    fn child_callback_survives_continue_as_new_hop() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        // Run 1 (phase 0) sleeps 2s and continues as new; run 2 (phase 1) blocks on
+        // the signal. The t=7s callback is unfired when run 1 ends, so it must be
+        // carried into the continued run and delivered there.
+        env.register_workflow("TwoPhase", |ctx, args| async move {
+            let phase: i32 = serde_json::from_slice(&args.unwrap()).unwrap();
+            if phase == 0 {
+                ctx.sleep(Duration::from_secs(2)).await;
+                ctx.continue_as_new(
+                    "TwoPhase",
+                    Some(serde_json::to_vec(&1).unwrap()),
+                    Default::default(),
+                )
+                .await
+            } else {
+                let mut channel = ctx.get_signal_channel("go");
+                Ok(channel.recv().await.unwrap_or_default())
+            }
+        });
+        env.register_delayed_callback_for_child("tp-1", Duration::from_secs(7), |ctx| {
+            ctx.add_signal("go", b"late".to_vec());
+        });
+
+        let run = env.execute(|ctx| async move {
+            let out = ctx
+                .execute_child_workflow(
+                    "TwoPhase",
+                    Some(serde_json::to_vec(&0).unwrap()),
+                    child_options("tp-1"),
+                )
+                .await?;
+            assert_eq!(
+                out,
+                b"late".to_vec(),
+                "the continued run received the signal"
+            );
+            Ok(ctx.now().timestamp().to_string().into_bytes())
+        });
+
+        let secs: i64 = String::from_utf8(run.unwrap_output())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            secs, 7,
+            "delivery happened at the callback's virtual deadline"
+        );
+    }
+
+    #[test]
+    fn real_child_blocked_error_points_at_child_callback_seam() {
+        let mut env = WorkflowTestEnv::new();
+        env.register_workflow("Waiter", |ctx, _args| async move {
+            let mut channel = ctx.get_signal_channel("never");
+            let _ = channel.recv().await;
+            Ok(Vec::new())
+        });
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_child_workflow("Waiter", None, child_options("waiter-1"))
+                .await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => {
+                let message = e.to_string();
+                assert!(
+                    message.contains("register_delayed_callback_for_child"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
     }
 
     // -------------------------------------------------------------------------------

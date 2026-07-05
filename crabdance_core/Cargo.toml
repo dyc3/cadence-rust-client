@@ -16,6 +16,10 @@ erased-serde = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 tonic = { workspace = true }
+# Only the `rt` feature: the ambient propagation-context seam
+# (`propagation::with_propagation_context`) is a `tokio::task_local!` scope.
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 serde_bytes = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }

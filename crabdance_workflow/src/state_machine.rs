@@ -628,7 +628,17 @@ impl DecisionStateMachine for ChildWorkflowDecisionStateMachine {
     }
 
     fn handle_initiation_failed_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
+        // Mirrors Go's decisionStateMachineBase.handleInitiationFailedEvent:
+        // the failed event follows the Initiated event in history
+        // (StartChildWorkflowExecutionInitiated then
+        // StartChildWorkflowExecutionFailed), so the machine is normally in
+        // Initiated — not just DecisionSent — when it arrives.
+        if matches!(
+            self.base.state,
+            DecisionState::DecisionSent
+                | DecisionState::Initiated
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
@@ -892,7 +902,15 @@ impl DecisionStateMachine for SignalExternalWorkflowDecisionStateMachine {
         }
     }
     fn handle_initiation_failed_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
+        // Mirrors Go's decisionStateMachineBase.handleInitiationFailedEvent:
+        // the failed event follows the Initiated event in history, so the
+        // machine is normally in Initiated when it arrives.
+        if matches!(
+            self.base.state,
+            DecisionState::DecisionSent
+                | DecisionState::Initiated
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
@@ -978,7 +996,15 @@ impl DecisionStateMachine for RequestCancelExternalWorkflowDecisionStateMachine 
         }
     }
     fn handle_initiation_failed_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
+        // Mirrors Go's decisionStateMachineBase.handleInitiationFailedEvent:
+        // the failed event follows the Initiated event in history, so the
+        // machine is normally in Initiated when it arrives.
+        if matches!(
+            self.base.state,
+            DecisionState::DecisionSent
+                | DecisionState::Initiated
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
@@ -1323,6 +1349,19 @@ impl DecisionsHelper {
         );
         if let Some(decision) = self.decisions.get_mut(&id) {
             decision.handle_started_event();
+        }
+    }
+
+    /// Handle a `StartChildWorkflowExecutionFailed` event (the child could not
+    /// be started, e.g. its workflow id was already running). Mirrors Go's
+    /// `decisionsHelper.handleStartChildWorkflowExecutionFailed`.
+    pub fn handle_child_workflow_initiation_failed(&mut self, workflow_id: &str) {
+        let id = DecisionId::new(
+            StateMachineDecisionType::ChildWorkflow,
+            workflow_id.to_string(),
+        );
+        if let Some(decision) = self.decisions.get_mut(&id) {
+            decision.handle_initiation_failed_event();
         }
     }
 
@@ -1808,15 +1847,7 @@ mod activity_state_machine_tests {
             "activity-1".to_string(),
             ScheduleActivityTaskDecisionAttributes {
                 activity_id: "activity-1".to_string(),
-                activity_type: None,
-                task_list: None,
-                input: None,
-                schedule_to_close_timeout_seconds: None,
-                schedule_to_start_timeout_seconds: None,
-                start_to_close_timeout_seconds: None,
-                heartbeat_timeout_seconds: None,
-                retry_policy: None,
-                header: None,
+                ..Default::default()
             },
         )
     }
@@ -2041,22 +2072,8 @@ mod activity_state_machine_tests {
         // A sticky worker already holds the machine in DecisionSent from the
         // decision task that emitted StartChildWorkflowExecution.
         let attrs = StartChildWorkflowExecutionDecisionAttributes {
-            domain: String::new(),
             workflow_id: "child-1".to_string(),
-            workflow_type: None,
-            task_list: None,
-            input: None,
-            execution_start_to_close_timeout_seconds: None,
-            task_start_to_close_timeout_seconds: None,
-            retry_policy: None,
-            cron_schedule: None,
-            header: None,
-            memo: None,
-            search_attributes: None,
-            workflow_id_reuse_policy: None,
-            parent_close_policy: None,
-            control: None,
-            decision_task_completed_event_id: 0,
+            ..Default::default()
         };
         let mut sm = ChildWorkflowDecisionStateMachine::new("child-1".to_string(), attrs);
         sm.handle_decision_sent(); // Created -> DecisionSent

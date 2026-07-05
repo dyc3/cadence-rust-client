@@ -298,29 +298,30 @@ pub struct StartWorkflowOptions {
     /// The caller's trace context / baggage to inject into the request `header`
     /// through the client's configured `ClientOptions::context_propagators`.
     ///
-    /// Rust has no ambient `context.Context`, so this is the explicit analogue
-    /// of Go's `StartWorkflow(ctx, ...)`: Go runs the client's
-    /// `contextPropagators` over `ctx` to build the request header
+    /// This is the explicit analogue of Go's `StartWorkflow(ctx, ...)`: Go runs
+    /// the client's `contextPropagators` over `ctx` to build the request header
     /// (`getWorkflowHeader`). Injected values are merged over any explicit
     /// [`header`](Self::header) entries (injection wins on key conflicts).
     ///
-    /// # Ambient injection source (deferred)
+    /// # Ambient fallback
     ///
-    /// This field is the *only* client-side injection source by design: there
-    /// is deliberately no ambient fallback (a tokio task-local, or reading the
-    /// current OpenTelemetry span) that would populate the header when this
-    /// field is `None`. That ambient source is intentionally deferred to the
-    /// OTel integration surface (issue #152; M2's TD-2 work): the worker-side
-    /// `otel` feature of `crabdance_worker` already installs the W3C
-    /// trace-context propagator as the global OpenTelemetry propagator
-    /// (`crabdance_worker::otel::init_otlp`) and parents spans from incoming
-    /// headers (`set_remote_parent`); the client-side counterpart would read
-    /// the caller's current span through that same global propagator and
-    /// supply it here automatically. Until then, callers tracing with OTel
-    /// should capture their current span's `traceparent` into a
-    /// [`PropagationContext`] (e.g. via
-    /// `crabdance_core::W3CTraceContextPropagator`) and set it on this field
-    /// explicitly.
+    /// When this field is `None`, injection falls back to the ambient
+    /// task-local propagation context — the Rust analogue of Go's
+    /// `ctx`-carried trace context — installed by
+    /// [`crabdance_core::with_propagation_context`] around the client call:
+    ///
+    /// ```ignore
+    /// crabdance_core::with_propagation_context(ctx, client.start_workflow(...)).await
+    /// ```
+    ///
+    /// Setting this field always wins over the ambient scope; setting it to an
+    /// *empty* [`PropagationContext`] explicitly suppresses the ambient
+    /// fallback (nothing is injected). Callers tracing with OpenTelemetry can
+    /// bridge their current span into the ambient scope via
+    /// `crabdance_worker::otel::propagation_context_from_current_span()`
+    /// (feature `otel` — the bridge lives with the OTel dependencies in the
+    /// worker crate so this crate stays OTel-free), or capture the
+    /// `traceparent` into a [`PropagationContext`] manually and set it here.
     pub propagation_context: Option<PropagationContext>,
 }
 
@@ -340,18 +341,25 @@ fn resolve_delay_jitter(options: &StartWorkflowOptions) -> (Option<i32>, Option<
 }
 
 /// Build the wire `header` for a start / signal-with-start request: begin with
-/// the options' explicit `header` entries, then inject the options'
-/// `propagation_context` through the client's configured propagators (injected
-/// values win on key conflicts). Mirrors Go's `getWorkflowHeader`, which builds
-/// the request header by running the client's `contextPropagators` over the
-/// caller's `ctx`. Returns `None` when nothing would be carried, leaving the
-/// header unset on the wire.
+/// the options' explicit `header` entries, then inject the caller's propagation
+/// context through the client's configured propagators (injected values win on
+/// key conflicts). The context is the options' explicit `propagation_context`
+/// when set (even an empty one — an explicit context always suppresses the
+/// ambient fallback); otherwise the ambient task-local context installed by
+/// `crabdance_core::with_propagation_context`, the Rust analogue of the caller
+/// `ctx` that Go's `getWorkflowHeader` runs the client's `contextPropagators`
+/// over. Returns `None` when nothing would be carried, leaving the header unset
+/// on the wire.
 fn build_start_header(
     options: &StartWorkflowOptions,
     propagators: &[Arc<dyn ContextPropagator>],
 ) -> Option<Header> {
     let mut carrier: PropagationCarrier = options.header.clone().unwrap_or_default();
-    if let Some(context) = &options.propagation_context {
+    let context = options
+        .propagation_context
+        .clone()
+        .or_else(crabdance_core::current_propagation_context);
+    if let Some(context) = &context {
         for propagator in propagators {
             propagator.inject(context, &mut carrier);
         }
@@ -2262,6 +2270,98 @@ mod tests {
 
         let empty = StartWorkflowOptions::default();
         assert!(build_start_header(&empty, &[]).is_none());
+    }
+
+    // ---- Ambient propagation-context fallback (#154) ---------------------
+
+    fn w3c_propagators() -> Vec<Arc<dyn ContextPropagator>> {
+        vec![Arc::new(crabdance_core::W3CTraceContextPropagator)]
+    }
+
+    fn traceparent_context(value: &[u8]) -> PropagationContext {
+        let mut context = PropagationContext::new();
+        context.set(crabdance_core::TRACEPARENT_HEADER, value.to_vec());
+        context
+    }
+
+    /// When `StartWorkflowOptions::propagation_context` is unset, injection
+    /// falls back to the ambient task-local context installed by
+    /// `with_propagation_context` — the Rust analogue of Go's `ctx`-carried
+    /// trace context.
+    #[tokio::test]
+    async fn test_build_start_header_falls_back_to_ambient_context() {
+        use crabdance_core::{with_propagation_context, TRACEPARENT_HEADER};
+
+        let options = StartWorkflowOptions::default();
+        let propagators = w3c_propagators();
+
+        let header = with_propagation_context(traceparent_context(b"00-ambient-span-01"), async {
+            build_start_header(&options, &propagators)
+        })
+        .await
+        .expect("ambient context should be injected");
+        assert_eq!(
+            header.fields.get(TRACEPARENT_HEADER),
+            Some(&b"00-ambient-span-01".to_vec())
+        );
+    }
+
+    /// The explicit `propagation_context` field always wins over the ambient
+    /// scope — including an explicitly *empty* context, which suppresses the
+    /// ambient fallback entirely.
+    #[tokio::test]
+    async fn test_build_start_header_explicit_context_wins_over_ambient() {
+        use crabdance_core::{with_propagation_context, TRACEPARENT_HEADER};
+
+        let explicit = StartWorkflowOptions {
+            propagation_context: Some(traceparent_context(b"00-explicit-span-01")),
+            ..Default::default()
+        };
+        let suppressed = StartWorkflowOptions {
+            propagation_context: Some(PropagationContext::new()),
+            ..Default::default()
+        };
+        let propagators = w3c_propagators();
+
+        let (explicit_header, suppressed_header) =
+            with_propagation_context(traceparent_context(b"00-ambient-span-01"), async {
+                (
+                    build_start_header(&explicit, &propagators),
+                    build_start_header(&suppressed, &propagators),
+                )
+            })
+            .await;
+
+        let explicit_header = explicit_header.expect("explicit context should be injected");
+        assert_eq!(
+            explicit_header.fields.get(TRACEPARENT_HEADER),
+            Some(&b"00-explicit-span-01".to_vec()),
+            "explicit propagation_context wins over the ambient scope"
+        );
+        assert!(
+            suppressed_header.is_none(),
+            "an explicitly empty context suppresses the ambient fallback"
+        );
+    }
+
+    /// With neither an explicit nor an ambient context, the header is exactly
+    /// what the options carry: explicit entries pass through untouched, and no
+    /// entries at all leaves the wire header unset.
+    #[tokio::test]
+    async fn test_build_start_header_no_ambient_no_explicit_leaves_header_unchanged() {
+        let mut entries = HashMap::new();
+        entries.insert("x-custom".to_string(), b"kept".to_vec());
+        let options = StartWorkflowOptions {
+            header: Some(entries.clone()),
+            ..Default::default()
+        };
+        let propagators = w3c_propagators();
+
+        let header =
+            build_start_header(&options, &propagators).expect("explicit header passes through");
+        assert_eq!(header.fields, entries);
+
+        assert!(build_start_header(&StartWorkflowOptions::default(), &propagators).is_none());
     }
 
     // ---- complete_activity outcome routing (#58) ------------------------
