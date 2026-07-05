@@ -39,7 +39,8 @@ fn test_workflow_execution_started_conversion() {
         }),
         identity: "test-identity".to_string(),
         continued_execution_run_id: "prev-run-id".to_string(),
-        initiator: 2, // CronSchedule
+        // Wire ContinueAsNewInitiator: Invalid=0, Decider=1, RetryPolicy=2, CronSchedule=3.
+        initiator: pb::ContinueAsNewInitiator::CronSchedule as i32,
         continued_failure: Some(pb::Failure {
             reason: "timeout".to_string(),
             details: b"logs".to_vec(),

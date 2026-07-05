@@ -3,6 +3,8 @@
 use crate::generated as pb;
 use crate::shared as api_types;
 
+use super::helpers::{task_list_kind_from_pb, task_list_kind_to_pb};
+
 // ============================================================================
 // Basic Shared Type Conversions
 // ============================================================================
@@ -53,7 +55,7 @@ impl From<api_types::TaskList> for pb::TaskList {
     fn from(tl: api_types::TaskList) -> Self {
         pb::TaskList {
             name: tl.name,
-            kind: tl.kind as i32,
+            kind: task_list_kind_to_pb(Some(tl.kind)),
         }
     }
 }
@@ -62,10 +64,7 @@ impl From<pb::TaskList> for api_types::TaskList {
     fn from(pb: pb::TaskList) -> Self {
         api_types::TaskList {
             name: pb.name,
-            kind: match pb.kind {
-                1 => api_types::TaskListKind::Sticky,
-                _ => api_types::TaskListKind::Normal,
-            },
+            kind: task_list_kind_from_pb(pb.kind).unwrap_or(api_types::TaskListKind::Normal),
         }
     }
 }
