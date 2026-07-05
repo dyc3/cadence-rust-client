@@ -436,6 +436,7 @@ dependencies = [
  "prost",
  "prost-types",
  "serde",
+ "serde_json",
  "tonic",
  "tonic-build",
 ]
@@ -448,6 +449,7 @@ dependencies = [
  "crabdance_activity",
  "crabdance_core",
  "crabdance_workflow",
+ "futures",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -464,6 +466,7 @@ dependencies = [
  "crabdance_activity",
  "crabdance_core",
  "crabdance_proto",
+ "crabdance_worker",
  "crabdance_workflow",
  "dashmap",
  "dyn-clone",

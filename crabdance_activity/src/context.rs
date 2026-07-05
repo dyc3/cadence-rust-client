@@ -3,7 +3,9 @@
 //! This module provides the API for implementing activities including
 //! heartbeats, context access, and activity information.
 
-use crabdance_core::{DataConverter, JsonDataConverter, ResourceContext, RetryPolicy};
+use crabdance_core::{
+    DataConverter, JsonDataConverter, PropagationContext, ResourceContext, RetryPolicy,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,11 @@ pub struct ActivityContext {
     resources: Option<Arc<dyn std::any::Any + Send + Sync>>,
     // Configured payload converter (the worker injects its own; defaults to JSON)
     converter: Arc<dyn DataConverter>,
+    // Trace context / baggage extracted from the activity task's header through
+    // the worker's configured `ContextPropagator`s (Go propagates the header
+    // into the activity's `context.Context`). Empty when no propagators are
+    // configured or the task carried no header.
+    propagation: PropagationContext,
 }
 
 impl ActivityContext {
@@ -40,6 +47,7 @@ impl ActivityContext {
             runtime,
             resources: None,
             converter: Arc::new(JsonDataConverter),
+            propagation: PropagationContext::new(),
         }
     }
 
@@ -89,6 +97,7 @@ impl ActivityContext {
             runtime: None, // Local activities don't have runtime
             resources: None,
             converter: Arc::new(JsonDataConverter),
+            propagation: PropagationContext::new(),
         }
     }
 
@@ -123,6 +132,7 @@ impl ActivityContext {
             runtime,
             resources: Some(resources),
             converter: Arc::new(JsonDataConverter),
+            propagation: PropagationContext::new(),
         }
     }
 
@@ -131,6 +141,21 @@ impl ActivityContext {
     pub fn with_converter(mut self, converter: Arc<dyn DataConverter>) -> Self {
         self.converter = converter;
         self
+    }
+
+    /// Set the propagated trace context / baggage extracted from the activity
+    /// task's header (the worker calls this after running the task header
+    /// through its configured `ContextPropagator`s).
+    pub fn set_propagation_context(&mut self, propagation: PropagationContext) {
+        self.propagation = propagation;
+    }
+
+    /// The propagated trace context / baggage available to this activity —
+    /// e.g. a W3C `traceparent` set at StartWorkflow and carried through the
+    /// workflow's outbound activity header. Empty when the worker has no
+    /// propagators configured or the task carried no header.
+    pub fn propagation_context(&self) -> &PropagationContext {
+        &self.propagation
     }
 
     /// Borrow the configured payload converter.

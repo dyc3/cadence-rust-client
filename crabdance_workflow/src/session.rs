@@ -9,26 +9,48 @@
 //! 1. [`create_session`](crate::context::WorkflowContext::create_session) schedules
 //!    an internal **creation activity** on a creation task list
 //!    (`{base}__internal_session_creation`). A session worker picks it up, acquires
-//!    a concurrency token, and **returns** the host-specific *resource task list*
-//!    (`{resourceID}@{host}`).
+//!    a concurrency token, and **signals** the workflow (on a channel named by the
+//!    session id) with the host-specific *resource task list*
+//!    (`{resourceID}@{host}`). The creation activity then stays running,
+//!    heartbeating for the session's lifetime; it only completes once the session
+//!    is completed (Go's long-running `sessionCreationActivity`).
 //! 2. Activities run with [`execute_activity_in_session`](crate::context::WorkflowContext::execute_activity_in_session)
 //!    are scheduled on that resource task list, so only the session's worker picks
 //!    them up — they all run on the same host.
 //! 3. [`complete_session`](crate::context::WorkflowContext::complete_session) runs an
-//!    internal **completion activity** on the resource task list to release the token.
+//!    internal **completion activity** on the resource task list; on the worker it
+//!    notifies the running creation activity to finish, which releases the token.
+//!
+//! **Worker-death detection:** because the creation activity heartbeats, a session
+//! worker dying mid-session makes the server fail the creation activity with a
+//! heartbeat timeout. The workflow observes that failure through the still-pending
+//! creation-activity future and marks the session **failed** (Go's creation-future
+//! watcher); [`execute_activity_in_session`](crate::context::WorkflowContext::execute_activity_in_session)
+//! on a failed session then returns [`SessionFailedError`] without scheduling
+//! anything (Go's `ErrSessionFailed`). The dead worker's concurrency token is
+//! released in-worker by an RAII guard when the creation activity ends for any
+//! reason, and server-side by the activity slot freeing.
 //!
 //! Concurrency is bounded by the session worker's token bucket
 //! (`max_concurrent_session_execution_size`): `create_session` fails with
 //! "too many outstanding sessions" once the worker is full.
 //!
-//! > **Simplification vs. Go:** the creation activity here signals back and returns
-//! > rather than long-running-heartbeating, so worker-death is not auto-detected as
-//! > a failed session. Tracked as a follow-up; the create/route/complete + bounded
-//! > concurrency contract is complete.
+//! The in-memory test environment resolves the creation activity immediately with
+//! the [`SessionCreationResponse`] as its *result* (like Go's
+//! `sessionCreationActivityForTest`, which is short-running so it does not block
+//! auto-fired timers); session establishment accepts either the signal or the
+//! result form.
 
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::future::{DefaultWorkflowError, WorkflowError};
 
 /// Name of the internal activity that establishes a session on a worker.
 pub const SESSION_CREATION_ACTIVITY: &str = "internalSessionCreationActivity";
@@ -48,6 +70,29 @@ pub fn resource_specific_tasklist(resource_id: &str, host: &str) -> String {
     format!("{resource_id}@{host}")
 }
 
+/// The error returned when executing an activity in a session that has failed
+/// (its worker died and the creation activity heartbeat-timed out) — Go's
+/// `ErrSessionFailed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("session has failed")]
+pub struct SessionFailedError;
+
+/// Build the [`DefaultWorkflowError`] carrying a [`SessionFailedError`], as
+/// returned by
+/// [`execute_activity_in_session`](crate::context::WorkflowContext::execute_activity_in_session)
+/// on a failed session.
+pub fn session_failed_error() -> DefaultWorkflowError {
+    WorkflowError::Generic(Arc::new(SessionFailedError))
+}
+
+/// Whether `err` is the session-failed error (Go's `err == ErrSessionFailed`).
+pub fn is_session_failed_error(err: &DefaultWorkflowError) -> bool {
+    matches!(
+        err,
+        WorkflowError::Generic(e) if e.downcast_ref::<SessionFailedError>().is_some()
+    )
+}
+
 /// Options for creating a session (Go's `SessionOptions`).
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -55,7 +100,9 @@ pub struct SessionOptions {
     pub execution_timeout: Duration,
     /// Maximum time session creation may take before failing.
     pub creation_timeout: Duration,
-    /// Heartbeat timeout for the creation activity (default 20s).
+    /// Heartbeat timeout for the creation activity (default 20s). If the session
+    /// worker misses heartbeats for this long (e.g. it died), the server fails the
+    /// creation activity and the session is marked failed.
     pub heartbeat_timeout: Duration,
 }
 
@@ -77,7 +124,36 @@ pub enum SessionState {
     Closed,
 }
 
+/// The still-pending creation-activity future retained after session
+/// establishment, watched for a later failure (worker death → heartbeat
+/// timeout).
+pub(crate) type CreationFuture =
+    Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>;
+
+/// State shared between every clone of a [`SessionInfo`]: the lifecycle state and
+/// the pending creation-activity future whose resolution drives Open → Failed.
+struct SessionShared {
+    state: Mutex<SessionState>,
+    /// `Some` while the (long-running) creation activity is still in flight;
+    /// `None` once it resolved, was cleared by `complete_session`, or when the
+    /// session was established from a short-running creation activity's result
+    /// (the in-memory test environment).
+    creation: Mutex<Option<CreationFuture>>,
+}
+
+impl fmt::Debug for SessionShared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionShared")
+            .field("state", &*self.state.lock().unwrap())
+            .field("creation_pending", &self.creation.lock().unwrap().is_some())
+            .finish()
+    }
+}
+
 /// Information about a created session.
+///
+/// Clones share lifecycle state: once the session fails (its worker died) or is
+/// completed, every clone observes the transition through [`state`](Self::state).
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
     /// Unique session id (a `SideEffect`-stable uuid).
@@ -88,11 +164,90 @@ pub struct SessionInfo {
     pub resource_id: String,
     /// The host-specific task list the session's activities are pinned to.
     pub tasklist: String,
-    /// Current lifecycle state.
-    pub state: SessionState,
+    shared: Arc<SessionShared>,
 }
 
 impl SessionInfo {
+    /// A newly-established (open) session.
+    pub(crate) fn open(
+        session_id: String,
+        host_name: String,
+        resource_id: String,
+        tasklist: String,
+    ) -> Self {
+        Self {
+            session_id,
+            host_name,
+            resource_id,
+            tasklist,
+            shared: Arc::new(SessionShared {
+                state: Mutex::new(SessionState::Open),
+                creation: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Current lifecycle state.
+    ///
+    /// Observing the state also checks the still-pending creation activity: if it
+    /// has failed with a non-cancellation error (e.g. a heartbeat timeout because
+    /// the session worker died), the session transitions to
+    /// [`SessionState::Failed`] — the Rust analogue of Go's coroutine watching the
+    /// creation future.
+    pub fn state(&self) -> SessionState {
+        self.check_creation_activity();
+        *self.shared.state.lock().unwrap()
+    }
+
+    /// Retain the still-running creation activity's future so a later failure
+    /// (worker death → heartbeat timeout) marks the session failed.
+    pub(crate) fn attach_creation_future(&self, future: CreationFuture) {
+        *self.shared.creation.lock().unwrap() = Some(future);
+    }
+
+    /// Mark the session closed and stop watching the creation activity (it
+    /// completes on its own once the worker observes the completion activity).
+    pub(crate) fn mark_closed(&self) {
+        *self.shared.creation.lock().unwrap() = None;
+        *self.shared.state.lock().unwrap() = SessionState::Closed;
+    }
+
+    /// Poll the retained creation-activity future (without blocking): a resolved
+    /// failure that is not a cancellation means the session worker is gone
+    /// (heartbeat timeout / execution timeout), so the session is marked failed.
+    /// Mirrors Go's `createSession` watcher, which ignores `CanceledError` (the
+    /// creation activity is cancelled as part of normal completion).
+    fn check_creation_activity(&self) {
+        let mut slot = self.shared.creation.lock().unwrap();
+        let Some(future) = slot.as_mut() else {
+            return;
+        };
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        match future.as_mut().poll(&mut cx) {
+            Poll::Pending => {}
+            Poll::Ready(result) => {
+                *slot = None;
+                drop(slot);
+                match result {
+                    // Completed normally: the session ended through
+                    // complete_session, which owns the Closed transition.
+                    Ok(_) => {}
+                    // Cancelled: normal teardown, not a failure.
+                    Err(err) if err.is_cancelled() => {}
+                    // Any other failure — heartbeat timeout on worker death,
+                    // execution timeout — fails the session.
+                    Err(_) => {
+                        let mut state = self.shared.state.lock().unwrap();
+                        if *state == SessionState::Open {
+                            *state = SessionState::Failed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A token that [`recreate_session`](crate::context::WorkflowContext::recreate_session)
     /// can use to re-establish a session on the same worker (carries the resource
     /// task list, as in Go's `GetRecreateToken`).
@@ -116,4 +271,291 @@ pub struct SessionCreationResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RecreateToken {
     pub tasklist: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::future::{ActivityFailureInfo, ActivityFailureType};
+
+    use super::*;
+
+    fn open_session() -> SessionInfo {
+        SessionInfo::open(
+            "session-1".to_string(),
+            "host-a".to_string(),
+            "res-7".to_string(),
+            "res-7@host-a".to_string(),
+        )
+    }
+
+    fn heartbeat_timeout_failure() -> DefaultWorkflowError {
+        WorkflowError::ActivityFailed(ActivityFailureInfo {
+            failure_type: ActivityFailureType::Timeout(crate::future::TimeoutType::Heartbeat),
+            message: "activity heartbeat timed out".to_string(),
+            details: None,
+            retryable: false,
+        })
+    }
+
+    /// Worker death: the long-running creation activity fails with a heartbeat
+    /// timeout, and the session transitions Open → Failed the next time its state
+    /// is observed (Go: the creation-future watcher setting sessionStateFailed).
+    #[test]
+    fn test_creation_activity_heartbeat_timeout_marks_session_failed() {
+        let session = open_session();
+        assert_eq!(session.state(), SessionState::Open);
+
+        session.attach_creation_future(Box::pin(async { Err(heartbeat_timeout_failure()) }));
+
+        assert_eq!(session.state(), SessionState::Failed);
+        // Clones share the state: a copy the workflow kept sees the failure too.
+        assert_eq!(session.clone().state(), SessionState::Failed);
+    }
+
+    /// A cancelled creation activity is normal teardown, not a failure (Go
+    /// ignores `CanceledError` in the watcher).
+    #[test]
+    fn test_cancelled_creation_activity_does_not_fail_session() {
+        let session = open_session();
+        session.attach_creation_future(Box::pin(async { Err(WorkflowError::cancelled()) }));
+        assert_eq!(session.state(), SessionState::Open);
+    }
+
+    /// A creation activity that completes normally (the session was completed)
+    /// leaves the state to `complete_session`'s Closed transition.
+    #[test]
+    fn test_completed_creation_activity_leaves_state_untouched() {
+        let session = open_session();
+        session.attach_creation_future(Box::pin(async { Ok(Vec::new()) }));
+        assert_eq!(session.state(), SessionState::Open);
+
+        session.mark_closed();
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    /// A still-pending creation activity keeps the session open.
+    #[test]
+    fn test_pending_creation_activity_keeps_session_open() {
+        let session = open_session();
+        session.attach_creation_future(Box::pin(std::future::pending()));
+        assert_eq!(session.state(), SessionState::Open);
+        assert_eq!(session.state(), SessionState::Open, "repeat polls are safe");
+    }
+
+    #[test]
+    fn test_session_failed_error_predicate() {
+        let err = session_failed_error();
+        assert!(is_session_failed_error(&err));
+        assert_eq!(err.to_string(), "Generic error: session has failed");
+
+        assert!(!is_session_failed_error(&WorkflowError::message(
+            "session has failed" // same text, but not the typed error
+        )));
+        assert!(!is_session_failed_error(&WorkflowError::cancelled()));
+    }
+
+    // ------------------------------------------------------------------------------
+    // Driver-level tests: session establishment via the worker's signal, and the
+    // failed-session contract of execute_activity_in_session.
+    // ------------------------------------------------------------------------------
+
+    use crabdance_core::{WorkflowExecution, WorkflowInfo, WorkflowType};
+
+    use crate::commands::WorkflowCommand;
+    use crate::context::WorkflowContext;
+    use crate::driver::{
+        CommandRecord, CommandResolver, DriverOutcome, Resolution, WorkflowDriver,
+    };
+
+    fn test_workflow_info() -> WorkflowInfo {
+        WorkflowInfo {
+            workflow_execution: WorkflowExecution {
+                workflow_id: "wf-1".to_string(),
+                run_id: "run-1".to_string(),
+            },
+            workflow_type: WorkflowType {
+                name: "SessionTestWorkflow".to_string(),
+            },
+            task_list: "session-tl".to_string(),
+            start_time: chrono::Utc::now(),
+            execution_start_to_close_timeout: Duration::from_secs(3600),
+            task_start_to_close_timeout: Duration::from_secs(10),
+            attempt: 1,
+            continued_execution_run_id: None,
+            parent_workflow_execution: None,
+            cron_schedule: None,
+            memo: None,
+            search_attributes: None,
+            domain: String::new(),
+            original_run_id: None,
+            parent_workflow_domain: None,
+            retry_policy: None,
+            first_execution_run_id: None,
+            binary_checksum: None,
+            decision_started_event_id: 0,
+            history_bytes_server: 0,
+            history_count: 0,
+            total_history_bytes: 0,
+            last_completion_result: None,
+        }
+    }
+
+    /// Emulates the real (long-running) session worker: the creation activity
+    /// never resolves as a result; instead the "worker" signals the workflow on
+    /// the session-id channel with the creation response. Every other activity
+    /// echoes its type.
+    struct FakeSessionWorker {
+        ctx: Arc<Mutex<Option<WorkflowContext>>>,
+        response: SessionCreationResponse,
+    }
+
+    impl CommandResolver for FakeSessionWorker {
+        fn resolve(&self, command: &WorkflowCommand) -> Resolution {
+            match command {
+                WorkflowCommand::ScheduleActivity(c)
+                    if c.activity_type == SESSION_CREATION_ACTIVITY =>
+                {
+                    let session_id = String::from_utf8(c.args.clone().unwrap_or_default()).unwrap();
+                    let payload = serde_json::to_vec(&self.response).unwrap();
+                    self.ctx
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("context slot filled before run")
+                        .add_signal(&session_id, payload);
+                    // Long-running: the creation activity stays in flight for the
+                    // session's lifetime.
+                    Resolution::Blocked
+                }
+                WorkflowCommand::ScheduleActivity(c) => {
+                    Resolution::Done(Ok(c.activity_type.clone().into_bytes()))
+                }
+                _ => Resolution::Blocked,
+            }
+        }
+    }
+
+    /// End-to-end (in-memory) establishment against a long-running creation
+    /// activity: the session is established from the worker's *signal* (not the
+    /// activity result), in-session activities pin to the signalled resource task
+    /// list, and complete_session closes the session without waiting for the
+    /// still-pending creation activity.
+    #[test]
+    fn test_create_session_establishes_via_worker_signal() {
+        let ctx_slot: Arc<Mutex<Option<WorkflowContext>>> = Arc::new(Mutex::new(None));
+        let resolver = Arc::new(FakeSessionWorker {
+            ctx: ctx_slot.clone(),
+            response: SessionCreationResponse {
+                tasklist: "res-9@host-b".to_string(),
+                host_name: "host-b".to_string(),
+                resource_id: "res-9".to_string(),
+            },
+        });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+        *ctx_slot.lock().unwrap() = Some(ctx.clone());
+
+        let outcome = driver.run(async move {
+            let session = ctx.create_session("", SessionOptions::default()).await?;
+            assert_eq!(session.tasklist, "res-9@host-b");
+            assert_eq!(session.host_name, "host-b");
+            assert_eq!(session.state(), SessionState::Open);
+
+            let out = ctx
+                .execute_activity_in_session(&session, "work", None, Default::default())
+                .await?;
+
+            ctx.complete_session(&session).await;
+            assert_eq!(session.state(), SessionState::Closed);
+            assert!(ctx.get_session_info().is_none());
+            Ok(out)
+        });
+
+        match outcome {
+            DriverOutcome::Completed(Ok(out)) => assert_eq!(out, b"work".to_vec()),
+            other => panic!("expected completion, got {other:?}"),
+        }
+    }
+
+    /// A creation activity that fails before establishment (e.g. schedule-to-start
+    /// / heartbeat timeout because no session worker is alive) surfaces as a
+    /// create_session error.
+    #[test]
+    fn test_create_session_fails_when_creation_activity_fails() {
+        let resolver = Arc::new(|command: &WorkflowCommand| match command {
+            WorkflowCommand::ScheduleActivity(c)
+                if c.activity_type == SESSION_CREATION_ACTIVITY =>
+            {
+                Resolution::Done(Err(heartbeat_timeout_failure()))
+            }
+            _ => Resolution::Blocked,
+        });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            match ctx.create_session("", SessionOptions::default()).await {
+                Ok(_) => panic!("session creation must fail"),
+                Err(e) => {
+                    assert!(matches!(e, WorkflowError::ActivityFailed(_)));
+                    Ok(Vec::new())
+                }
+            }
+        });
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+    }
+
+    /// The failed-session contract (issue #43 acceptance): after the creation
+    /// activity fails with a heartbeat timeout (worker death), the session is
+    /// Failed and execute_activity_in_session returns the session-failed error
+    /// without scheduling anything or consuming a sequence number.
+    #[test]
+    fn test_execute_activity_in_failed_session_returns_session_failed() {
+        let resolver = Arc::new(|command: &WorkflowCommand| match command {
+            WorkflowCommand::ScheduleActivity(c) => {
+                Resolution::Done(Ok(c.activity_type.clone().into_bytes()))
+            }
+            _ => Resolution::Blocked,
+        });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            // An established session whose worker has died: the retained creation
+            // future resolves with a heartbeat-timeout failure.
+            let session = SessionInfo::open(
+                "sess-dead".to_string(),
+                "host-a".to_string(),
+                "res-7".to_string(),
+                "res-7@host-a".to_string(),
+            );
+            session.attach_creation_future(Box::pin(async { Err(heartbeat_timeout_failure()) }));
+
+            let err = ctx
+                .execute_activity_in_session(&session, "pinned", None, Default::default())
+                .await
+                .expect_err("failed session must not schedule the activity");
+            assert!(is_session_failed_error(&err), "got {err:?}");
+            assert_eq!(session.state(), SessionState::Failed);
+
+            // complete_session on a failed session is a no-op (Go semantics).
+            ctx.complete_session(&session).await;
+            assert_eq!(session.state(), SessionState::Failed);
+
+            ctx.execute_activity("after", None, Default::default())
+                .await?;
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        // The failed in-session call consumed no sequence number and scheduled
+        // nothing: the only command is the follow-up activity at id "0".
+        assert_eq!(
+            driver.recorded_commands(),
+            vec![CommandRecord::ScheduleActivity {
+                activity_id: "0".to_string(),
+                activity_type: "after".to_string(),
+            }]
+        );
+    }
 }

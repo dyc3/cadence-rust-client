@@ -20,6 +20,7 @@ use crabdance_worker::handlers::decision::StickyConfig;
 use crabdance_worker::handlers::DecisionTaskHandler;
 use crabdance_worker::local_activity_queue::LocalActivityQueue;
 use crabdance_worker::registry::{Registry, Workflow, WorkflowErrorDefault, WorkflowRegistry};
+use crabdance_worker::test_support::{Stubbed, WorkflowServiceStub};
 use crabdance_worker::WorkerOptions;
 use crabdance_workflow::context::WorkflowContext;
 
@@ -54,26 +55,10 @@ fn immediate_history() -> Vec<HistoryEvent> {
             workflow_type: Some(WorkflowType {
                 name: "ImmediateWorkflow".to_string(),
             }),
-            parent_workflow_execution: None,
-            task_list: None,
-            input: vec![],
             execution_start_to_close_timeout_seconds: 10,
             task_start_to_close_timeout_seconds: 10,
             identity: "test".to_string(),
-            continued_execution_run_id: None,
-            initiator: None,
-            continued_failure_details: None,
-            last_completion_result: None,
-            parent_workflow_domain: None,
-            original_execution_run_id: None,
-            first_execution_run_id: None,
-            retry_policy: None,
-            attempt: 0,
-            expiration_timestamp: None,
-            cron_schedule: None,
-            first_decision_task_backoff_seconds: 0,
-            memo: None,
-            search_attributes: None,
+            ..Default::default()
         }),
     ));
 
@@ -147,13 +132,11 @@ impl InlineTaskService {
 }
 
 #[async_trait::async_trait]
-impl WorkflowService for InlineTaskService {
-    type Error = TransportError;
-
+impl WorkflowServiceStub for InlineTaskService {
     async fn respond_decision_task_completed(
         &self,
         request: RespondDecisionTaskCompletedRequest,
-    ) -> Result<RespondDecisionTaskCompletedResponse, Self::Error> {
+    ) -> Result<RespondDecisionTaskCompletedResponse, TransportError> {
         let mut tokens = self.completed_tokens.lock().unwrap();
         let is_first = tokens.is_empty();
         tokens.push(request.task_token);
@@ -168,201 +151,9 @@ impl WorkflowService for InlineTaskService {
         };
         Ok(RespondDecisionTaskCompletedResponse { decision_task })
     }
-
-    // Everything below is unused by this test; `unimplemented!` keeps the mock
-    // focused on the completion path under test.
-    async fn start_workflow_execution(
-        &self,
-        _r: StartWorkflowExecutionRequest,
-    ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn signal_workflow_execution(
-        &self,
-        _r: SignalWorkflowExecutionRequest,
-    ) -> Result<SignalWorkflowExecutionResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn signal_with_start_workflow_execution(
-        &self,
-        _r: SignalWithStartWorkflowExecutionRequest,
-    ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn request_cancel_workflow_execution(
-        &self,
-        _r: RequestCancelWorkflowExecutionRequest,
-    ) -> Result<RequestCancelWorkflowExecutionResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn terminate_workflow_execution(
-        &self,
-        _r: TerminateWorkflowExecutionRequest,
-    ) -> Result<TerminateWorkflowExecutionResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn query_workflow(
-        &self,
-        _r: QueryWorkflowRequest,
-    ) -> Result<QueryWorkflowResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn poll_for_decision_task(
-        &self,
-        _r: PollForDecisionTaskRequest,
-    ) -> Result<PollForDecisionTaskResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn respond_decision_task_failed(
-        &self,
-        _r: RespondDecisionTaskFailedRequest,
-    ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn respond_query_task_completed(
-        &self,
-        _r: RespondQueryTaskCompletedRequest,
-    ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn poll_for_activity_task(
-        &self,
-        _r: PollForActivityTaskRequest,
-    ) -> Result<PollForActivityTaskResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn record_activity_task_heartbeat(
-        &self,
-        _r: RecordActivityTaskHeartbeatRequest,
-    ) -> Result<RecordActivityTaskHeartbeatResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn respond_activity_task_completed(
-        &self,
-        _r: RespondActivityTaskCompletedRequest,
-    ) -> Result<RespondActivityTaskCompletedResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn respond_activity_task_failed(
-        &self,
-        _r: RespondActivityTaskFailedRequest,
-    ) -> Result<RespondActivityTaskFailedResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn respond_activity_task_canceled(
-        &self,
-        _r: RespondActivityTaskCanceledRequest,
-    ) -> Result<RespondActivityTaskCanceledResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn get_workflow_execution_history(
-        &self,
-        _r: GetWorkflowExecutionHistoryRequest,
-    ) -> Result<GetWorkflowExecutionHistoryResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn describe_workflow_execution(
-        &self,
-        _r: DescribeWorkflowExecutionRequest,
-    ) -> Result<DescribeWorkflowExecutionResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn list_open_workflow_executions(
-        &self,
-        _r: ListOpenWorkflowExecutionsRequest,
-    ) -> Result<ListOpenWorkflowExecutionsResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn list_closed_workflow_executions(
-        &self,
-        _r: ListClosedWorkflowExecutionsRequest,
-    ) -> Result<ListClosedWorkflowExecutionsResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn register_domain(&self, _r: RegisterDomainRequest) -> Result<(), Self::Error> {
-        unimplemented!()
-    }
-    async fn describe_domain(
-        &self,
-        _r: DescribeDomainRequest,
-    ) -> Result<DescribeDomainResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn update_domain(
-        &self,
-        _r: UpdateDomainRequest,
-    ) -> Result<UpdateDomainResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn failover_domain(
-        &self,
-        _r: FailoverDomainRequest,
-    ) -> Result<FailoverDomainResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn respond_activity_task_completed_by_id(
-        &self,
-        _r: RespondActivityTaskCompletedByIdRequest,
-    ) -> Result<RespondActivityTaskCompletedByIdResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn respond_activity_task_failed_by_id(
-        &self,
-        _r: RespondActivityTaskFailedByIdRequest,
-    ) -> Result<RespondActivityTaskFailedByIdResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn respond_activity_task_canceled_by_id(
-        &self,
-        _r: RespondActivityTaskCanceledByIdRequest,
-    ) -> Result<RespondActivityTaskCanceledByIdResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn record_activity_task_heartbeat_by_id(
-        &self,
-        _r: RecordActivityTaskHeartbeatByIdRequest,
-    ) -> Result<RecordActivityTaskHeartbeatByIdResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn scan_workflow_executions(
-        &self,
-        _r: ScanWorkflowExecutionsRequest,
-    ) -> Result<ScanWorkflowExecutionsResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn count_workflow_executions(
-        &self,
-        _r: CountWorkflowExecutionsRequest,
-    ) -> Result<CountWorkflowExecutionsResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn get_search_attributes(
-        &self,
-        _r: GetSearchAttributesRequest,
-    ) -> Result<GetSearchAttributesResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn reset_workflow_execution(
-        &self,
-        _r: ResetWorkflowExecutionRequest,
-    ) -> Result<ResetWorkflowExecutionResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn describe_task_list(
-        &self,
-        _r: DescribeTaskListRequest,
-    ) -> Result<DescribeTaskListResponse, Self::Error> {
-        unimplemented!()
-    }
-    async fn refresh_workflow_tasks(
-        &self,
-        _r: RefreshWorkflowTasksRequest,
-    ) -> Result<RefreshWorkflowTasksResponse, Self::Error> {
-        unimplemented!()
-    }
 }
 
-fn build_handler(service: Arc<InlineTaskService>) -> DecisionTaskHandler {
+fn build_handler(service: Arc<Stubbed<InlineTaskService>>) -> DecisionTaskHandler {
     let registry = WorkflowRegistry::new();
     registry.register_workflow("ImmediateWorkflow", Box::new(ImmediateWorkflow));
     let registry = Arc::new(registry);
@@ -390,7 +181,7 @@ fn build_handler(service: Arc<InlineTaskService>) -> DecisionTaskHandler {
 
 #[tokio::test]
 async fn test_inline_decision_task_returned_on_completion_is_executed() {
-    let service = Arc::new(InlineTaskService::new(b"token-2".to_vec()));
+    let service = Arc::new(Stubbed(InlineTaskService::new(b"token-2".to_vec())));
     let handler = build_handler(service.clone());
 
     let response = handler
@@ -415,212 +206,26 @@ async fn test_completion_request_sets_return_new_decision_task_when_sticky() {
     // setting `return_new_decision_task`; capture the flag via a recording service.
     struct FlagService(Mutex<Option<bool>>);
 
-    #[async_trait::async_trait]
-    impl WorkflowService for FlagService {
-        type Error = TransportError;
+    impl FlagService {
+        fn recorded(&self) -> Option<bool> {
+            *self.0.lock().unwrap()
+        }
+    }
 
+    #[async_trait::async_trait]
+    impl WorkflowServiceStub for FlagService {
         async fn respond_decision_task_completed(
             &self,
             request: RespondDecisionTaskCompletedRequest,
-        ) -> Result<RespondDecisionTaskCompletedResponse, Self::Error> {
+        ) -> Result<RespondDecisionTaskCompletedResponse, TransportError> {
             *self.0.lock().unwrap() = Some(request.return_new_decision_task);
             Ok(RespondDecisionTaskCompletedResponse {
                 decision_task: None,
             })
         }
-
-        async fn start_workflow_execution(
-            &self,
-            _r: StartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn signal_workflow_execution(
-            &self,
-            _r: SignalWorkflowExecutionRequest,
-        ) -> Result<SignalWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn signal_with_start_workflow_execution(
-            &self,
-            _r: SignalWithStartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn request_cancel_workflow_execution(
-            &self,
-            _r: RequestCancelWorkflowExecutionRequest,
-        ) -> Result<RequestCancelWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn terminate_workflow_execution(
-            &self,
-            _r: TerminateWorkflowExecutionRequest,
-        ) -> Result<TerminateWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn query_workflow(
-            &self,
-            _r: QueryWorkflowRequest,
-        ) -> Result<QueryWorkflowResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_decision_task(
-            &self,
-            _r: PollForDecisionTaskRequest,
-        ) -> Result<PollForDecisionTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_failed(
-            &self,
-            _r: RespondDecisionTaskFailedRequest,
-        ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_query_task_completed(
-            &self,
-            _r: RespondQueryTaskCompletedRequest,
-        ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_activity_task(
-            &self,
-            _r: PollForActivityTaskRequest,
-        ) -> Result<PollForActivityTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat(
-            &self,
-            _r: RecordActivityTaskHeartbeatRequest,
-        ) -> Result<RecordActivityTaskHeartbeatResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_completed(
-            &self,
-            _r: RespondActivityTaskCompletedRequest,
-        ) -> Result<RespondActivityTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_failed(
-            &self,
-            _r: RespondActivityTaskFailedRequest,
-        ) -> Result<RespondActivityTaskFailedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_canceled(
-            &self,
-            _r: RespondActivityTaskCanceledRequest,
-        ) -> Result<RespondActivityTaskCanceledResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn get_workflow_execution_history(
-            &self,
-            _r: GetWorkflowExecutionHistoryRequest,
-        ) -> Result<GetWorkflowExecutionHistoryResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_workflow_execution(
-            &self,
-            _r: DescribeWorkflowExecutionRequest,
-        ) -> Result<DescribeWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_open_workflow_executions(
-            &self,
-            _r: ListOpenWorkflowExecutionsRequest,
-        ) -> Result<ListOpenWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_closed_workflow_executions(
-            &self,
-            _r: ListClosedWorkflowExecutionsRequest,
-        ) -> Result<ListClosedWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn register_domain(&self, _r: RegisterDomainRequest) -> Result<(), Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_domain(
-            &self,
-            _r: DescribeDomainRequest,
-        ) -> Result<DescribeDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn update_domain(
-            &self,
-            _r: UpdateDomainRequest,
-        ) -> Result<UpdateDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn failover_domain(
-            &self,
-            _r: FailoverDomainRequest,
-        ) -> Result<FailoverDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_completed_by_id(
-            &self,
-            _r: RespondActivityTaskCompletedByIdRequest,
-        ) -> Result<RespondActivityTaskCompletedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_failed_by_id(
-            &self,
-            _r: RespondActivityTaskFailedByIdRequest,
-        ) -> Result<RespondActivityTaskFailedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_canceled_by_id(
-            &self,
-            _r: RespondActivityTaskCanceledByIdRequest,
-        ) -> Result<RespondActivityTaskCanceledByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat_by_id(
-            &self,
-            _r: RecordActivityTaskHeartbeatByIdRequest,
-        ) -> Result<RecordActivityTaskHeartbeatByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn scan_workflow_executions(
-            &self,
-            _r: ScanWorkflowExecutionsRequest,
-        ) -> Result<ScanWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn count_workflow_executions(
-            &self,
-            _r: CountWorkflowExecutionsRequest,
-        ) -> Result<CountWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn get_search_attributes(
-            &self,
-            _r: GetSearchAttributesRequest,
-        ) -> Result<GetSearchAttributesResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn reset_workflow_execution(
-            &self,
-            _r: ResetWorkflowExecutionRequest,
-        ) -> Result<ResetWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_task_list(
-            &self,
-            _r: DescribeTaskListRequest,
-        ) -> Result<DescribeTaskListResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn refresh_workflow_tasks(
-            &self,
-            _r: RefreshWorkflowTasksRequest,
-        ) -> Result<RefreshWorkflowTasksResponse, Self::Error> {
-            unimplemented!()
-        }
     }
 
-    let service = Arc::new(FlagService(Mutex::new(None)));
+    let service = Arc::new(Stubbed(FlagService(Mutex::new(None))));
 
     let registry = WorkflowRegistry::new();
     registry.register_workflow("ImmediateWorkflow", Box::new(ImmediateWorkflow));
@@ -650,5 +255,5 @@ async fn test_completion_request_sets_return_new_decision_task_when_sticky() {
         .await
         .expect("handle should succeed");
 
-    assert_eq!(*service.0.lock().unwrap(), Some(true));
+    assert_eq!(service.recorded(), Some(true));
 }

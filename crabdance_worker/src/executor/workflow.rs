@@ -3,7 +3,7 @@ use crate::executor::live_local_activities::LiveLocalActivities;
 use crate::executor::replay::ReplayEngine;
 use crate::local_activity_queue::{LocalActivityQueue, LocalActivityResult};
 use crate::registry::Registry;
-use crate::replay_verifier::match_replay_with_history;
+use crate::replay_verifier::{extra_decision_error, mismatch_error, missing_decision_error};
 use crate::{NonDeterministicWorkflowPolicy, WorkerOptions};
 use crabdance_core::{
     CadenceError, DataConverter, InterceptorChain, InterceptorContext, JsonDataConverter,
@@ -1006,6 +1006,14 @@ pub struct WorkflowExecutor {
     /// The domain this worker is registered under. Mirrors Go's `wth.domain`,
     /// which `createWorkflowContext` copies into `WorkflowInfo.Domain`.
     domain: String,
+    /// Strict replay matching (Go's `isDecisionMatchEvent` `strictMode` flag):
+    /// when set, engines built by this executor also compare payload-level
+    /// decision/event fields at claim time. Defaults to `false` so live-worker
+    /// behavior is unchanged; the offline replayer threads its strict-mode
+    /// option through [`with_replay_strict_mode`].
+    ///
+    /// [`with_replay_strict_mode`]: WorkflowExecutor::with_replay_strict_mode
+    replay_strict_mode: bool,
     /// In-flight local-activity result receivers carried across a heartbeated
     /// decision task, keyed by execution then by activity id (Go's laResultCh
     /// continuation via the worker-global laTunnel).
@@ -1044,6 +1052,13 @@ pub struct WorkflowExecution {
     /// instead of falling back to `None` (Go keeps the input on the cached
     /// `workflowExecutionContextImpl`).
     pub args: Option<Vec<u8>>,
+    /// The propagation context extracted from the started event's `header`
+    /// through the worker's configured `ContextPropagator`s when the execution
+    /// was first built from full history. Cached so a later sticky decision
+    /// task — whose incremental slice has no started event — re-seeds the
+    /// workflow's propagation context identically (Go keeps the header on the
+    /// cached `workflowExecutionContextImpl`).
+    pub propagation_seed: crabdance_core::PropagationContext,
 }
 
 /// A decision that closes or restarts the workflow execution: after emitting
@@ -1090,9 +1105,21 @@ impl WorkflowExecutor {
             resources,
             data_converter: Arc::new(JsonDataConverter),
             domain: String::new(),
+            replay_strict_mode: false,
             live_local_activities: LiveLocalActivities::new(),
             service: None,
         }
+    }
+
+    /// Enable/disable strict replay matching (Go's `isDecisionMatchEvent`
+    /// `strictMode` flag) on the engines this executor builds. Defaults to
+    /// non-strict, matching the live worker; the offline replayer sets it from
+    /// [`WorkflowReplayer::with_strict_mode`].
+    ///
+    /// [`WorkflowReplayer::with_strict_mode`]: crate::replayer::WorkflowReplayer::with_strict_mode
+    pub fn with_replay_strict_mode(mut self, strict: bool) -> Self {
+        self.replay_strict_mode = strict;
+        self
     }
 
     /// Inject the workflow service used to fetch full history on a sticky cache
@@ -1130,6 +1157,7 @@ impl WorkflowExecutor {
     fn new_engine(&self) -> Arc<Mutex<ReplayEngine>> {
         let mut engine = ReplayEngine::new();
         engine.set_converter(self.data_converter.clone());
+        engine.set_replay_strict_mode(self.replay_strict_mode);
         Arc::new(Mutex::new(engine))
     }
 
@@ -1580,7 +1608,11 @@ impl WorkflowExecutor {
         // `workflowExecutionContextImpl.workflowInfo` across decision tasks);
         // `None` on the miss/stale/full-history rebuild paths, which reconstruct
         // both from the started event.
-        let mut cached_state: Option<(WorkflowInfo, Option<Vec<u8>>)> = None;
+        let mut cached_state: Option<(
+            WorkflowInfo,
+            Option<Vec<u8>>,
+            crabdance_core::PropagationContext,
+        )> = None;
         let (engine_arc, from_cache) = match self.cache.get(&key) {
             Some(cached) => {
                 // A cached engine can only fold an incremental slice, and only when
@@ -1593,7 +1625,11 @@ impl WorkflowExecutor {
                     !full_history && (is_query || first_event_id == cached.last_event_id + 1);
                 if use_cache {
                     let execution = cached.execution.lock().unwrap();
-                    cached_state = Some((execution.workflow_info.clone(), execution.args.clone()));
+                    cached_state = Some((
+                        execution.workflow_info.clone(),
+                        execution.args.clone(),
+                        execution.propagation_seed.clone(),
+                    ));
                     (execution.engine.clone(), true)
                 } else {
                     // Stale / unusable cached state (Go's ResetIfStale.clearState):
@@ -1785,7 +1821,7 @@ impl WorkflowExecutor {
         let history_bytes_server = task.total_history_bytes;
         let history_count = task.next_event_id.saturating_sub(1);
 
-        let workflow_info = if let Some((cached_info, _)) = cached_state.as_ref() {
+        let workflow_info = if let Some((cached_info, _, _)) = cached_state.as_ref() {
             // Sticky cache hit: reuse the cached `WorkflowInfo` wholesale rather
             // than rebuilding it from the incremental slice (which has no
             // `WorkflowExecutionStarted`, so every started-event field above fell
@@ -1840,9 +1876,26 @@ impl WorkflowExecutor {
         // Create sink with workflow_info. The propagation context is shared with the
         // WorkflowContext below so the sink injects the live context into outbound
         // activity / child-workflow headers.
+        //
+        // Seed it from the started event's `header` through the worker's configured
+        // propagators (Go's `rootCtx` header extraction in `getWorkflowContext` /
+        // `processors` in `internal_task_handlers.go`): a traceparent set at
+        // StartWorkflow flows into the workflow's propagation context automatically.
+        // On a sticky hit the incremental slice has no started event, so reuse the
+        // seed cached when the execution was first built from full history. The
+        // seed is deterministic (history-derived), so re-seeding on every task
+        // keeps replay and live execution identical.
         let pending_local_activity_submissions = Arc::new(Mutex::new(Vec::new()));
         let local_activity_wakers = Arc::new(Mutex::new(HashMap::new()));
-        let propagation = Arc::new(Mutex::new(crabdance_core::PropagationContext::new()));
+        let propagation_seed = if let Some((_, _, cached_seed)) = cached_state.as_ref() {
+            cached_seed.clone()
+        } else {
+            crate::interceptor::extract_propagation(
+                &started_attrs.and_then(|attrs| attrs.header.clone()),
+                &self.options.context_propagators,
+            )
+        };
+        let propagation = Arc::new(Mutex::new(propagation_seed.clone()));
         let sink = Arc::new(ReplayCommandSink {
             engine: engine_arc.clone(),
             default_task_list: self.task_list.clone(),
@@ -1896,7 +1949,7 @@ impl WorkflowExecutor {
         // the execution was first built from full history (Go re-runs the workflow
         // function with the same input each decision task); otherwise decode them
         // from the started event.
-        let args = if let Some((_, cached_args)) = cached_state.as_ref() {
+        let args = if let Some((_, cached_args, _)) = cached_state.as_ref() {
             // Re-seed the cron previous-run result the same way the full-history
             // path does, from the cached `WorkflowInfo`.
             context.set_last_completion_result(workflow_info.last_completion_result.clone());
@@ -2219,6 +2272,9 @@ impl WorkflowExecutor {
             // Persist the input so a later sticky decision task (whose incremental
             // slice lacks the started event) re-executes with the same args.
             args,
+            // Persist the started-event propagation seed for the same reason: the
+            // sticky slice cannot re-derive it.
+            propagation_seed,
         };
 
         // Stamp the cached entry with the boundary the next sticky decision task
@@ -2268,60 +2324,61 @@ impl WorkflowExecutor {
             // Report the most precise divergence first: a mismatch pins the
             // exact decision-event pair, an extra decision pins the emit
             // point, an unclaimed machine only says something recorded never
-            // re-ran.
-            let verification = if let Some((event, decision)) = mismatches.first() {
-                match_replay_with_history(
-                    std::slice::from_ref(decision),
-                    std::slice::from_ref(event),
-                    &replay_context,
-                )
-            } else if !divergent.is_empty() {
-                match_replay_with_history(&divergent, &[], &replay_context)
+            // re-ran. The verdicts come straight from the claim-based pass —
+            // its matching rules are `replay_verifier::is_decision_match_event`,
+            // applied at claim time — so no positional re-walk is needed here.
+            let non_deterministic_error = if let Some((event, decision)) = mismatches.first() {
+                mismatch_error(&replay_context, event, decision)
+            } else if let Some(decision) = divergent.first() {
+                extra_decision_error(&replay_context, decision)
             } else {
-                match_replay_with_history(&[], &unclaimed, &replay_context)
+                // The outer guard plus the two arms above leave `unclaimed`
+                // non-empty here.
+                missing_decision_error(
+                    &replay_context,
+                    unclaimed.first().expect("unclaimed is non-empty"),
+                )
             };
 
-            if let Err(non_deterministic_error) = verification {
-                error!(
-                    workflow_id = %workflow_id,
-                    error = %non_deterministic_error,
-                    "non-determinism detected"
-                );
+            error!(
+                workflow_id = %workflow_id,
+                error = %non_deterministic_error,
+                "non-determinism detected"
+            );
 
-                // Apply the worker's configured NonDeterministicWorkflowPolicy
-                // (Go's `nonDeterministicWorkflowPolicy` switch in
-                // `internal_task_handlers.go`).
-                match self.options.non_deterministic_workflow_policy {
-                    NonDeterministicWorkflowPolicy::FailWorkflow => {
-                        // Fail the WORKFLOW EXECUTION: emit a
-                        // FailWorkflowExecution decision that terminates the
-                        // workflow. The descriptive reason stays a custom
-                        // reason (no `cadenceInternal:` prefix), so the text
-                        // is preserved rather than collapsed into a generic
-                        // failure.
-                        engine.decisions_helper.fail_workflow_execution(
-                            format!(
-                                "Non-deterministic workflow execution: {}",
-                                non_deterministic_error
-                            ),
-                            Vec::new(),
-                        );
-                        failed_as_non_deterministic = true;
-                    }
-                    NonDeterministicWorkflowPolicy::BlockWorkflow => {
-                        // Fail the DECISION TASK, not the workflow: drop the
-                        // engine lock, evict the corrupted sticky entry so the
-                        // server's retry replays the full history against a
-                        // fresh engine, and surface the error. The
-                        // decision-task handler converts it into
-                        // RespondDecisionTaskFailed (cause
-                        // WorkflowWorkerUnhandledFailure) — the workflow
-                        // survives and retries.
-                        drop(engine);
-                        self.cache.remove(&key);
-                        self.live_local_activities.remove(&key);
-                        return Err(CadenceError::NonDeterministic(non_deterministic_error));
-                    }
+            // Apply the worker's configured NonDeterministicWorkflowPolicy
+            // (Go's `nonDeterministicWorkflowPolicy` switch in
+            // `internal_task_handlers.go`).
+            match self.options.non_deterministic_workflow_policy {
+                NonDeterministicWorkflowPolicy::FailWorkflow => {
+                    // Fail the WORKFLOW EXECUTION: emit a
+                    // FailWorkflowExecution decision that terminates the
+                    // workflow. The descriptive reason stays a custom
+                    // reason (no `cadenceInternal:` prefix), so the text
+                    // is preserved rather than collapsed into a generic
+                    // failure.
+                    engine.decisions_helper.fail_workflow_execution(
+                        format!(
+                            "Non-deterministic workflow execution: {}",
+                            non_deterministic_error
+                        ),
+                        Vec::new(),
+                    );
+                    failed_as_non_deterministic = true;
+                }
+                NonDeterministicWorkflowPolicy::BlockWorkflow => {
+                    // Fail the DECISION TASK, not the workflow: drop the
+                    // engine lock, evict the corrupted sticky entry so the
+                    // server's retry replays the full history against a
+                    // fresh engine, and surface the error. The
+                    // decision-task handler converts it into
+                    // RespondDecisionTaskFailed (cause
+                    // WorkflowWorkerUnhandledFailure) — the workflow
+                    // survives and retries.
+                    drop(engine);
+                    self.cache.remove(&key);
+                    self.live_local_activities.remove(&key);
+                    return Err(CadenceError::NonDeterministic(non_deterministic_error));
                 }
             }
         }
@@ -2379,6 +2436,8 @@ mod tests {
     // Request/response types for the `HistoryFetchService` test double below.
     // Explicit imports above shadow any same-named glob entries.
     use crabdance_proto::workflow_service::*;
+
+    use crate::test_support::{Stubbed, WorkflowServiceStub};
 
     #[derive(Clone)]
     struct TestWorkflow;
@@ -2518,17 +2577,12 @@ mod tests {
                         name: "test-list".to_string(),
                         kind: crabdance_proto::shared::TaskListKind::Normal,
                     }),
-                    input: vec![],
                     execution_start_to_close_timeout_seconds: 42,
                     task_start_to_close_timeout_seconds: 7,
                     identity: "test-identity".to_string(),
                     continued_execution_run_id: Some("prev-run".to_string()),
-                    initiator: None,
-                    continued_failure_details: None,
-                    last_completion_result: None,
                     parent_workflow_domain: Some("parent-domain".to_string()),
                     original_execution_run_id: Some("orig-run".to_string()),
-                    first_execution_run_id: None,
                     retry_policy: Some(crabdance_proto::shared::RetryPolicy {
                         initial_interval_in_seconds: 5,
                         backoff_coefficient: 2.0,
@@ -2538,11 +2592,8 @@ mod tests {
                         expiration_interval_in_seconds: 0,
                     }),
                     attempt: 3,
-                    expiration_timestamp: None,
                     cron_schedule: Some("*/5 * * * *".to_string()),
-                    first_decision_task_backoff_seconds: 0,
-                    memo: None,
-                    search_attributes: None,
+                    ..Default::default()
                 }),
             )),
             timestamp: ts,
@@ -2632,29 +2683,16 @@ mod tests {
                     workflow_type: Some(WorkflowType {
                         name: "InfoTaskWorkflow".to_string(),
                     }),
-                    parent_workflow_execution: None,
                     task_list: Some(crabdance_proto::shared::TaskList {
                         name: "test-list".to_string(),
                         kind: crabdance_proto::shared::TaskListKind::Normal,
                     }),
-                    input: vec![],
                     execution_start_to_close_timeout_seconds: 10,
                     task_start_to_close_timeout_seconds: 10,
                     identity: "test-identity".to_string(),
-                    continued_execution_run_id: None,
-                    initiator: None,
-                    continued_failure_details: None,
                     last_completion_result: Some(b"cron-prev".to_vec()),
-                    parent_workflow_domain: None,
-                    original_execution_run_id: None,
                     first_execution_run_id: Some("first-run".to_string()),
-                    retry_policy: None,
-                    attempt: 0,
-                    expiration_timestamp: None,
-                    cron_schedule: None,
-                    first_decision_task_backoff_seconds: 0,
-                    memo: None,
-                    search_attributes: None,
+                    ..Default::default()
                 }),
             )),
             timestamp: t0,
@@ -2729,29 +2767,14 @@ mod tests {
                         workflow_type: Some(WorkflowType {
                             name: "TimeWorkflow".to_string(),
                         }),
-                        parent_workflow_execution: None,
                         task_list: Some(crabdance_proto::shared::TaskList {
                             name: "test-list".to_string(),
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
-                        input: vec![],
                         execution_start_to_close_timeout_seconds: 10,
                         task_start_to_close_timeout_seconds: 10,
                         identity: "test-identity".to_string(),
-                        continued_execution_run_id: None,
-                        initiator: None,
-                        continued_failure_details: None,
-                        last_completion_result: None,
-                        parent_workflow_domain: None,
-                        original_execution_run_id: None,
-                        first_execution_run_id: None,
-                        retry_policy: None,
-                        attempt: 0,
-                        expiration_timestamp: None,
-                        cron_schedule: None,
-                        first_decision_task_backoff_seconds: 0,
-                        memo: None,
-                        search_attributes: None,
+                        ..Default::default()
                     }),
                 )),
                 timestamp: t0_nanos,
@@ -3002,29 +3025,14 @@ mod tests {
                         workflow_type: Some(WorkflowType {
                             name: "PropagatingWorkflow".to_string(),
                         }),
-                        parent_workflow_execution: None,
                         task_list: Some(crabdance_proto::shared::TaskList {
                             name: "test-list".to_string(),
                             kind: crabdance_proto::shared::TaskListKind::Normal,
                         }),
-                        input: vec![],
                         execution_start_to_close_timeout_seconds: 10,
                         task_start_to_close_timeout_seconds: 10,
                         identity: "test-identity".to_string(),
-                        continued_execution_run_id: None,
-                        initiator: None,
-                        continued_failure_details: None,
-                        last_completion_result: None,
-                        parent_workflow_domain: None,
-                        original_execution_run_id: None,
-                        first_execution_run_id: None,
-                        retry_policy: None,
-                        attempt: 0,
-                        expiration_timestamp: None,
-                        cron_schedule: None,
-                        first_decision_task_backoff_seconds: 0,
-                        memo: None,
-                        search_attributes: None,
+                        ..Default::default()
                     }),
                 )),
                 timestamp: t0,
@@ -3115,6 +3123,155 @@ mod tests {
         );
     }
 
+    /// End-to-end (executor-level) propagation: a `traceparent` set at
+    /// StartWorkflow rides the started event's `header`, is extracted through the
+    /// worker's configured propagators into the workflow's propagation context
+    /// (no workflow code involved), and is re-injected into the outbound
+    /// ScheduleActivityTask decision's `header` — the wire the activity worker
+    /// receives it on (issue #39).
+    #[tokio::test]
+    async fn test_started_event_header_flows_to_activity_schedule_header() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        // TestWorkflow schedules an activity without touching the propagation
+        // context, so any header on the schedule decision must have come from
+        // the started event.
+        registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+
+        let cache = Arc::new(WorkflowCache::new(10));
+        let options = WorkerOptions {
+            context_propagators: vec![Arc::new(crabdance_core::W3CTraceContextPropagator)],
+            ..Default::default()
+        };
+        let executor = WorkflowExecutor::new(
+            registry,
+            cache,
+            options,
+            "test-list".to_string(),
+            LocalActivityQueue::new(),
+            None,
+        );
+
+        let mut header_fields = HashMap::new();
+        header_fields.insert(
+            crabdance_core::TRACEPARENT_HEADER.to_string(),
+            b"00-start-trace-01".to_vec(),
+        );
+        // A key no configured propagator understands must NOT propagate.
+        header_fields.insert("x-unrelated".to_string(), b"dropped".to_vec());
+
+        let t0 = 1_000_000_000_000i64;
+        let events = vec![
+            HistoryEvent {
+                event_id: 1,
+                event_type: EventType::WorkflowExecutionStarted,
+                attributes: Some(EventAttributes::WorkflowExecutionStartedEventAttributes(
+                    Box::new(WorkflowExecutionStartedEventAttributes {
+                        workflow_type: Some(WorkflowType {
+                            name: "TestWorkflow".to_string(),
+                        }),
+                        task_list: Some(crabdance_proto::shared::TaskList {
+                            name: "test-list".to_string(),
+                            kind: crabdance_proto::shared::TaskListKind::Normal,
+                        }),
+                        execution_start_to_close_timeout_seconds: 10,
+                        task_start_to_close_timeout_seconds: 10,
+                        identity: "test-identity".to_string(),
+                        header: Some(crabdance_proto::shared::Header {
+                            fields: header_fields,
+                        }),
+                        ..Default::default()
+                    }),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+            HistoryEvent {
+                event_id: 2,
+                event_type: EventType::DecisionTaskScheduled,
+                attributes: Some(EventAttributes::DecisionTaskScheduledEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::DecisionTaskScheduledEventAttributes {
+                            task_list: Some(crabdance_proto::shared::TaskList {
+                                name: "test-list".to_string(),
+                                kind: crabdance_proto::shared::TaskListKind::Normal,
+                            }),
+                            start_to_close_timeout_seconds: 10,
+                            attempt: 0,
+                        },
+                    ),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+            HistoryEvent {
+                event_id: 3,
+                event_type: EventType::DecisionTaskStarted,
+                attributes: Some(EventAttributes::DecisionTaskStartedEventAttributes(
+                    Box::new(
+                        crabdance_proto::shared::DecisionTaskStartedEventAttributes {
+                            scheduled_event_id: 2,
+                            identity: "test-worker".to_string(),
+                            request_id: "req-1".to_string(),
+                        },
+                    ),
+                )),
+                timestamp: t0,
+                version: 0,
+                task_id: 0,
+            },
+        ];
+
+        let task = PollForDecisionTaskResponse {
+            task_token: vec![1],
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: "start-header-wf".to_string(),
+                run_id: "start-header-run".to_string(),
+            }),
+            workflow_type: Some(WorkflowType {
+                name: "TestWorkflow".to_string(),
+            }),
+            history: Some(History { events }),
+            previous_started_event_id: 0,
+            started_event_id: 3,
+            attempt: 0,
+            backlog_count_hint: 0,
+            queries: None,
+            next_page_token: Some(vec![]),
+            query: None,
+            workflow_execution_task_list: None,
+            scheduled_timestamp: Some(t0),
+            started_timestamp: Some(t0),
+            next_event_id: 0,
+            total_history_bytes: 0,
+        };
+
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        let schedule = decisions
+            .iter()
+            .find_map(|d| match &d.attributes {
+                Some(crabdance_proto::shared::DecisionAttributes::ScheduleActivityTaskDecisionAttributes(a)) => Some(a),
+                _ => None,
+            })
+            .expect("expected a ScheduleActivityTask decision");
+
+        let header = schedule
+            .header
+            .as_ref()
+            .expect("activity schedule should carry the propagated start header");
+        assert_eq!(
+            header.fields.get(crabdance_core::TRACEPARENT_HEADER),
+            Some(&b"00-start-trace-01".to_vec()),
+            "traceparent from the started event must reach the activity schedule header"
+        );
+        assert!(
+            !header.fields.contains_key("x-unrelated"),
+            "keys no propagator understands must not propagate"
+        );
+    }
+
     #[tokio::test]
     async fn test_workflow_executor_replay() {
         let registry = Arc::new(WorkflowRegistry::new());
@@ -3142,7 +3299,6 @@ mod tests {
                         workflow_type: Some(WorkflowType {
                             name: "TestWorkflow".to_string(),
                         }),
-                        parent_workflow_execution: None,
                         task_list: Some(crabdance_proto::shared::TaskList {
                             name: "test-list".to_string(),
                             kind: crabdance_proto::shared::TaskListKind::Normal,
@@ -3151,20 +3307,7 @@ mod tests {
                         execution_start_to_close_timeout_seconds: 10,
                         task_start_to_close_timeout_seconds: 10,
                         identity: "test-identity".to_string(),
-                        continued_execution_run_id: None,
-                        initiator: None,
-                        continued_failure_details: None,
-                        last_completion_result: None,
-                        parent_workflow_domain: None,
-                        original_execution_run_id: None,
-                        first_execution_run_id: None,
-                        retry_policy: None,
-                        attempt: 0,
-                        expiration_timestamp: None,
-                        cron_schedule: None,
-                        first_decision_task_backoff_seconds: 0,
-                        memo: None,
-                        search_attributes: None,
+                        ..Default::default()
                     }),
                 )),
                 timestamp: 0,
@@ -3229,6 +3372,7 @@ mod tests {
                 attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                     Box::new(
                         crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
+                            header: None,
                             activity_id: "0".to_string(), // ID generated by sequence is 0
                             activity_type: Some(ActivityType {
                                 name: "test_activity".to_string(),
@@ -3385,29 +3529,14 @@ mod tests {
                     workflow_type: Some(WorkflowType {
                         name: workflow_type.to_string(),
                     }),
-                    parent_workflow_execution: None,
                     task_list: Some(crabdance_proto::shared::TaskList {
                         name: "test-list".to_string(),
                         kind: crabdance_proto::shared::TaskListKind::Normal,
                     }),
-                    input: vec![],
                     execution_start_to_close_timeout_seconds: 10,
                     task_start_to_close_timeout_seconds: 10,
                     identity: "test-identity".to_string(),
-                    continued_execution_run_id: None,
-                    initiator: None,
-                    continued_failure_details: None,
-                    last_completion_result: None,
-                    parent_workflow_domain: None,
-                    original_execution_run_id: None,
-                    first_execution_run_id: None,
-                    retry_policy: None,
-                    attempt: 0,
-                    expiration_timestamp: None,
-                    cron_schedule: None,
-                    first_decision_task_backoff_seconds: 0,
-                    memo: None,
-                    search_attributes: None,
+                    ..Default::default()
                 }),
             )),
             timestamp: ts,
@@ -3545,6 +3674,7 @@ mod tests {
             attributes: Some(EventAttributes::ActivityTaskScheduledEventAttributes(
                 Box::new(
                     crabdance_proto::shared::ActivityTaskScheduledEventAttributes {
+                        header: None,
                         activity_id: activity_id.to_string(),
                         activity_type: Some(ActivityType {
                             name: activity_type.to_string(),
@@ -3576,6 +3706,7 @@ mod tests {
         ts: i64,
     ) -> HistoryEvent {
         let details = crabdance_workflow::side_effect_serialization::encode_side_effect_details(
+            &JsonDataConverter,
             side_effect_id,
             value,
         )
@@ -5397,6 +5528,7 @@ mod tests {
             engine: Arc::new(Mutex::new(ReplayEngine::new())),
             workflow_info: info,
             args: None,
+            propagation_seed: crabdance_core::PropagationContext::new(),
         };
         cache.insert(
             key.clone(),
@@ -5612,6 +5744,36 @@ mod tests {
         }
     }
 
+    /// Pays process-wide one-time init costs before a timing-sensitive section
+    /// (#133). The deadlock tests below assert `elapsed < 1s` against a 200ms
+    /// detection budget, so any expensive lazily-computed value first touched on
+    /// the first decision task would silently flake them. Warming consists of:
+    ///
+    /// - running one throwaway decision task end-to-end, which initializes
+    ///   whatever the decision path itself touches lazily (dispatcher machinery,
+    ///   metrics recorders, …), and
+    /// - pre-touching `config::binary_checksum()`, whose first call md5-hashes
+    ///   the whole test binary (can cost ~900ms on debug builds).
+    async fn warm_one_time_init() {
+        crate::config::binary_checksum();
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("NoActivityWf", Box::new(CompletesImmediatelyWorkflow));
+        let executor = make_executor(registry, WorkerOptions::default());
+
+        let ts = 1_000_000_000_000i64;
+        let events = vec![
+            history_started("NoActivityWf", ts),
+            decision_scheduled(2, ts),
+            decision_started(3, ts),
+        ];
+        let task = decision_task("warmup-wf", "r-warmup", "NoActivityWf", events, 0, 3);
+        executor
+            .execute_decision_task(task)
+            .await
+            .expect("warm-up decision task must complete");
+    }
+
     #[tokio::test]
     async fn test_deadlock_detected_when_awaiting_non_workflow_future() {
         let registry = Arc::new(WorkflowRegistry::new());
@@ -5626,6 +5788,10 @@ mod tests {
             decision_started(3, ts),
         ];
         let task = decision_task("parked-wf", "r1", "ParkedWf", events, 0, 3);
+
+        // Pay one-time lazy-init costs before the timed section, so `elapsed`
+        // measures only the detector window (#133).
+        warm_one_time_init().await;
 
         let started = std::time::Instant::now();
         let result = executor.execute_decision_task(task).await;
@@ -5672,6 +5838,10 @@ mod tests {
             decision_started(3, ts),
         ];
         let task = decision_task("busy-wf", "r1", "BusyLoopWf", events, 0, 3);
+
+        // Pay one-time lazy-init costs before the timed section, so `elapsed`
+        // measures only the detector window (#133).
+        warm_one_time_init().await;
 
         let started = std::time::Instant::now();
         let result = executor.execute_decision_task(task).await;
@@ -5859,8 +6029,8 @@ mod tests {
     }
 
     /// A [`WorkflowService`] test double serving a canned history over one or more
-    /// pages. Only `get_workflow_execution_history` is meaningful; every other RPC
-    /// is `unimplemented!` because the executor never calls it on this path.
+    /// pages. Only `get_workflow_execution_history` is stubbed; every other RPC
+    /// panics via [`WorkflowServiceStub`] because the executor never calls it here.
     struct HistoryFetchService {
         pages: Mutex<std::collections::VecDeque<Vec<HistoryEvent>>>,
         calls: AtomicU64,
@@ -5868,16 +6038,16 @@ mod tests {
 
     impl HistoryFetchService {
         /// Serve the whole history in a single page.
-        fn full(events: Vec<HistoryEvent>) -> Arc<Self> {
+        fn full(events: Vec<HistoryEvent>) -> Arc<Stubbed<Self>> {
             Self::paged(vec![events])
         }
 
         /// Serve the history split across the given pages, one page per RPC.
-        fn paged(pages: Vec<Vec<HistoryEvent>>) -> Arc<Self> {
-            Arc::new(Self {
+        fn paged(pages: Vec<Vec<HistoryEvent>>) -> Arc<Stubbed<Self>> {
+            Arc::new(Stubbed(Self {
                 pages: Mutex::new(pages.into()),
                 calls: AtomicU64::new(0),
-            })
+            }))
         }
 
         fn calls(&self) -> u64 {
@@ -5886,13 +6056,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl WorkflowService for HistoryFetchService {
-        type Error = TransportError;
-
+    impl WorkflowServiceStub for HistoryFetchService {
         async fn get_workflow_execution_history(
             &self,
-            _r: GetWorkflowExecutionHistoryRequest,
-        ) -> Result<GetWorkflowExecutionHistoryResponse, Self::Error> {
+            _request: GetWorkflowExecutionHistoryRequest,
+        ) -> Result<GetWorkflowExecutionHistoryResponse, TransportError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut pages = self.pages.lock().unwrap();
             let events = pages.pop_front().unwrap_or_default();
@@ -5904,196 +6072,6 @@ mod tests {
                 next_page_token,
                 archived: false,
             })
-        }
-
-        async fn start_workflow_execution(
-            &self,
-            _r: StartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn signal_workflow_execution(
-            &self,
-            _r: SignalWorkflowExecutionRequest,
-        ) -> Result<SignalWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn signal_with_start_workflow_execution(
-            &self,
-            _r: SignalWithStartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn request_cancel_workflow_execution(
-            &self,
-            _r: RequestCancelWorkflowExecutionRequest,
-        ) -> Result<RequestCancelWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn terminate_workflow_execution(
-            &self,
-            _r: TerminateWorkflowExecutionRequest,
-        ) -> Result<TerminateWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn query_workflow(
-            &self,
-            _r: QueryWorkflowRequest,
-        ) -> Result<QueryWorkflowResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_decision_task(
-            &self,
-            _r: PollForDecisionTaskRequest,
-        ) -> Result<PollForDecisionTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_completed(
-            &self,
-            _r: RespondDecisionTaskCompletedRequest,
-        ) -> Result<RespondDecisionTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_failed(
-            &self,
-            _r: RespondDecisionTaskFailedRequest,
-        ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_query_task_completed(
-            &self,
-            _r: RespondQueryTaskCompletedRequest,
-        ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_activity_task(
-            &self,
-            _r: PollForActivityTaskRequest,
-        ) -> Result<PollForActivityTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat(
-            &self,
-            _r: RecordActivityTaskHeartbeatRequest,
-        ) -> Result<RecordActivityTaskHeartbeatResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_completed(
-            &self,
-            _r: RespondActivityTaskCompletedRequest,
-        ) -> Result<RespondActivityTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_failed(
-            &self,
-            _r: RespondActivityTaskFailedRequest,
-        ) -> Result<RespondActivityTaskFailedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_canceled(
-            &self,
-            _r: RespondActivityTaskCanceledRequest,
-        ) -> Result<RespondActivityTaskCanceledResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_workflow_execution(
-            &self,
-            _r: DescribeWorkflowExecutionRequest,
-        ) -> Result<DescribeWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_open_workflow_executions(
-            &self,
-            _r: ListOpenWorkflowExecutionsRequest,
-        ) -> Result<ListOpenWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_closed_workflow_executions(
-            &self,
-            _r: ListClosedWorkflowExecutionsRequest,
-        ) -> Result<ListClosedWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn register_domain(&self, _r: RegisterDomainRequest) -> Result<(), Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_domain(
-            &self,
-            _r: DescribeDomainRequest,
-        ) -> Result<DescribeDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn update_domain(
-            &self,
-            _r: UpdateDomainRequest,
-        ) -> Result<UpdateDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn failover_domain(
-            &self,
-            _r: FailoverDomainRequest,
-        ) -> Result<FailoverDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_completed_by_id(
-            &self,
-            _r: RespondActivityTaskCompletedByIdRequest,
-        ) -> Result<RespondActivityTaskCompletedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_failed_by_id(
-            &self,
-            _r: RespondActivityTaskFailedByIdRequest,
-        ) -> Result<RespondActivityTaskFailedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_canceled_by_id(
-            &self,
-            _r: RespondActivityTaskCanceledByIdRequest,
-        ) -> Result<RespondActivityTaskCanceledByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat_by_id(
-            &self,
-            _r: RecordActivityTaskHeartbeatByIdRequest,
-        ) -> Result<RecordActivityTaskHeartbeatByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn scan_workflow_executions(
-            &self,
-            _r: ScanWorkflowExecutionsRequest,
-        ) -> Result<ScanWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn count_workflow_executions(
-            &self,
-            _r: CountWorkflowExecutionsRequest,
-        ) -> Result<CountWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn get_search_attributes(
-            &self,
-            _r: GetSearchAttributesRequest,
-        ) -> Result<GetSearchAttributesResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn reset_workflow_execution(
-            &self,
-            _r: ResetWorkflowExecutionRequest,
-        ) -> Result<ResetWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_task_list(
-            &self,
-            _r: DescribeTaskListRequest,
-        ) -> Result<DescribeTaskListResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn refresh_workflow_tasks(
-            &self,
-            _r: RefreshWorkflowTasksRequest,
-        ) -> Result<RefreshWorkflowTasksResponse, Self::Error> {
-            unimplemented!()
         }
     }
 
@@ -6375,6 +6353,257 @@ mod tests {
             Some(expected),
             "sticky hit must reuse the cached args (input {input:?}) and the cached \
              WorkflowInfo (execution timeout 10s), not partial-slice defaults"
+        );
+    }
+
+    /// Fans out one spawned concurrent branch per input byte — each branch runs
+    /// an activity — then joins the branches in creation order and concatenates
+    /// their results. The branch *structure* is derived from the input, so a
+    /// re-execution that loses the args takes a different shape (it fails up
+    /// front instead of fanning out) and leaves the recorded
+    /// `ActivityTaskScheduled` machines unclaimed.
+    #[derive(Clone)]
+    struct FanOutPerInputByteWorkflow;
+
+    impl Workflow for FanOutPerInputByteWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let input = input.ok_or_else(|| {
+                    crate::registry::WorkflowError::message("missing input on sticky re-execution")
+                })?;
+                let mut handles = Vec::new();
+                for _ in &input {
+                    let ctx_clone = ctx.clone();
+                    handles.push(ctx.spawn(async move {
+                        ctx_clone
+                            .execute_activity(
+                                "test_activity",
+                                None,
+                                crabdance_core::ActivityOptions::default(),
+                            )
+                            .await
+                    }));
+                }
+                let mut out = Vec::new();
+                for handle in handles {
+                    let result = handle.join().await.map_err(|e| {
+                        crate::registry::WorkflowError::message(format!("join failed: {e}"))
+                    })??;
+                    out.extend_from_slice(&result);
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    /// #140: a genuine sticky cache hit on a workflow with *concurrent branches*
+    /// must re-claim every pre-initiated machine built from the replayed slice.
+    /// The first (full-history) task fans out two spawned branches, each
+    /// scheduling an activity; the second task arrives as an incremental slice
+    /// resuming exactly at the cached boundary (a genuine hit — the executor has
+    /// no WorkflowService, so any cache miss would fail the history fetch) and
+    /// carries both recorded `ActivityTaskScheduled` events plus their
+    /// completions. Deterministic re-execution must re-claim both machines and
+    /// complete; before the #141 fix the hit path rebuilt the args from the
+    /// (started-event-less) slice, the workflow re-ran with `None` input, took a
+    /// different branch shape, and the unclaimed machines failed the task as
+    /// nondeterministic ("missing replay decision") under the default
+    /// `BlockWorkflow` policy — which would surface here as an `Err`.
+    #[tokio::test]
+    async fn test_sticky_cache_hit_with_concurrent_branches_reclaims_preinitiated_machines() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("FanOutWf", Box::new(FanOutPerInputByteWorkflow));
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        // Two input bytes => two concurrent branches => two parallel activities.
+        let input = vec![41u8, 42];
+
+        // Task 1: full history. Both branches schedule their activity in this
+        // one task (the dispatcher drains spawned tasks in creation order), then
+        // the workflow blocks joining them, so the engine is cached at boundary 3.
+        let task1_events = vec![
+            started_with_input("FanOutWf", input, t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+        ];
+        let task1 = decision_task("sticky-fanout-wf", "r1", "FanOutWf", task1_events, 0, 3);
+        let (decisions1, _, _) = executor
+            .execute_decision_task(task1)
+            .await
+            .expect("first task fans out the branches");
+        let scheduled: Vec<_> = decisions1
+            .iter()
+            .filter(|d| {
+                d.decision_type == crabdance_proto::shared::DecisionType::ScheduleActivityTask
+            })
+            .collect();
+        assert_eq!(
+            scheduled.len(),
+            2,
+            "both concurrent branches must schedule their activity on the first \
+             task: {decisions1:?}"
+        );
+        let key = WorkflowExecutionKey {
+            workflow_id: "sticky-fanout-wf".to_string(),
+            run_id: "r1".to_string(),
+        };
+        assert!(
+            cache.get(&key).is_some(),
+            "the blocked fan-out workflow must be cached for a sticky follow-up"
+        );
+
+        // Task 2: incremental slice resuming at id 4 = cached boundary 3 + 1 (a
+        // genuine sticky hit). It records both scheduled machines and completes
+        // both activities, so re-execution must re-claim both and complete.
+        let task2_events = vec![
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            activity_scheduled(6, "1", "test_activity", t1),
+            activity_completed(7, 5, t2),
+            activity_completed(8, 6, t2),
+            decision_scheduled(9, t2),
+            decision_started(10, t2),
+        ];
+        let task2 = decision_task("sticky-fanout-wf", "r1", "FanOutWf", task2_events, 3, 10);
+        let (decisions2, _, _) = executor.execute_decision_task(task2).await.expect(
+            "sticky hit with concurrent branches must re-claim the pre-initiated \
+             machines instead of failing as nondeterministic",
+        );
+
+        assert_eq!(
+            decisions2[0].decision_type,
+            crabdance_proto::shared::DecisionType::CompleteWorkflowExecution,
+            "the fan-out workflow completes on the sticky follow-up: {decisions2:?}"
+        );
+        // Each recorded completion carries [1, 2, 3]; both branches must have
+        // resolved from the replayed slice, in creation order.
+        assert_eq!(
+            complete_result(&decisions2),
+            Some(vec![1, 2, 3, 1, 2, 3]),
+            "both branch results must come from the recorded activity completions"
+        );
+    }
+
+    /// The propagation seed extracted from the started event's header survives a
+    /// sticky continuation (issue #39): the incremental slice has no started
+    /// event, so the second activity's schedule header can only come from the
+    /// seed cached alongside the engine.
+    #[tokio::test]
+    async fn test_sticky_cache_hit_reuses_started_event_propagation_seed() {
+        /// Runs two activities in sequence, so the second is scheduled on the
+        /// sticky follow-up task.
+        #[derive(Clone)]
+        struct TwoActivitiesWorkflow;
+
+        impl Workflow for TwoActivitiesWorkflow {
+            fn execute(
+                &self,
+                ctx: WorkflowContext,
+                _input: Option<Vec<u8>>,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+            {
+                Box::pin(async move {
+                    ctx.execute_activity(
+                        "test_activity",
+                        None,
+                        crabdance_core::ActivityOptions::default(),
+                    )
+                    .await?;
+                    let res = ctx
+                        .execute_activity(
+                            "test_activity",
+                            None,
+                            crabdance_core::ActivityOptions::default(),
+                        )
+                        .await?;
+                    Ok(res)
+                })
+            }
+        }
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TwoActsWf", Box::new(TwoActivitiesWorkflow));
+        let cache = Arc::new(WorkflowCache::new(10));
+        let options = WorkerOptions {
+            context_propagators: vec![Arc::new(crabdance_core::W3CTraceContextPropagator)],
+            ..Default::default()
+        };
+        let executor = make_executor_with_cache(registry, options, cache.clone());
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Task 1: full history whose started event carries the traceparent.
+        let mut started = history_started("TwoActsWf", t1);
+        if let Some(EventAttributes::WorkflowExecutionStartedEventAttributes(attrs)) =
+            started.attributes.as_mut()
+        {
+            let mut fields = HashMap::new();
+            fields.insert(
+                crabdance_core::TRACEPARENT_HEADER.to_string(),
+                b"00-sticky-trace-01".to_vec(),
+            );
+            attrs.header = Some(crabdance_proto::shared::Header { fields });
+        }
+        let task1_events = vec![started, decision_scheduled(2, t1), decision_started(3, t1)];
+        let task1 = decision_task("sticky-prop-wf", "r1", "TwoActsWf", task1_events, 0, 3);
+        let (decisions1, _, _) = executor
+            .execute_decision_task(task1)
+            .await
+            .expect("first task schedules the first activity");
+        let schedule1 = decisions1
+            .iter()
+            .find_map(|d| match &d.attributes {
+                Some(crabdance_proto::shared::DecisionAttributes::ScheduleActivityTaskDecisionAttributes(a)) => Some(a),
+                _ => None,
+            })
+            .expect("first task emits a ScheduleActivityTask");
+        assert_eq!(
+            schedule1
+                .header
+                .as_ref()
+                .and_then(|h| h.fields.get(crabdance_core::TRACEPARENT_HEADER)),
+            Some(&b"00-sticky-trace-01".to_vec()),
+            "first schedule carries the header extracted from the started event"
+        );
+
+        // Task 2: incremental sticky slice (no started event) completing the
+        // first activity; the workflow schedules the second one.
+        let task2_events = vec![
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "test_activity", t1),
+            activity_completed(6, 5, t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+        let task2 = decision_task("sticky-prop-wf", "r1", "TwoActsWf", task2_events, 3, 8);
+        let (decisions2, _, _) = executor
+            .execute_decision_task(task2)
+            .await
+            .expect("sticky hit resumes and schedules the second activity");
+        let schedule2 = decisions2
+            .iter()
+            .find_map(|d| match &d.attributes {
+                Some(crabdance_proto::shared::DecisionAttributes::ScheduleActivityTaskDecisionAttributes(a)) => Some(a),
+                _ => None,
+            })
+            .expect("sticky follow-up emits the second ScheduleActivityTask");
+        assert_eq!(
+            schedule2
+                .header
+                .as_ref()
+                .and_then(|h| h.fields.get(crabdance_core::TRACEPARENT_HEADER)),
+            Some(&b"00-sticky-trace-01".to_vec()),
+            "the sticky follow-up's schedule must reuse the cached propagation seed \
+             (the incremental slice has no started event to re-derive it from)"
         );
     }
 }

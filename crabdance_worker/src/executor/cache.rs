@@ -237,6 +237,7 @@ mod tests {
                 engine: Arc::new(Mutex::new(ReplayEngine::new())),
                 workflow_info: info,
                 args: None,
+                propagation_seed: crabdance_core::PropagationContext::new(),
             })),
             last_event_id: 0,
         }

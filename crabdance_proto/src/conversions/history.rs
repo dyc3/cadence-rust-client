@@ -1,4 +1,19 @@
-//! Conversions for workflow history and events
+//! Conversions for workflow history and events.
+//!
+//! # One-way by design: pb -> api only
+//!
+//! This module intentionally implements only the pb -> api direction for
+//! `HistoryEvent` and its attribute types (issue #92). Workflow history is
+//! produced solely by the Cadence server: the worker *consumes* histories
+//! (from `PollForDecisionTask` / `GetWorkflowExecutionHistory` responses or
+//! from CLI JSON dumps via the replayer's loaders) and never serializes
+//! api-model history back to proto — even the JSON replay loaders (#66)
+//! build api-model events directly, without round-tripping through proto.
+//!
+//! Do not add an api -> pb direction speculatively; add it only when a
+//! concrete consumer appears (e.g. a history-writing test server or a
+//! history re-encoding tool), and then only for the attribute types that
+//! consumer actually needs.
 
 use crate::generated as pb;
 use crate::shared as api_types;
@@ -237,6 +252,7 @@ impl From<pb::WorkflowExecutionStartedEventAttributes>
             .unwrap_or(0),
             memo: pb.memo.map(pb_memo_to_api),
             search_attributes: pb.search_attributes.map(pb_search_attributes_to_api),
+            header: pb.header.map(pb_header_to_api),
         }
     }
 }
@@ -256,6 +272,7 @@ impl From<pb::ActivityTaskScheduledEventAttributes>
             heartbeat_timeout_seconds: duration_to_seconds(pb.heartbeat_timeout),
             decision_task_completed_event_id: pb.decision_task_completed_event_id,
             retry_policy: pb.retry_policy.map(Into::into),
+            header: pb.header.map(pb_header_to_api),
         }
     }
 }
@@ -779,10 +796,17 @@ impl From<pb::WorkflowExecutionCancelRequestedEventAttributes>
             .as_ref()
             .and_then(|info| info.workflow_execution.clone())
             .map(Into::into);
+        // Proto folds Thrift's `externalInitiatedEventId` +
+        // `externalWorkflowExecution` pair into `ExternalExecutionInfo`.
+        let external_initiated_event_id = pb
+            .external_execution_info
+            .as_ref()
+            .map(|info| info.initiated_id)
+            .unwrap_or(0);
 
         api_types::WorkflowExecutionCancelRequestedEventAttributes {
             cause: Some(pb.cause).filter(|c| !c.is_empty()),
-            external_initiated_execution: None, // Not present in protobuf
+            external_initiated_event_id,
             external_workflow_execution,
             identity: pb.identity,
         }
@@ -1136,6 +1160,43 @@ mod tests {
         assert_eq!(header.fields.get("key1").unwrap(), &b"val1".to_vec());
     }
 
+    /// The propagation `header` on the started / activity-scheduled events maps
+    /// pb → api (issue #39): the worker reads it to seed the workflow's
+    /// propagation context and to mirror the scheduling decision's header.
+    #[test]
+    fn test_started_and_activity_scheduled_header_conversion() {
+        let mut header_fields = HashMap::new();
+        header_fields.insert(
+            "traceparent".to_string(),
+            pb::Payload {
+                data: b"00-abc-def-01".to_vec(),
+            },
+        );
+        let pb_header = pb::Header {
+            fields: header_fields,
+        };
+
+        let started = pb::WorkflowExecutionStartedEventAttributes {
+            header: Some(pb_header.clone()),
+            ..Default::default()
+        };
+        let api: api_types::WorkflowExecutionStartedEventAttributes = started.into();
+        assert_eq!(
+            api.header.unwrap().fields.get("traceparent"),
+            Some(&b"00-abc-def-01".to_vec())
+        );
+
+        let scheduled = pb::ActivityTaskScheduledEventAttributes {
+            header: Some(pb_header),
+            ..Default::default()
+        };
+        let api: api_types::ActivityTaskScheduledEventAttributes = scheduled.into();
+        assert_eq!(
+            api.header.unwrap().fields.get("traceparent"),
+            Some(&b"00-abc-def-01".to_vec())
+        );
+    }
+
     #[test]
     fn test_start_child_workflow_initiated_conversion() {
         let pb = pb::StartChildWorkflowExecutionInitiatedEventAttributes {
@@ -1194,6 +1255,47 @@ mod tests {
             Some(api_types::ParentClosePolicy::RequestCancel)
         );
         assert_eq!(api.control, Some("control-data".to_string()));
+    }
+
+    #[test]
+    fn test_cancel_requested_maps_external_execution_info() {
+        let pb = pb::WorkflowExecutionCancelRequestedEventAttributes {
+            cause: "operator".to_string(),
+            identity: "cli".to_string(),
+            external_execution_info: Some(pb::ExternalExecutionInfo {
+                workflow_execution: Some(pb::WorkflowExecution {
+                    workflow_id: "ext-wf".to_string(),
+                    run_id: "ext-run".to_string(),
+                }),
+                initiated_id: 42,
+            }),
+            request_id: String::new(),
+        };
+
+        let api: api_types::WorkflowExecutionCancelRequestedEventAttributes = pb.into();
+
+        assert_eq!(api.cause, Some("operator".to_string()));
+        assert_eq!(api.external_initiated_event_id, 42);
+        let ext = api.external_workflow_execution.unwrap();
+        assert_eq!(ext.workflow_id, "ext-wf");
+        assert_eq!(ext.run_id, "ext-run");
+        assert_eq!(api.identity, "cli");
+    }
+
+    #[test]
+    fn test_cancel_requested_without_external_info_defaults_to_zero() {
+        let pb = pb::WorkflowExecutionCancelRequestedEventAttributes {
+            cause: String::new(),
+            identity: "cli".to_string(),
+            external_execution_info: None,
+            request_id: String::new(),
+        };
+
+        let api: api_types::WorkflowExecutionCancelRequestedEventAttributes = pb.into();
+
+        assert_eq!(api.cause, None);
+        assert_eq!(api.external_initiated_event_id, 0);
+        assert_eq!(api.external_workflow_execution, None);
     }
 
     #[test]

@@ -45,8 +45,17 @@ otel = [
     "dep:tracing-opentelemetry",
     "dep:tracing-subscriber",
 ]
+# Expose the shared `WorkflowService` test double (`test_support` module) to
+# integration tests. Unit tests already see the module via `cfg(test)`; the
+# crate's own `tests/*.rs` get it through the self-referential dev-dependency
+# below, which enables this feature for dev targets only.
+test-support = []
 
 [dev-dependencies]
+# Self-referential dev-dependency: enables `test-support` (and thereby the
+# `test_support` module) when building this crate's own test targets, without
+# leaking the feature to downstream consumers of the library.
+crabdance_worker = { workspace = true, features = ["test-support"] }
 # `test-util` enables tokio's paused-clock test runtime (`start_paused`), used to
 # assert rate-limiter pacing deterministically without real sleeps.
 tokio = { workspace = true, features = ["full", "test-util"] }

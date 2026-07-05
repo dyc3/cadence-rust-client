@@ -98,6 +98,24 @@ fn activity_failure_reason(err: &ActivityError) -> (String, Option<Vec<u8>>) {
     (reason, details)
 }
 
+/// Resolve when the worker-stop signal fires (or its sender is gone, which also
+/// means the worker is going away); never resolves when no stop channel is
+/// configured. Used by the long-running session-creation activity to wind down
+/// on shutdown.
+async fn await_worker_stop(channel: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match channel {
+        Some(rx) => loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
 impl ActivityTaskHandler {
     pub fn new(
         service: Arc<dyn WorkflowService<Error = TransportError> + Send + Sync>,
@@ -138,11 +156,17 @@ impl ActivityTaskHandler {
         self
     }
 
-    /// Serve the internal session-creation activity: acquire a concurrency token
-    /// (idempotently, keyed by session id) and return the host-specific resource task
-    /// list. Fails with "too many outstanding sessions" when the worker is full, and
-    /// rolls the token back if the response could not be encoded/sent — so a Cadence
-    /// retry neither double-acquires nor leaks the slot.
+    /// Serve the internal session-creation activity (Go's long-running
+    /// `sessionCreationActivity`): acquire a concurrency token, **signal** the
+    /// workflow with the host-specific resource task list (on a channel named by
+    /// the session id), then heartbeat for the session's lifetime. The activity
+    /// completes when the session's completion activity notifies the in-worker
+    /// done channel; it ends early on server cancellation, heartbeat loss (the
+    /// server already timed the task out), or worker stop.
+    ///
+    /// The token is held by an RAII guard, so it is released whichever way this
+    /// handler exits — a dead or failed creation activity cannot leak its slot.
+    /// Fails with "too many outstanding sessions" when the worker is full.
     async fn handle_session_creation(
         &self,
         task: &PollForActivityTaskResponse,
@@ -153,7 +177,9 @@ impl ActivityTaskHandler {
         let session_id =
             String::from_utf8(task.input.clone().unwrap_or_default()).unwrap_or_default();
 
-        if !env.acquire(&session_id) {
+        // Acquire the token and register the completion channel. The guard
+        // (`_token`) releases the token on every exit path below.
+        let Some(registration) = env.create_session(&session_id) else {
             let _ = self
                 .service
                 .respond_activity_task_failed(RespondActivityTaskFailedRequest {
@@ -167,46 +193,174 @@ impl ActivityTaskHandler {
             return Err(CadenceError::Other(
                 "too many outstanding sessions".to_string(),
             ));
-        }
+        };
+        let crate::session::SessionRegistration {
+            token: _token,
+            mut done,
+        } = registration;
 
+        // Signal the workflow with the creation response (Go's
+        // `SignalCreationResponse`); the workflow's `create_session` races this
+        // signal against the creation activity's own future.
         let response = crabdance_workflow::session::SessionCreationResponse {
             tasklist: env.resource_tasklist.clone(),
             host_name: env.host.clone(),
             resource_id: env.resource_id.clone(),
         };
-
-        let send = serde_json::to_vec(&response)
-            .map_err(|e| CadenceError::Other(format!("encode session response: {e}")));
-        let send = match send {
-            Ok(result) => self
+        let signal_sent = match serde_json::to_vec(&response)
+            .map_err(|e| CadenceError::Other(format!("encode session response: {e}")))
+        {
+            Ok(payload) => self
                 .service
-                .respond_activity_task_completed(RespondActivityTaskCompletedRequest {
-                    task_token: task.task_token.clone(),
-                    result: Some(result),
+                .signal_workflow_execution(SignalWorkflowExecutionRequest {
+                    domain: task.workflow_domain.clone().unwrap_or_default(),
+                    workflow_execution: task.workflow_execution.clone(),
+                    signal_name: session_id.clone(),
+                    input: Some(payload),
                     identity: self.identity.clone(),
+                    // Deduplicate per creation attempt, not per session, so a
+                    // retried creation activity's signal is not swallowed.
+                    request_id: format!("session-creation-{session_id}-{}", task.attempt),
+                    control: None,
                 })
                 .await
+                .map(|_| ())
                 .map_err(CadenceError::from),
             Err(e) => Err(e),
         };
+        if let Err(e) = signal_sent {
+            // The session was never confirmed to the workflow: fail the task so
+            // Cadence can retry it; the guard rolls the token back.
+            let _ = self
+                .service
+                .respond_activity_task_failed(RespondActivityTaskFailedRequest {
+                    task_token: task.task_token.clone(),
+                    reason: Some(format!("failed to signal session creation response: {e}")),
+                    details: None,
+                    identity: self.identity.clone(),
+                })
+                .await;
+            self.record_terminal(activity_type, started, false);
+            return Err(e);
+        }
 
-        match send {
-            Ok(response) => {
-                self.record_terminal(activity_type, started, true);
-                Ok(response)
+        // Long-running phase: heartbeat on an interval derived from the heartbeat
+        // timeout until the session completes. Missing heartbeats (because this
+        // worker died) is exactly what lets the server fail the session: the
+        // creation activity times out with HEARTBEAT and the workflow marks the
+        // session failed.
+        let heartbeat_timeout =
+            Duration::from_secs(task.heartbeat_timeout_seconds.unwrap_or(0) as u64);
+        let interval = crate::session::session_heartbeat_interval(heartbeat_timeout);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut worker_stop = self.worker_stop_channel.clone();
+
+        enum SessionCreationOutcome {
+            /// The session was completed (done channel fired).
+            Completed,
+            /// A retried creation attempt took over this session id.
+            Superseded,
+            /// The server requested cancellation via the heartbeat response.
+            Cancelled,
+            /// Heartbeating failed non-retryably: the task no longer exists
+            /// server-side (e.g. it already heartbeat-timed out).
+            Lost(CadenceError),
+            /// The worker is shutting down.
+            WorkerStopping,
+        }
+
+        let outcome = loop {
+            tokio::select! {
+                changed = done.changed() => match changed {
+                    Ok(()) => {
+                        if *done.borrow() {
+                            break SessionCreationOutcome::Completed;
+                        }
+                    }
+                    Err(_) => break SessionCreationOutcome::Superseded,
+                },
+                _ = ticker.tick() => {
+                    match self
+                        .service
+                        .record_activity_task_heartbeat(RecordActivityTaskHeartbeatRequest {
+                            task_token: task.task_token.clone(),
+                            details: None,
+                            identity: self.identity.clone(),
+                        })
+                        .await
+                    {
+                        Ok(response) if response.cancel_requested => {
+                            break SessionCreationOutcome::Cancelled;
+                        }
+                        Ok(_) => {}
+                        // Transient failures: keep the session alive and retry on
+                        // the next tick (Go retries with backoff inside the tick).
+                        Err(e) if e.is_retryable() => {
+                            warn!(session_id = %session_id, error = %e,
+                                  "session heartbeat failed (transient)");
+                        }
+                        // Non-retryable: the activity is gone server-side.
+                        Err(e) => break SessionCreationOutcome::Lost(CadenceError::from(e)),
+                    }
+                }
+                _ = await_worker_stop(&mut worker_stop) => {
+                    break SessionCreationOutcome::WorkerStopping;
+                }
             }
-            Err(e) => {
-                // The session was never confirmed to the workflow; roll the token back
-                // so the retry can re-acquire cleanly.
-                env.release(&session_id);
+        };
+
+        // `_token` drops on return: the token is released on every path.
+        match outcome {
+            SessionCreationOutcome::Completed => {
+                let send = self
+                    .service
+                    .respond_activity_task_completed(RespondActivityTaskCompletedRequest {
+                        task_token: task.task_token.clone(),
+                        result: Some(Vec::new()),
+                        identity: self.identity.clone(),
+                    })
+                    .await
+                    .map_err(CadenceError::from);
+                self.record_terminal(activity_type, started, send.is_ok());
+                send
+            }
+            SessionCreationOutcome::Superseded => {
+                // The retry attempt owns the session (and its token) now; this
+                // stale attempt's task token is already dead server-side.
+                info!(session_id = %session_id, "session creation superseded by a newer attempt");
+                self.record_terminal(activity_type, started, false);
+                Err(CadenceError::Other(format!(
+                    "session {session_id} creation superseded by a newer attempt"
+                )))
+            }
+            SessionCreationOutcome::Cancelled | SessionCreationOutcome::WorkerStopping => {
+                let _ = self
+                    .service
+                    .respond_activity_task_canceled(RespondActivityTaskCanceledRequest {
+                        task_token: task.task_token.clone(),
+                        details: None,
+                        identity: self.identity.clone(),
+                    })
+                    .await;
+                self.record_terminal(activity_type, started, false);
+                Err(CadenceError::Canceled(CanceledError::new(Vec::new())))
+            }
+            SessionCreationOutcome::Lost(e) => {
+                // Nothing to respond to — the server already closed the task
+                // (this is the worker-death detection surfacing on a still-alive
+                // worker, e.g. after a long network partition).
+                warn!(session_id = %session_id, error = %e, "session creation task lost");
                 self.record_terminal(activity_type, started, false);
                 Err(e)
             }
         }
     }
 
-    /// Serve the internal session-completion activity: release the session's token
-    /// (idempotently, keyed by session id).
+    /// Serve the internal session-completion activity: notify the session's
+    /// long-running creation activity through the in-worker done channel (Go's
+    /// `sessionCompletionActivity` → `CompleteSession`); the creation activity
+    /// then finishes and its guard releases the token.
     async fn handle_session_completion(
         &self,
         task: &PollForActivityTaskResponse,
@@ -216,7 +370,7 @@ impl ActivityTaskHandler {
     ) -> Result<RespondActivityTaskCompletedResponse, CadenceError> {
         let session_id =
             String::from_utf8(task.input.clone().unwrap_or_default()).unwrap_or_default();
-        env.release(&session_id);
+        env.complete_session(&session_id);
         // Record the terminal metric from the RPC result (not before it), matching the
         // session-creation path — a failed response is a failed task.
         let send = self
@@ -456,6 +610,16 @@ impl ActivityTaskHandler {
             context.set_worker_stop_channel(channel.clone());
         }
 
+        // Expose the propagated trace context / baggage from the task header to
+        // activity code (Go extracts the header into the activity's
+        // `context.Context` through the worker's contextPropagators).
+        if !self.context_propagators.is_empty() {
+            context.set_propagation_context(extract_propagation(
+                &task.header,
+                &self.context_propagators,
+            ));
+        }
+
         // Start heartbeat if needed
         let heartbeat_timeout =
             Duration::from_secs(task.heartbeat_timeout_seconds.unwrap_or(0) as u64);
@@ -685,6 +849,8 @@ mod tests {
     use super::*;
     use crabdance_workflow::future::boxed_error;
 
+    use crate::test_support::{Stubbed, WorkflowServiceStub};
+
     fn details_string(details: Option<Vec<u8>>) -> String {
         String::from_utf8(details.expect("expected details")).unwrap()
     }
@@ -758,236 +924,116 @@ mod tests {
         Canceled { details: Option<Vec<u8>> },
     }
 
-    /// A [`WorkflowService`] test double that records the activity terminal response.
-    /// Only the activity-response RPCs are meaningful; every other method is
-    /// `unimplemented!` because the activity handler never calls them here.
+    /// A [`WorkflowService`] test double that records the activity terminal responses
+    /// (and, for the session tests, workflow signals and heartbeats). Only those RPCs
+    /// are stubbed; every other method panics via [`WorkflowServiceStub`] because the
+    /// activity handler never calls them here.
     #[derive(Default)]
     struct RecordingService {
-        last: std::sync::Mutex<Option<RecordedResponse>>,
+        responses: std::sync::Mutex<Vec<RecordedResponse>>,
+        /// Workflow signals sent through the service (session-creation responses).
+        signals: std::sync::Mutex<Vec<SignalWorkflowExecutionRequest>>,
+        /// When set, `signal_workflow_execution` fails (transportedly).
+        fail_signals: AtomicBool,
+        /// When set, heartbeat responses request cancellation.
+        heartbeat_cancel: AtomicBool,
+        /// When set, heartbeats fail non-retryably (entity-not-exists), as after
+        /// the server already timed the task out.
+        heartbeat_not_found: AtomicBool,
+        heartbeat_count: std::sync::atomic::AtomicUsize,
     }
 
     impl RecordingService {
+        /// The most recent terminal response, if any.
         fn recorded(&self) -> Option<RecordedResponse> {
-            self.last.lock().unwrap().clone()
+            self.responses.lock().unwrap().last().cloned()
+        }
+
+        /// All terminal responses, in order.
+        fn recorded_all(&self) -> Vec<RecordedResponse> {
+            self.responses.lock().unwrap().clone()
+        }
+
+        fn recorded_signals(&self) -> Vec<SignalWorkflowExecutionRequest> {
+            self.signals.lock().unwrap().clone()
+        }
+
+        fn heartbeats(&self) -> usize {
+            self.heartbeat_count.load(Ordering::Relaxed)
         }
     }
 
     #[async_trait::async_trait]
-    impl WorkflowService for RecordingService {
-        type Error = TransportError;
-
+    impl WorkflowServiceStub for RecordingService {
         async fn respond_activity_task_completed(
             &self,
             request: RespondActivityTaskCompletedRequest,
-        ) -> Result<RespondActivityTaskCompletedResponse, Self::Error> {
-            *self.last.lock().unwrap() = Some(RecordedResponse::Completed {
-                result: request.result,
-            });
+        ) -> Result<RespondActivityTaskCompletedResponse, TransportError> {
+            self.responses
+                .lock()
+                .unwrap()
+                .push(RecordedResponse::Completed {
+                    result: request.result,
+                });
             Ok(RespondActivityTaskCompletedResponse {})
         }
 
         async fn respond_activity_task_failed(
             &self,
             request: RespondActivityTaskFailedRequest,
-        ) -> Result<RespondActivityTaskFailedResponse, Self::Error> {
-            *self.last.lock().unwrap() = Some(RecordedResponse::Failed {
-                details: request.details,
-            });
+        ) -> Result<RespondActivityTaskFailedResponse, TransportError> {
+            self.responses
+                .lock()
+                .unwrap()
+                .push(RecordedResponse::Failed {
+                    details: request.details,
+                });
             Ok(RespondActivityTaskFailedResponse {})
         }
 
         async fn respond_activity_task_canceled(
             &self,
             request: RespondActivityTaskCanceledRequest,
-        ) -> Result<RespondActivityTaskCanceledResponse, Self::Error> {
-            *self.last.lock().unwrap() = Some(RecordedResponse::Canceled {
-                details: request.details,
-            });
+        ) -> Result<RespondActivityTaskCanceledResponse, TransportError> {
+            self.responses
+                .lock()
+                .unwrap()
+                .push(RecordedResponse::Canceled {
+                    details: request.details,
+                });
             Ok(RespondActivityTaskCanceledResponse {})
         }
 
-        // Everything below is unused by the activity handler; `unimplemented!` keeps the
-        // mock focused on the activity terminal responses under test.
-        async fn start_workflow_execution(
-            &self,
-            _r: StartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
         async fn signal_workflow_execution(
             &self,
-            _r: SignalWorkflowExecutionRequest,
-        ) -> Result<SignalWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
+            request: SignalWorkflowExecutionRequest,
+        ) -> Result<SignalWorkflowExecutionResponse, TransportError> {
+            if self.fail_signals.load(Ordering::Relaxed) {
+                return Err(TransportError::Timeout(Duration::from_secs(1)));
+            }
+            self.signals.lock().unwrap().push(request);
+            Ok(SignalWorkflowExecutionResponse {})
         }
-        async fn signal_with_start_workflow_execution(
-            &self,
-            _r: SignalWithStartWorkflowExecutionRequest,
-        ) -> Result<StartWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn request_cancel_workflow_execution(
-            &self,
-            _r: RequestCancelWorkflowExecutionRequest,
-        ) -> Result<RequestCancelWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn terminate_workflow_execution(
-            &self,
-            _r: TerminateWorkflowExecutionRequest,
-        ) -> Result<TerminateWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn query_workflow(
-            &self,
-            _r: QueryWorkflowRequest,
-        ) -> Result<QueryWorkflowResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_decision_task(
-            &self,
-            _r: PollForDecisionTaskRequest,
-        ) -> Result<PollForDecisionTaskResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_completed(
-            &self,
-            _r: RespondDecisionTaskCompletedRequest,
-        ) -> Result<RespondDecisionTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_decision_task_failed(
-            &self,
-            _r: RespondDecisionTaskFailedRequest,
-        ) -> Result<RespondDecisionTaskFailedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_query_task_completed(
-            &self,
-            _r: RespondQueryTaskCompletedRequest,
-        ) -> Result<RespondQueryTaskCompletedResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn poll_for_activity_task(
-            &self,
-            _r: PollForActivityTaskRequest,
-        ) -> Result<PollForActivityTaskResponse, Self::Error> {
-            unimplemented!()
-        }
+
         async fn record_activity_task_heartbeat(
             &self,
             _r: RecordActivityTaskHeartbeatRequest,
-        ) -> Result<RecordActivityTaskHeartbeatResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn get_workflow_execution_history(
-            &self,
-            _r: GetWorkflowExecutionHistoryRequest,
-        ) -> Result<GetWorkflowExecutionHistoryResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_workflow_execution(
-            &self,
-            _r: DescribeWorkflowExecutionRequest,
-        ) -> Result<DescribeWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_open_workflow_executions(
-            &self,
-            _r: ListOpenWorkflowExecutionsRequest,
-        ) -> Result<ListOpenWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn list_closed_workflow_executions(
-            &self,
-            _r: ListClosedWorkflowExecutionsRequest,
-        ) -> Result<ListClosedWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn register_domain(&self, _r: RegisterDomainRequest) -> Result<(), Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_domain(
-            &self,
-            _r: DescribeDomainRequest,
-        ) -> Result<DescribeDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn update_domain(
-            &self,
-            _r: UpdateDomainRequest,
-        ) -> Result<UpdateDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn failover_domain(
-            &self,
-            _r: FailoverDomainRequest,
-        ) -> Result<FailoverDomainResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_completed_by_id(
-            &self,
-            _r: RespondActivityTaskCompletedByIdRequest,
-        ) -> Result<RespondActivityTaskCompletedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_failed_by_id(
-            &self,
-            _r: RespondActivityTaskFailedByIdRequest,
-        ) -> Result<RespondActivityTaskFailedByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn respond_activity_task_canceled_by_id(
-            &self,
-            _r: RespondActivityTaskCanceledByIdRequest,
-        ) -> Result<RespondActivityTaskCanceledByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn record_activity_task_heartbeat_by_id(
-            &self,
-            _r: RecordActivityTaskHeartbeatByIdRequest,
-        ) -> Result<RecordActivityTaskHeartbeatByIdResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn scan_workflow_executions(
-            &self,
-            _r: ScanWorkflowExecutionsRequest,
-        ) -> Result<ScanWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn count_workflow_executions(
-            &self,
-            _r: CountWorkflowExecutionsRequest,
-        ) -> Result<CountWorkflowExecutionsResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn get_search_attributes(
-            &self,
-            _r: GetSearchAttributesRequest,
-        ) -> Result<GetSearchAttributesResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn reset_workflow_execution(
-            &self,
-            _r: ResetWorkflowExecutionRequest,
-        ) -> Result<ResetWorkflowExecutionResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn describe_task_list(
-            &self,
-            _r: DescribeTaskListRequest,
-        ) -> Result<DescribeTaskListResponse, Self::Error> {
-            unimplemented!()
-        }
-        async fn refresh_workflow_tasks(
-            &self,
-            _r: RefreshWorkflowTasksRequest,
-        ) -> Result<RefreshWorkflowTasksResponse, Self::Error> {
-            unimplemented!()
+        ) -> Result<RecordActivityTaskHeartbeatResponse, TransportError> {
+            self.heartbeat_count.fetch_add(1, Ordering::Relaxed);
+            if self.heartbeat_not_found.load(Ordering::Relaxed) {
+                return Err(TransportError::Server(
+                    crabdance_core::ServerError::EntityNotExists {
+                        message: "activity task not found".to_string(),
+                    },
+                ));
+            }
+            Ok(RecordActivityTaskHeartbeatResponse {
+                cancel_requested: self.heartbeat_cancel.load(Ordering::Relaxed),
+            })
         }
     }
 
-    fn handler_with(service: Arc<RecordingService>) -> ActivityTaskHandler {
+    fn handler_with(service: Arc<Stubbed<RecordingService>>) -> ActivityTaskHandler {
         ActivityTaskHandler::new(
             service,
             Arc::new(crate::registry::WorkflowRegistry::new()),
@@ -1023,7 +1069,7 @@ mod tests {
     /// preserving the cancel details — so history records `ActivityTaskCanceled`.
     #[tokio::test]
     async fn canceled_disposition_responds_canceled_with_details() {
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let handler = handler_with(service.clone());
         let task = task_with_token(b"tok-cancel");
 
@@ -1075,7 +1121,7 @@ mod tests {
             }
         }
 
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let registry = crate::registry::WorkflowRegistry::new();
         registry.register_activity("TestActivity", Box::new(CancelActivity));
         let handler = ActivityTaskHandler::new(
@@ -1091,6 +1137,66 @@ mod tests {
             matches!(disposition, ActivityDisposition::Canceled { .. }),
             "expected Canceled disposition, got {disposition:?}"
         );
+    }
+
+    /// The propagated trace context carried on the activity task's `header` is
+    /// exposed to activity code via `ActivityContext::propagation_context()`
+    /// when the worker has context propagators configured (issue #39). This is
+    /// the receiving end of the start → workflow → activity header chain.
+    #[tokio::test]
+    async fn activity_context_exposes_propagated_header_value() {
+        #[derive(Clone)]
+        struct EchoTraceparentActivity;
+
+        impl crate::registry::Activity for EchoTraceparentActivity {
+            fn execute(
+                &self,
+                ctx: &crabdance_activity::ActivityContext,
+                _input: Option<Vec<u8>>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<u8>, crate::registry::ActivityErrorDefault>,
+                        > + Send,
+                >,
+            > {
+                let traceparent = ctx
+                    .propagation_context()
+                    .get(crabdance_core::TRACEPARENT_HEADER)
+                    .map(|v| v.to_vec())
+                    .unwrap_or_default();
+                Box::pin(async move { Ok(traceparent) })
+            }
+        }
+
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        let registry = crate::registry::WorkflowRegistry::new();
+        registry.register_activity("TestActivity", Box::new(EchoTraceparentActivity));
+        let handler = ActivityTaskHandler::new(
+            service,
+            Arc::new(registry),
+            "test-identity".to_string(),
+            None,
+        )
+        .with_context_propagators(vec![Arc::new(crabdance_core::W3CTraceContextPropagator)]);
+
+        let mut task = task_with_token(b"tok-propagation");
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(
+            crabdance_core::TRACEPARENT_HEADER.to_string(),
+            b"00-activity-trace-01".to_vec(),
+        );
+        task.header = Some(crabdance_proto::shared::Header { fields });
+
+        let disposition = handler.run_activity(&task, "TestActivity", None).await;
+        match disposition {
+            ActivityDisposition::Completed(result) => assert_eq!(
+                result,
+                b"00-activity-trace-01".to_vec(),
+                "the activity must observe the propagated traceparent"
+            ),
+            other => panic!("expected Completed disposition, got {other:?}"),
+        }
     }
 
     /// A long-running activity can observe the worker-stop signal through its
@@ -1125,7 +1231,7 @@ mod tests {
             }
         }
 
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let registry = crate::registry::WorkflowRegistry::new();
         registry.register_activity("TestActivity", Box::new(WindDownActivity));
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -1212,7 +1318,7 @@ mod tests {
                 captured: captured.clone(),
             }),
         );
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let handler = ActivityTaskHandler::new(
             service,
             Arc::new(registry),
@@ -1280,7 +1386,7 @@ mod tests {
                 captured: captured.clone(),
             }),
         );
-        let service = Arc::new(RecordingService::default());
+        let service = Arc::new(Stubbed(RecordingService::default()));
         let handler = ActivityTaskHandler::new(
             service,
             Arc::new(registry),
@@ -1311,5 +1417,245 @@ mod tests {
             started >= before && started <= after,
             "started_time {started} not within [{before}, {after}]"
         );
+    }
+
+    // ------------------------------------------------------------------------------
+    // Session-creation activity (issue #43): long-running + heartbeating, with an
+    // RAII token guard so worker death / cancellation / failure reclaims the slot.
+    // ------------------------------------------------------------------------------
+
+    /// A poll task for the internal session-creation activity of `session_id`,
+    /// with a 1s heartbeat timeout (heartbeat interval ~333ms).
+    fn session_creation_task(token: &[u8], session_id: &str) -> PollForActivityTaskResponse {
+        let mut task = task_with_token(token);
+        task.activity_type = Some(crabdance_proto::shared::ActivityType {
+            name: crabdance_workflow::SESSION_CREATION_ACTIVITY.to_string(),
+        });
+        task.input = Some(session_id.as_bytes().to_vec());
+        task.heartbeat_timeout_seconds = Some(1);
+        task.workflow_domain = Some("test-domain".to_string());
+        task.workflow_execution = Some(crabdance_proto::shared::WorkflowExecution {
+            workflow_id: "wf-session".to_string(),
+            run_id: "run-session".to_string(),
+        });
+        task
+    }
+
+    fn session_completion_task(token: &[u8], session_id: &str) -> PollForActivityTaskResponse {
+        let mut task = task_with_token(token);
+        task.activity_type = Some(crabdance_proto::shared::ActivityType {
+            name: crabdance_workflow::SESSION_COMPLETION_ACTIVITY.to_string(),
+        });
+        task.input = Some(session_id.as_bytes().to_vec());
+        task
+    }
+
+    fn session_handler(
+        service: Arc<Stubbed<RecordingService>>,
+        env: Arc<crate::session::SessionEnvironment>,
+    ) -> Arc<ActivityTaskHandler> {
+        Arc::new(handler_with(service).with_session_environment(env))
+    }
+
+    /// Wait (bounded) until `condition` holds.
+    async fn wait_until(condition: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not reached within 5s");
+    }
+
+    /// The full worker-side session lifecycle: the creation activity acquires a
+    /// token, signals the workflow with the resource task list, stays running
+    /// (heartbeating) instead of completing, and only completes — releasing the
+    /// token — once the completion activity notifies it.
+    #[tokio::test]
+    async fn session_creation_signals_response_and_completes_via_completion_activity() {
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        let env = crate::session::SessionEnvironment::new("res-1", 2);
+        let handler = session_handler(service.clone(), env.clone());
+
+        let creation = {
+            let handler = handler.clone();
+            let task = session_creation_task(b"tok-sess-create", "sess-1");
+            tokio::spawn(async move { handler.handle(task).await })
+        };
+
+        // Establishment: the workflow is signalled on the session-id channel with
+        // the creation response, while the activity itself keeps running.
+        let svc = service.clone();
+        wait_until(move || !svc.recorded_signals().is_empty()).await;
+        let signal = service.recorded_signals().remove(0);
+        assert_eq!(signal.signal_name, "sess-1");
+        assert_eq!(signal.domain, "test-domain");
+        let response: crabdance_workflow::session::SessionCreationResponse =
+            serde_json::from_slice(&signal.input.expect("signal carries the response")).unwrap();
+        assert_eq!(response.tasklist, env.resource_tasklist);
+        assert_eq!(response.resource_id, "res-1");
+        assert_eq!(env.available_tokens(), 1, "session holds a token");
+        assert!(
+            service.recorded().is_none(),
+            "long-running creation activity must not respond before completion"
+        );
+
+        // Completion: the completion activity notifies the in-worker channel; the
+        // creation activity then responds completed and releases the token.
+        handler
+            .handle(session_completion_task(b"tok-sess-complete", "sess-1"))
+            .await
+            .expect("completion activity succeeds");
+
+        tokio::time::timeout(Duration::from_secs(5), creation)
+            .await
+            .expect("creation activity completes after session completion")
+            .expect("join")
+            .expect("creation activity reports success");
+
+        assert_eq!(env.available_tokens(), 2, "token released on completion");
+        let kinds = service.recorded_all();
+        assert!(
+            kinds
+                .iter()
+                .all(|r| matches!(r, RecordedResponse::Completed { .. })),
+            "both internal activities complete, got {kinds:?}"
+        );
+    }
+
+    /// Server-side cancellation delivered through the heartbeat response ends the
+    /// creation activity as canceled and reclaims the token (the activity slot is
+    /// what the server frees when a session worker dies).
+    #[tokio::test]
+    async fn session_creation_cancelled_via_heartbeat_releases_token() {
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        service.heartbeat_cancel.store(true, Ordering::Relaxed);
+        let env = crate::session::SessionEnvironment::new("res-1", 1);
+        let handler = session_handler(service.clone(), env.clone());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            handler.handle(session_creation_task(b"tok-sess-cancel", "sess-2")),
+        )
+        .await
+        .expect("cancellation observed on the first heartbeat");
+
+        assert!(matches!(result, Err(CadenceError::Canceled(_))));
+        assert!(service.heartbeats() >= 1, "the activity heartbeated");
+        assert_eq!(
+            service.recorded(),
+            Some(RecordedResponse::Canceled { details: None })
+        );
+        assert_eq!(env.available_tokens(), 1, "token reclaimed on cancellation");
+    }
+
+    /// A non-retryable heartbeat failure (the server already timed the task out —
+    /// the worker-death detection surfacing on a still-alive worker) ends the
+    /// creation activity and reclaims the token without a terminal response.
+    #[tokio::test]
+    async fn session_creation_heartbeat_loss_releases_token() {
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        service.heartbeat_not_found.store(true, Ordering::Relaxed);
+        let env = crate::session::SessionEnvironment::new("res-1", 1);
+        let handler = session_handler(service.clone(), env.clone());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            handler.handle(session_creation_task(b"tok-sess-lost", "sess-3")),
+        )
+        .await
+        .expect("heartbeat loss observed on the first heartbeat");
+
+        assert!(result.is_err(), "the lost task surfaces as an error");
+        assert_eq!(
+            service.recorded(),
+            None,
+            "no terminal response is sent for a task the server already closed"
+        );
+        assert_eq!(
+            env.available_tokens(),
+            1,
+            "token reclaimed on heartbeat loss"
+        );
+    }
+
+    /// A full token bucket fails the creation activity immediately with the Go
+    /// error text.
+    #[tokio::test]
+    async fn session_creation_fails_when_bucket_is_full() {
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        let env = crate::session::SessionEnvironment::new("res-1", 0);
+        let handler = session_handler(service.clone(), env.clone());
+
+        let result = handler
+            .handle(session_creation_task(b"tok-sess-full", "sess-4"))
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CadenceError::Other(ref m)) if m == "too many outstanding sessions"
+        ));
+        assert!(matches!(
+            service.recorded(),
+            Some(RecordedResponse::Failed { .. })
+        ));
+        assert!(service.recorded_signals().is_empty());
+    }
+
+    /// A failed creation-response signal rolls the token back (the session was
+    /// never confirmed to the workflow) and fails the task so Cadence can retry.
+    #[tokio::test]
+    async fn session_creation_signal_failure_rolls_back_token() {
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        service.fail_signals.store(true, Ordering::Relaxed);
+        let env = crate::session::SessionEnvironment::new("res-1", 1);
+        let handler = session_handler(service.clone(), env.clone());
+
+        let result = handler
+            .handle(session_creation_task(b"tok-sess-sigfail", "sess-5"))
+            .await;
+
+        assert!(result.is_err());
+        assert!(matches!(
+            service.recorded(),
+            Some(RecordedResponse::Failed { .. })
+        ));
+        assert_eq!(env.available_tokens(), 1, "token rolled back");
+    }
+
+    /// The worker-stop signal winds the long-running creation activity down
+    /// (canceled) and reclaims the token, so shutdown does not strand the slot.
+    #[tokio::test]
+    async fn session_creation_winds_down_on_worker_stop() {
+        let service = Arc::new(Stubbed(RecordingService::default()));
+        let env = crate::session::SessionEnvironment::new("res-1", 1);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let handler = Arc::new(
+            handler_with(service.clone())
+                .with_session_environment(env.clone())
+                .with_worker_stop_channel(stop_rx),
+        );
+
+        let creation = {
+            let handler = handler.clone();
+            let task = session_creation_task(b"tok-sess-stop", "sess-6");
+            tokio::spawn(async move { handler.handle(task).await })
+        };
+
+        let svc = service.clone();
+        wait_until(move || !svc.recorded_signals().is_empty()).await;
+        stop_tx.send(true).expect("send worker stop");
+
+        let result = tokio::time::timeout(Duration::from_secs(5), creation)
+            .await
+            .expect("creation activity winds down on worker stop")
+            .expect("join");
+        assert!(matches!(result, Err(CadenceError::Canceled(_))));
+        assert_eq!(
+            service.recorded(),
+            Some(RecordedResponse::Canceled { details: None })
+        );
+        assert_eq!(env.available_tokens(), 1, "token reclaimed on worker stop");
     }
 }
