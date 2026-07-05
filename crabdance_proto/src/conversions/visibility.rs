@@ -3,6 +3,7 @@
 use crate::generated as pb;
 use crate::workflow_service as api;
 
+use super::helpers::indexed_value_type_from_pb;
 use super::workflow::pb_workflow_execution_info_to_api;
 
 // ============================================================================
@@ -71,20 +72,14 @@ impl From<pb::GetSearchAttributesResponse> for api::GetSearchAttributesResponse 
         let keys = resp
             .keys
             .into_iter()
-            .map(|(k, v)| (k, indexed_value_type_from_pb(v)))
+            .map(|(k, v)| {
+                // Unknown/Invalid wire types default to String, matching prior behaviour.
+                (
+                    k,
+                    indexed_value_type_from_pb(v).unwrap_or(api::IndexedValueType::String),
+                )
+            })
             .collect();
         api::GetSearchAttributesResponse { keys }
-    }
-}
-
-fn indexed_value_type_from_pb(value: i32) -> api::IndexedValueType {
-    match value {
-        0 => api::IndexedValueType::String,
-        1 => api::IndexedValueType::Keyword,
-        2 => api::IndexedValueType::Int,
-        3 => api::IndexedValueType::Double,
-        4 => api::IndexedValueType::Bool,
-        5 => api::IndexedValueType::Datetime,
-        _ => api::IndexedValueType::String, // Default to String for unknown types
     }
 }

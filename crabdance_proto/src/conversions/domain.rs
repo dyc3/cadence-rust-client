@@ -42,12 +42,9 @@ impl From<api::RegisterDomainRequest> for pb::RegisterDomainRequest {
             active_cluster_name,
             data: req.data,
             is_global_domain: is_global,
-            history_archival_status: req.history_archival_status.map(|s| s as i32).unwrap_or(0),
+            history_archival_status: archival_status_to_pb(req.history_archival_status),
             history_archival_uri: req.history_archival_uri.unwrap_or_default(),
-            visibility_archival_status: req
-                .visibility_archival_status
-                .map(|s| s as i32)
-                .unwrap_or(0),
+            visibility_archival_status: archival_status_to_pb(req.visibility_archival_status),
             visibility_archival_uri: req.visibility_archival_uri.unwrap_or_default(),
             active_clusters: None,
             active_clusters_by_region: std::collections::HashMap::new(),
@@ -76,12 +73,9 @@ impl From<pb::DescribeDomainResponse> for api::DescribeDomainResponse {
         if let Some(d) = resp.domain {
             let domain_info = Some(api::DomainInfo {
                 name: d.name.clone(),
-                // Proto DomainStatus: 0=Invalid, 1=Registered, 2=Deprecated, 3=Deleted.
-                status: Some(match d.status {
-                    2 => api::DomainStatus::Deprecated,
-                    3 => api::DomainStatus::Deleted,
-                    _ => api::DomainStatus::Registered,
-                }),
+                status: Some(
+                    domain_status_from_pb(d.status).unwrap_or(api::DomainStatus::Registered),
+                ),
                 description: d.description.clone(),
                 owner_email: d.owner_email.clone(),
                 data: d.data.clone(),
@@ -95,15 +89,9 @@ impl From<pb::DescribeDomainResponse> for api::DescribeDomainResponse {
                 .unwrap_or(0)
                     / 86400, // seconds to days
                 emit_metric: d.bad_binaries.is_some(),
-                history_archival_status: Some(match d.history_archival_status {
-                    1 => api::ArchivalStatus::Enabled,
-                    _ => api::ArchivalStatus::Disabled,
-                }),
+                history_archival_status: archival_status_from_pb(d.history_archival_status),
                 history_archival_uri: d.history_archival_uri.clone(),
-                visibility_archival_status: Some(match d.visibility_archival_status {
-                    1 => api::ArchivalStatus::Enabled,
-                    _ => api::ArchivalStatus::Disabled,
-                }),
+                visibility_archival_status: archival_status_from_pb(d.visibility_archival_status),
                 visibility_archival_uri: d.visibility_archival_uri.clone(),
             });
 
@@ -230,12 +218,9 @@ impl From<pb::UpdateDomainResponse> for api::UpdateDomainResponse {
         if let Some(d) = resp.domain {
             let domain_info = Some(api::DomainInfo {
                 name: d.name.clone(),
-                // Proto DomainStatus: 0=Invalid, 1=Registered, 2=Deprecated, 3=Deleted.
-                status: Some(match d.status {
-                    2 => api::DomainStatus::Deprecated,
-                    3 => api::DomainStatus::Deleted,
-                    _ => api::DomainStatus::Registered,
-                }),
+                status: Some(
+                    domain_status_from_pb(d.status).unwrap_or(api::DomainStatus::Registered),
+                ),
                 description: d.description.clone(),
                 owner_email: d.owner_email.clone(),
                 data: d.data.clone(),
@@ -249,15 +234,9 @@ impl From<pb::UpdateDomainResponse> for api::UpdateDomainResponse {
                 .unwrap_or(0)
                     / 86400,
                 emit_metric: d.bad_binaries.is_some(),
-                history_archival_status: Some(match d.history_archival_status {
-                    1 => api::ArchivalStatus::Enabled,
-                    _ => api::ArchivalStatus::Disabled,
-                }),
+                history_archival_status: archival_status_from_pb(d.history_archival_status),
                 history_archival_uri: d.history_archival_uri.clone(),
-                visibility_archival_status: Some(match d.visibility_archival_status {
-                    1 => api::ArchivalStatus::Enabled,
-                    _ => api::ArchivalStatus::Disabled,
-                }),
+                visibility_archival_status: archival_status_from_pb(d.visibility_archival_status),
                 visibility_archival_uri: d.visibility_archival_uri.clone(),
             });
 
