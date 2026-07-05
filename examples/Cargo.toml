@@ -1,0 +1,14 @@
+[package]
+name = "crabdance_examples"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+crabdance = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+chrono = { workspace = true, features = ["serde"] }
+async-trait = { workspace = true }

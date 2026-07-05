@@ -5,6 +5,27 @@ use crate::workflow_service as api;
 
 use super::helpers::*;
 
+/// Map the domain [`WorkflowIdReusePolicy`](crate::shared::WorkflowIdReusePolicy) to
+/// the wire enum's `i32` discriminant.
+///
+/// The domain enum (`crate::shared`) and the generated wire enum use DIFFERENT
+/// numbering — the wire enum has an extra `Invalid = 0` variant, so every domain
+/// variant sits one below its wire counterpart. A raw `as i32` cast therefore shifts
+/// each policy by one (e.g. domain `RejectDuplicate = 2` would arrive as wire
+/// `AllowDuplicate = 2`), silently corrupting the caller's intent. Map by name.
+fn reuse_policy_to_pb(policy: Option<crate::shared::WorkflowIdReusePolicy>) -> i32 {
+    use crate::shared::WorkflowIdReusePolicy as Domain;
+    match policy {
+        Some(Domain::AllowDuplicateFailedOnly) => {
+            pb::WorkflowIdReusePolicy::AllowDuplicateFailedOnly as i32
+        }
+        Some(Domain::AllowDuplicate) => pb::WorkflowIdReusePolicy::AllowDuplicate as i32,
+        Some(Domain::RejectDuplicate) => pb::WorkflowIdReusePolicy::RejectDuplicate as i32,
+        Some(Domain::TerminateIfRunning) => pb::WorkflowIdReusePolicy::TerminateIfRunning as i32,
+        None => pb::WorkflowIdReusePolicy::Invalid as i32,
+    }
+}
+
 // ============================================================================
 // Start Workflow Execution
 // ============================================================================
@@ -25,7 +46,7 @@ impl From<api::StartWorkflowExecutionRequest> for pb::StartWorkflowExecutionRequ
             ),
             identity: req.identity,
             request_id: req.request_id,
-            workflow_id_reuse_policy: req.workflow_id_reuse_policy.map(|p| p as i32).unwrap_or(0),
+            workflow_id_reuse_policy: reuse_policy_to_pb(req.workflow_id_reuse_policy),
             retry_policy: req.retry_policy.map(Into::into),
             cron_schedule: req.cron_schedule.unwrap_or_default(),
             memo: req.memo.map(api_memo_to_pb),
@@ -95,7 +116,7 @@ impl From<api::SignalWithStartWorkflowExecutionRequest>
             ),
             identity: req.identity,
             request_id: req.request_id,
-            workflow_id_reuse_policy: req.workflow_id_reuse_policy.map(|p| p as i32).unwrap_or(0),
+            workflow_id_reuse_policy: reuse_policy_to_pb(req.workflow_id_reuse_policy),
             retry_policy: req.retry_policy.map(Into::into),
             cron_schedule: req.cron_schedule.unwrap_or_default(),
             memo: req.memo.map(api_memo_to_pb),

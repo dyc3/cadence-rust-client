@@ -113,6 +113,14 @@ impl Activity for InitiatePaymentActivity {
                 .map_err(ActivityError::execution_failed_error)?;
 
             // Stubbed: generate a mock payment intent ID
+            //
+            // NOTE: minting an idempotency ID *inside* an activity body is an
+            // anti-pattern. If this activity is retried, the retry re-runs this
+            // line and mints a *new* ID, so a downstream provider cannot dedup
+            // and may be hit twice. The correct pattern is to generate the ID in
+            // the workflow via `ctx.side_effect(...)` and pass it as activity
+            // input, so every retry sees the same ID — see
+            // `examples/src/bin/payment_idempotency.rs`.
             let payment_intent = PaymentIntent {
                 payment_intent_id: format!("pi_{}", Uuid::new_v4().to_string().replace("-", "")),
                 status: "requires_confirmation".to_string(),

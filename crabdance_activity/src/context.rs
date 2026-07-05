@@ -9,16 +9,30 @@ use crabdance_core::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Activity runtime trait for interacting with the worker
+/// The worker-side backend an [`ActivityContext`] delegates to for live
+/// interactions with a running activity task.
+///
+/// The worker implements this and injects it into the context; the test suite
+/// and local activities leave it absent, in which case heartbeats are dropped and
+/// cancellation always reports `false`. Activity authors call the equivalent
+/// methods on [`ActivityContext`] rather than this trait directly.
 pub trait ActivityRuntime: Send + Sync {
-    /// Record a heartbeat
+    /// Forward a heartbeat (with optional progress details) to the worker, which
+    /// relays it to the Cadence server.
     fn record_heartbeat(&self, details: Option<Vec<u8>>);
 
-    /// Check if activity is cancelled
+    /// Whether the server has requested cancellation of this activity. The worker
+    /// learns of cancellation through heartbeat responses.
     fn is_cancelled(&self) -> bool;
 }
 
-/// Activity context for executing activity logic
+/// Handle passed to every activity, exposing the activity's metadata and its
+/// live channels to the worker: heartbeating, cancellation and worker-shutdown
+/// signals, deadlines, injected resources, logging, and metrics.
+///
+/// The worker constructs one per activity task and passes it as the first
+/// argument to your `#[activity]` function. It is cheap to [`Clone`] (all
+/// interior state is shared behind `Arc`s).
 #[derive(Clone)]
 pub struct ActivityContext {
     activity_info: ActivityInfo,
@@ -36,6 +50,10 @@ pub struct ActivityContext {
 }
 
 impl ActivityContext {
+    /// Build a context for a normal (server-dispatched) activity task from its
+    /// [`ActivityInfo`] and the worker's [`ActivityRuntime`]. The worker calls
+    /// this; pass `None` for the runtime to get a detached context (heartbeats are
+    /// dropped and cancellation reports `false`), as the test suite does.
     pub fn new(
         activity_info: ActivityInfo,
         runtime: Option<std::sync::Arc<dyn ActivityRuntime>>,
@@ -101,6 +119,9 @@ impl ActivityContext {
         }
     }
 
+    /// Like [`new_for_local_activity`](Self::new_for_local_activity), but also
+    /// makes the worker's typed resource set available to the local activity (so
+    /// resource-guard arguments resolve).
     pub fn new_for_local_activity_with_resources(
         workflow_info: crabdance_core::WorkflowInfo,
         activity_type: String,
@@ -120,6 +141,9 @@ impl ActivityContext {
         ctx
     }
 
+    /// Build a context for a server-dispatched activity as in
+    /// [`new`](Self::new), additionally attaching the worker's typed resource set
+    /// so resource-guard arguments resolve.
     pub fn with_resources(
         activity_info: ActivityInfo,
         runtime: Option<std::sync::Arc<dyn ActivityRuntime>>,
@@ -158,7 +182,8 @@ impl ActivityContext {
         &self.propagation
     }
 
-    /// Borrow the configured payload converter.
+    /// Borrow the configured payload converter, used to decode this activity's
+    /// input and encode its result.
     pub fn converter(&self) -> &dyn DataConverter {
         self.converter.as_ref()
     }
@@ -169,35 +194,59 @@ impl ActivityContext {
         self.converter.clone()
     }
 
-    /// Set the worker stop channel
+    /// Wire in the worker's shutdown-notification channel. The worker calls this;
+    /// it backs [`is_worker_stopping`](Self::is_worker_stopping) and
+    /// [`worker_stopping`](Self::worker_stopping).
     pub fn set_worker_stop_channel(&mut self, channel: tokio::sync::watch::Receiver<bool>) {
         self.worker_stop_channel = Some(channel);
     }
 
-    /// Get activity information
+    /// The immutable [`ActivityInfo`] for this task — IDs, type, attempt number,
+    /// timestamps, timeouts, and any heartbeat details carried over from a
+    /// previous attempt.
     pub fn get_info(&self) -> &ActivityInfo {
         &self.activity_info
     }
 
-    /// Record a heartbeat with optional details
+    /// Report liveness to the Cadence server, optionally attaching opaque progress
+    /// `details`.
+    ///
+    /// Any activity that runs longer than its heartbeat timeout **must** call this
+    /// periodically or the server will consider it dead and retry it. Heartbeating
+    /// serves two purposes: it proves the activity is still alive, and it is the
+    /// only channel over which cancellation is delivered — the return value carries
+    /// no data, but the worker observes the server's cancellation request through
+    /// the heartbeat response, after which [`is_cancelled`](Self::is_cancelled)
+    /// flips to `true`. The `details` you pass are persisted and handed back via
+    /// [`get_heartbeat_details`](Self::get_heartbeat_details) on the next attempt,
+    /// letting a retried activity resume from its last checkpoint.
+    ///
+    /// No-op when the context has no [`ActivityRuntime`] (local activities, test
+    /// suite).
     pub fn record_heartbeat(&self, details: Option<&[u8]>) {
         if let Some(runtime) = &self.runtime {
             runtime.record_heartbeat(details.map(|d| d.to_vec()));
         }
     }
 
-    /// Check if heartbeat details exist from previous attempts
+    /// Whether a previous attempt of this activity recorded heartbeat details.
+    /// Check this at the top of an activity to decide whether to resume from a
+    /// checkpoint (see [`get_heartbeat_details`](Self::get_heartbeat_details)).
     pub fn has_heartbeat_details(&self) -> bool {
         self.activity_info.heartbeat_details.is_some()
     }
 
-    /// Get heartbeat details from previous attempts
+    /// The heartbeat `details` recorded by the most recent previous attempt, if
+    /// any. Decode these to resume long-running work where the last attempt left
+    /// off instead of starting over.
     pub fn get_heartbeat_details(&self) -> Option<&[u8]> {
         self.activity_info.heartbeat_details.as_deref()
     }
 
-    /// Get the worker stop channel
-    /// This can be used to detect when the worker is shutting down
+    /// The raw worker-shutdown watch channel, if wired. Prefer
+    /// [`is_worker_stopping`](Self::is_worker_stopping) for a one-shot check or
+    /// [`worker_stopping`](Self::worker_stopping) to await shutdown; reach for the
+    /// channel only when you need to `select!` on it alongside your own receivers.
     pub fn get_worker_stop_channel(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
         self.worker_stop_channel.as_ref()
     }
@@ -233,7 +282,14 @@ impl ActivityContext {
         }
     }
 
-    /// Check if the activity has been cancelled
+    /// Whether the server has requested cancellation of this activity.
+    ///
+    /// Cancellation is delivered through heartbeat responses, so this only becomes
+    /// `true` after the activity has [heartbeated](Self::record_heartbeat) —
+    /// non-heartbeating activities never observe it. A cooperative long-running
+    /// activity should poll this between units of work and return promptly (with a
+    /// canceled/retryable error) once it flips. Always `false` when no
+    /// [`ActivityRuntime`] is wired (local activities, test suite).
     pub fn is_cancelled(&self) -> bool {
         if let Some(runtime) = &self.runtime {
             return runtime.is_cancelled();
@@ -241,12 +297,17 @@ impl ActivityContext {
         false
     }
 
-    /// Get the deadline for activity completion
+    /// The instant by which this activity must complete (derived from its
+    /// start-to-close / schedule-to-close timeouts), or `None` if no deadline was
+    /// supplied. See [`get_remaining_time`](Self::get_remaining_time) for the
+    /// time left.
     pub fn get_deadline(&self) -> Option<Instant> {
         self.deadline
     }
 
-    /// Get the remaining time before deadline
+    /// The time remaining until the [deadline](Self::get_deadline), saturating at
+    /// zero once it has passed; `None` when there is no deadline. Useful to size
+    /// internal timeouts so the activity gives up before the server does.
     pub fn get_remaining_time(&self) -> Option<Duration> {
         self.deadline.map(|d| {
             let now = Instant::now();
@@ -258,22 +319,33 @@ impl ActivityContext {
         })
     }
 
-    /// Get logger for activity
+    /// A [`Logger`] for emitting diagnostics from activity code. The default
+    /// implementation writes to stdout/stderr.
     pub fn get_logger(&self) -> Box<dyn Logger> {
         Box::new(ConsoleLogger)
     }
 
-    /// Get metrics scope for activity
+    /// A [`MetricsScope`] for recording counters, timers, and gauges from activity
+    /// code. The default implementation discards everything.
     pub fn get_metrics_scope(&self) -> Box<dyn MetricsScope> {
         Box::new(NoopMetricsScope)
     }
 
+    /// Borrow a typed value of type `R` from the worker's resource set, if one was
+    /// registered and its type matches. This is the manual counterpart to a
+    /// [`FromResources`](crabdance_core::FromResources) guard argument on an
+    /// `#[activity]` function; returns `None` when no resources are attached or the
+    /// type does not match.
     pub fn resources<R: 'static>(&self) -> Option<&R> {
         self.resources
             .as_ref()
             .and_then(|resources| resources.downcast_ref::<R>())
     }
 
+    /// Wrap this activity's resource set as a [`ResourceContext`] for use with
+    /// [`FromResources`](crabdance_core::FromResources) guards; `None` when no
+    /// resources are attached. The `#[activity]` macro calls this when resolving
+    /// guard arguments.
     pub fn resource_context(&self) -> Option<ResourceContext<'_>> {
         self.resources
             .as_ref()
@@ -283,29 +355,51 @@ impl ActivityContext {
     }
 }
 
-/// Activity information
+/// Immutable metadata describing the activity task the worker is currently
+/// running, obtained via [`ActivityContext::get_info`].
 #[derive(Debug, Clone)]
 pub struct ActivityInfo {
+    /// Unique ID of this activity within its workflow execution. Stable across
+    /// retries, so it makes a good idempotency key.
     pub activity_id: String,
+    /// The registered activity type name (the `name = "..."` from `#[activity]`,
+    /// or the function name).
     pub activity_type: String,
+    /// Opaque token identifying this task to the server. Needed to complete the
+    /// activity asynchronously via the client's `complete_activity`.
     pub task_token: Vec<u8>,
+    /// The workflow execution that scheduled this activity.
     pub workflow_execution: WorkflowExecution,
+    /// 1-based attempt number; greater than 1 means this activity is being retried.
     pub attempt: i32,
+    /// When the server scheduled this activity task.
     pub scheduled_time: chrono::DateTime<chrono::Utc>,
+    /// When this worker started executing this attempt.
     pub started_time: chrono::DateTime<chrono::Utc>,
+    /// Local deadline by which this attempt must finish, if a timeout was set;
+    /// mirrored by [`ActivityContext::get_deadline`].
     pub deadline: Option<Instant>,
+    /// Configured heartbeat timeout; the activity must
+    /// [heartbeat](ActivityContext::record_heartbeat) more often than this. Zero
+    /// means heartbeating is not required.
     pub heartbeat_timeout: Duration,
+    /// Heartbeat details recorded by the previous attempt, if any — the raw bytes
+    /// behind [`ActivityContext::get_heartbeat_details`].
     pub heartbeat_details: Option<Vec<u8>>,
 }
 
-/// Workflow execution identifier
+/// Identifies a running workflow instance by its workflow ID and the server-
+/// assigned run ID of the current run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowExecution {
+    /// Caller-chosen workflow ID, unique among open executions in the domain.
     pub workflow_id: String,
+    /// Server-assigned ID of this particular run (changes on continue-as-new/retry).
     pub run_id: String,
 }
 
 impl WorkflowExecution {
+    /// Construct a [`WorkflowExecution`] from a workflow ID and run ID.
     pub fn new(workflow_id: impl Into<String>, run_id: impl Into<String>) -> Self {
         Self {
             workflow_id: workflow_id.into(),
@@ -314,16 +408,25 @@ impl WorkflowExecution {
     }
 }
 
-/// Activity options for registration
+/// Options controlling how a workflow schedules and runs an activity — its target
+/// task list, the four Cadence activity timeouts, and its retry policy.
 #[derive(Debug, Clone)]
 pub struct ActivityOptions {
+    /// Registered activity type name to invoke.
     pub name: String,
+    /// Task list the activity is dispatched to (which worker pool runs it).
     pub task_list: String,
+    /// Maximum total time from scheduling to completion, across all attempts.
     pub schedule_to_close_timeout: Duration,
+    /// Maximum time the task may sit queued before a worker starts it.
     pub schedule_to_start_timeout: Duration,
+    /// Maximum time for a single attempt, from start to completion.
     pub start_to_close_timeout: Duration,
+    /// Maximum gap allowed between heartbeats before the attempt is timed out.
     pub heartbeat_timeout: Duration,
+    /// Retry policy for failed attempts; `None` uses the server default.
     pub retry_policy: Option<RetryPolicy>,
+    /// Disable the per-activity health/metrics (EKG) reporting.
     pub disable_ekg: bool,
 }
 
@@ -354,11 +457,17 @@ impl Default for ActivityOptions {
 #[error("Activity result is pending - will be completed asynchronously")]
 pub struct ErrResultPending;
 
-/// Logger trait
+/// Structured logging sink handed to activities via
+/// [`ActivityContext::get_logger`]. Implement it to route activity logs into your
+/// own logging stack.
 pub trait Logger: Send + Sync {
+    /// Log at debug level.
     fn debug(&self, msg: &str);
+    /// Log at info level.
     fn info(&self, msg: &str);
+    /// Log at warning level.
     fn warn(&self, msg: &str);
+    /// Log at error level.
     fn error(&self, msg: &str);
 }
 
@@ -383,22 +492,33 @@ impl Logger for ConsoleLogger {
     }
 }
 
-/// Metrics scope trait
+/// Metrics sink handed to activities via [`ActivityContext::get_metrics_scope`].
+/// Implement it (and [`Counter`]/[`Timer`]/[`Gauge`]) to emit activity metrics
+/// into your own telemetry system.
 pub trait MetricsScope: Send + Sync {
+    /// Obtain a named [`Counter`].
     fn counter(&self, name: &str) -> Box<dyn Counter>;
+    /// Obtain a named [`Timer`].
     fn timer(&self, name: &str) -> Box<dyn Timer>;
+    /// Obtain a named [`Gauge`].
     fn gauge(&self, name: &str) -> Box<dyn Gauge>;
 }
 
+/// A monotonically increasing metric.
 pub trait Counter: Send + Sync {
+    /// Increment the counter by `delta`.
     fn inc(&self, delta: i64);
 }
 
+/// A metric that records durations of timed operations.
 pub trait Timer: Send + Sync {
+    /// Record a single observed `duration`.
     fn record(&self, duration: Duration);
 }
 
+/// A metric that tracks an instantaneous value.
 pub trait Gauge: Send + Sync {
+    /// Set the gauge to `value`.
     fn update(&self, value: f64);
 }
 
@@ -434,37 +554,39 @@ impl Gauge for NoopGauge {
     fn update(&self, _value: f64) {}
 }
 
-/// Get activity info from context (convenience function)
+/// Free-function form of [`ActivityContext::get_info`], mirroring the Go client's
+/// package-level `activity.GetInfo`.
 pub fn get_info(ctx: &ActivityContext) -> &ActivityInfo {
     ctx.get_info()
 }
 
-/// Record heartbeat (convenience function)
+/// Free-function form of [`ActivityContext::record_heartbeat`] (details always
+/// present), mirroring Go's `activity.RecordHeartbeat`.
 pub fn record_heartbeat(ctx: &ActivityContext, details: &[u8]) {
     ctx.record_heartbeat(Some(details));
 }
 
-/// Check if heartbeat details exist (convenience function)
+/// Free-function form of [`ActivityContext::has_heartbeat_details`].
 pub fn has_heartbeat_details(ctx: &ActivityContext) -> bool {
     ctx.has_heartbeat_details()
 }
 
-/// Get heartbeat details (convenience function)
+/// Free-function form of [`ActivityContext::get_heartbeat_details`].
 pub fn get_heartbeat_details(ctx: &ActivityContext) -> Option<&[u8]> {
     ctx.get_heartbeat_details()
 }
 
-/// Get logger (convenience function)
+/// Free-function form of [`ActivityContext::get_logger`].
 pub fn get_logger(ctx: &ActivityContext) -> Box<dyn Logger> {
     ctx.get_logger()
 }
 
-/// Get metrics scope (convenience function)
+/// Free-function form of [`ActivityContext::get_metrics_scope`].
 pub fn get_metrics_scope(ctx: &ActivityContext) -> Box<dyn MetricsScope> {
     ctx.get_metrics_scope()
 }
 
-/// Get worker stop channel (convenience function)
+/// Free-function form of [`ActivityContext::get_worker_stop_channel`].
 pub fn get_worker_stop_channel(
     ctx: &ActivityContext,
 ) -> Option<&tokio::sync::watch::Receiver<bool>> {

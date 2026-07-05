@@ -41,6 +41,23 @@ The property that replaying a workflow produces the identical sequence of comman
 A leak is any workflow-side operation whose result or ordering is decided outside
 the dispatcher (e.g. a detached `tokio::spawn`, wall-clock time, `rand`).
 
+## Execution Identity
+
+**Workflow ID**:
+The caller-supplied identifier of a workflow execution, unique within a domain among
+open executions. Chosen by the client from application data (e.g. `order-<id>`) so that
+starting "the same" logical workflow twice collapses to a single execution under the
+configured reuse policy — this is the caller's idempotency boundary. Distinct from the
+Run ID.
+_Avoid_: execution id, instance id (when you mean the caller-chosen key).
+
+**Run ID**:
+The server-assigned UUID identifying one specific execution attempt of a Workflow ID.
+A new Run ID is minted on each start, retry, reset, and continue-as-new; the Workflow ID
+stays constant across them. Use it to disambiguate *which* run — never as an idempotency
+key for external side effects (mint one via `side_effect` instead).
+_Avoid_: workflow id, execution id (when you mean the server-assigned run).
+
 ## Visibility & Management
 
 **Visibility**:
