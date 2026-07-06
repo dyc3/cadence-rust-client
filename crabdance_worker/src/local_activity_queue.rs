@@ -46,15 +46,19 @@ impl LocalActivityCancellation {
     }
 
     /// Resolves once cancellation is requested. Safe against a cancel that races
-    /// the wait: the flag is re-checked after registering interest in the
-    /// notification, so a `cancel()` between the initial check and the await is
-    /// not missed.
+    /// the wait: the waiter is registered (`Notified::enable`) *before* the flag
+    /// is re-checked — `notify_waiters` only wakes already-registered waiters
+    /// (registration otherwise happens on first poll), so a racing `cancel()`
+    /// either flips the flag before the re-check or wakes the registered
+    /// waiter; it can never do neither.
     pub async fn cancelled(&self) {
         loop {
             if self.is_cancelled() {
                 return;
             }
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }

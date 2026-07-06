@@ -277,7 +277,7 @@ fn cancelled_history() -> Vec<HistoryEvent> {
 }
 
 #[tokio::test]
-async fn replays_cancelled_workflow_clean() {
+async fn test_cancelled_workflow_history_replays_clean() {
     let registry = Arc::new(WorkflowRegistry::new());
     registry.register_workflow(WORKFLOW_TYPE, Box::new(CancelledActivityWorkflow));
     let replayer = WorkflowReplayer::new(registry);
