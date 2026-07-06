@@ -41,7 +41,7 @@ use crabdance::proto::workflow_service::{
 use crabdance::worker::registry::{Activity, ActivityError, Registry, Workflow, WorkflowError};
 use crabdance::worker::{CadenceWorker, Worker, WorkerOptions};
 use crabdance::workflow::future::{ActivityFailureInfo, ActivityFailureType};
-use crabdance::workflow::WorkflowContext;
+use crabdance::workflow::{workflow_select, WorkflowContext};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -257,7 +257,7 @@ impl Workflow for PaymentConfirmationWorkflow {
             let timeout_duration = Duration::from_secs(30);
             let signal_timeout = ctx.sleep(timeout_duration);
 
-            tokio::select! {
+            workflow_select! {
                 // Handle payment confirmed signal
                 signal_data = async { confirmed_channel.recv().await } => {
                     if let Some(data) = signal_data {

@@ -1,0 +1,23 @@
+# Workflow code must use `workflow_select!` (crabdance_workflow), never bare
+# `tokio::select!`: the bare macro picks its poll-start branch at random, so two
+# branches ready in the same dispatcher pump pass can produce different winners
+# on original execution vs replay — a silent determinism bug (ADR 0005, #65).
+#
+# The lint targets `thread_rng_n`, the RNG hook only an *unbiased* select
+# expands (a `biased;` select — which is what `workflow_select!` expands to —
+# never calls it), because clippy's `disallowed-macros` on `tokio::select`
+# would also fire through `workflow_select!`'s own expansion at every call
+# site, and clippy (as of 1.96) does not honor item-level `#[allow]`s around
+# external-macro expansions — only crate-level ones, which would disable the
+# lint wholesale. Disallowing the RNG hook instead flags exactly the hazard:
+# a randomized select. Caveat: the path is a tokio implementation detail
+# (`#[doc(hidden)]`); if a tokio upgrade renames it, this lint fails open —
+# re-check on major tokio bumps.
+#
+# Non-workflow code that legitimately wants a randomized select (worker
+# internals, activities, clients) carries a crate-level
+# `#![allow(clippy::disallowed_methods)]` — item-level allows do not work
+# through macro expansions on current clippy (see above).
+disallowed-methods = [
+    { path = "tokio::macros::support::thread_rng_n", reason = "this is an unbiased (randomized) tokio::select!, which silently breaks workflow replay determinism; use crabdance_workflow::workflow_select! in workflow code (ADR 0005). Non-workflow crates may opt out with a crate-level #![allow(clippy::disallowed_methods)]." },
+]

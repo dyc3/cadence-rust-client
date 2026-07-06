@@ -23,6 +23,13 @@
 //! (regular activities, timers, child workflows, signals) either resolve on the first
 //! poll from replay history or park permanently for the rest of the decision task —
 //! they never transition mid-pump, so never needing a wake is correct.
+//!
+//! Condition waiters (`await_condition`, ADR 0005) are the one primitive with no
+//! event to wake on: a parked predicate over workflow-local state is instead
+//! re-armed by the pump itself at quiescence — when a pass would otherwise conclude
+//! all-blocked, every parked condition waiter is woken (tasks are still polled in
+//! creation order) and the pump runs again, converging once a wake-pass resolves no
+//! condition. See `execute_until_all_blocked`.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -33,6 +40,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 use tracing::debug;
+
+use crate::condition::ConditionWaiters;
 
 /// Per-task wake state backing a task's [`Waker`].
 ///
@@ -188,6 +197,11 @@ pub struct WorkflowDispatcher {
     /// re-polling every task. Shared with the [`WorkflowContext`](crate::WorkflowContext)
     /// so its `JoinHandle`s can register interest.
     join_wakers: JoinWakers,
+    /// Parked condition waiters (ADR 0005), re-armed at quiescence so predicates
+    /// over workflow-local state are re-evaluated once nothing else can run.
+    /// Shared with the [`WorkflowContext`](crate::WorkflowContext) so
+    /// `await_condition` can register waiters.
+    condition_waiters: Arc<ConditionWaiters>,
 }
 
 impl WorkflowDispatcher {
@@ -200,6 +214,7 @@ impl WorkflowDispatcher {
             completed_results: Arc::new(Mutex::new(HashMap::new())),
             pending_tasks: Arc::new(Mutex::new(Vec::new())),
             join_wakers: Arc::new(Mutex::new(HashMap::new())),
+            condition_waiters: Arc::new(ConditionWaiters::default()),
         }
     }
 
@@ -250,6 +265,13 @@ impl WorkflowDispatcher {
         self.join_wakers.clone()
     }
 
+    /// Get a clone of the condition-waiter registry so the context's
+    /// `await_condition` futures can register waiters the pump re-arms at
+    /// quiescence.
+    pub fn get_condition_waiters_arc(&self) -> Arc<ConditionWaiters> {
+        self.condition_waiters.clone()
+    }
+
     /// Execute tasks until all are blocked
     ///
     /// This is the core scheduling algorithm:
@@ -260,8 +282,17 @@ impl WorkflowDispatcher {
     /// 3. When a task completes, wake any joiners parked on its id.
     /// 4. Repeat while a pass polled at least one task (a poll may have woken another
     ///    task) or new tasks were spawned.
-    /// 5. Exit once a pass polls nothing and no tasks are pending — every remaining
-    ///    task is blocked (or completed).
+    /// 5. At quiescence (a pass polled nothing and nothing is pending), re-arm any
+    ///    parked condition waiters (ADR 0005): wake them all — the pump polls their
+    ///    tasks in creation order — so every `await_condition` predicate is
+    ///    re-evaluated against the state this pump produced. Repeat the re-arm at
+    ///    each subsequent quiescence only while the previous wake-pass resolved at
+    ///    least one condition (its continuation may have changed state another
+    ///    predicate depends on); converge — and exit — once a wake-pass resolves
+    ///    nothing. This terminates because predicates are pure: with no other task
+    ///    running between two wake-passes, their answers cannot change.
+    /// 6. Exit once a pass polls nothing, no tasks are pending and the condition
+    ///    re-arm converged — every remaining task is blocked (or completed).
     ///
     /// Only tasks that were actually woken are polled, so a wake touching one of N
     /// blocked branches costs one poll rather than N. Execution order is unchanged:
@@ -279,6 +310,13 @@ impl WorkflowDispatcher {
         }
 
         self.executing = true;
+
+        // Whether a quiescence re-arm of condition waiters may make progress.
+        // True initially (this pump's passes may have changed state a predicate
+        // parked in an earlier pump depends on); re-enabled whenever a condition
+        // resolves; cleared after each re-arm so a wake-pass that resolves
+        // nothing ends the loop instead of re-arming forever.
+        let mut allow_condition_rearm = true;
 
         loop {
             // Add any pending tasks that were spawned during execution.
@@ -352,6 +390,21 @@ impl WorkflowDispatcher {
                 "loop iteration complete"
             );
             if !polled_any && !has_pending {
+                // Quiescence: re-arm parked condition waiters so their predicates
+                // are re-evaluated (ADR 0005). A resolution since the last re-arm
+                // means state may have changed and another wake-pass could help;
+                // otherwise, if we already re-armed once without progress, settle.
+                if self.condition_waiters.take_resolved() {
+                    allow_condition_rearm = true;
+                }
+                if allow_condition_rearm {
+                    allow_condition_rearm = false;
+                    let woken = self.condition_waiters.wake_parked();
+                    if woken > 0 {
+                        debug!(woken, "quiescence: re-armed parked condition waiters");
+                        continue;
+                    }
+                }
                 debug!("nothing woken and nothing pending, exiting loop");
                 break;
             }

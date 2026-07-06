@@ -23,7 +23,7 @@
 // --- Authoring: macros + contexts ---------------------------------------------
 pub use crabdance_activity::{activity, ActivityContext};
 pub use crabdance_workflow::{
-    call_activity, workflow, CancelScope, ScopeDropGuard, WorkflowContext,
+    call_activity, workflow, workflow_select, CancelScope, ScopeDropGuard, WorkflowContext,
 };
 
 // --- Options & core value types -----------------------------------------------

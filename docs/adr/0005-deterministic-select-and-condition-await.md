@@ -100,3 +100,34 @@ the only enforcement that reaches user code.
   ctx.await_condition` (the one place awaiting-a-future proved insufficient).
 - The double-await call site (`ctx.await_condition(...).await?`) is accepted as
   the price of a name discoverable from Go/Temporal vocabulary.
+
+## Amendments (implementation, 2026-07-06)
+
+Two deliverables changed shape when they met reality; intent is unchanged.
+
+**Lint vehicle: `disallowed-methods` on the unbiased-select RNG hook, not
+`disallowed-macros` on `tokio::select`.** Clippy (as of 1.96) reports
+disallowed macros *through* macro expansions and honors only crate-level
+`#[allow]`s around them — so disallowing the `tokio::select` macro would flag
+every `workflow_select!` call site too, and the escape hatch would be a
+crate-level allow that disables the lint wholesale. Instead, `clippy.toml`
+disallows the method `tokio::macros::support::thread_rng_n` — the RNG hook
+that only an *unbiased* `tokio::select!` expands (`biased;` selects, and hence
+`workflow_select!`, never call it). The lint thereby flags exactly the hazard
+(a randomized select), and the guide teaches users the same stanza. Caveats:
+the path is a tokio implementation detail (re-check on major tokio bumps, the
+lint fails open if renamed), and non-workflow crates opt out crate-level
+(`crabdance_worker` does).
+
+**Replay engine: recorded results resolve one poll after the claim.** The
+from-scratch re-execution model served a recorded result on the same first
+poll that claimed the operation's schedule decision, so the first-listed ready
+branch of a select won before its rival branches were ever polled — leaving
+their recorded schedule decisions unclaimed (flagged as `MissingReplayDecision`
+once their completions were also in history). The original live execution can
+never produce that interleaving: no outcome precedes its own schedule decision,
+so every racing branch polled and submitted before any result resolved. The
+sink (and the local-activity marker path) now claims on the first poll, yields
+once (self-wake), and consumes on the next, reproducing the original
+interleaving; only the winning branch is re-polled, so only its consumption
+advances the replay clock — also as the original.

@@ -29,6 +29,9 @@ type CompletedResults = Arc<Mutex<Option<Arc<Mutex<HashMap<u64, Box<dyn Any + Se
 /// Shared (with the dispatcher) registry of wakers parked on a spawned task's
 /// completion, keyed by the awaited task id. `None` until a dispatcher is attached.
 type JoinWakersSlot = Arc<Mutex<Option<JoinWakers>>>;
+/// Shared (with the dispatcher) registry of parked condition waiters (ADR 0005),
+/// re-armed by the pump at quiescence. `None` until a dispatcher is attached.
+type ConditionWaitersSlot = Arc<Mutex<Option<Arc<ConditionWaiters>>>>;
 /// Per-name signal queues; each payload carries the history event id it was
 /// recorded at (`i64::MAX` for signals injected at runtime, e.g. by tests), so
 /// consuming a signal can advance the [`ReplayClock`].
@@ -46,6 +49,7 @@ use crate::cancel_scope::{
     CancelGate, CancelScope, CancelledFuture, OpEntry, OpKind, ScopeNode, ScopedOpFuture,
 };
 use crate::channel::{channel, Receiver, Sender};
+use crate::condition::{ConditionFuture, ConditionWaiters};
 use crate::dispatcher::{JoinWakers, WorkflowDispatcher, WorkflowTask};
 use crate::replay_clock::ReplayClock;
 use crabdance_core::ResourceContext;
@@ -276,6 +280,9 @@ pub struct WorkflowContext {
     // Join wakers (shared with dispatcher) so a JoinHandle can park its waker on the
     // awaited task's completion and be re-polled precisely when that task finishes.
     join_wakers: JoinWakersSlot,
+    // Condition waiters (shared with dispatcher) so `await_condition` futures can
+    // register waiters the pump re-arms at quiescence (ADR 0005).
+    condition_waiters: ConditionWaitersSlot,
     // Task sequence counter
     task_sequence: Arc<AtomicU64>,
     // Channel sequence counter
@@ -369,6 +376,7 @@ impl WorkflowContext {
             pending_spawn_tasks: Arc::new(Mutex::new(None)),
             completed_results: Arc::new(Mutex::new(None)),
             join_wakers: Arc::new(Mutex::new(None)),
+            condition_waiters: Arc::new(Mutex::new(None)),
             // Start task_sequence at 1 because root workflow task is ID 0
             task_sequence: Arc::new(AtomicU64::new(1)),
             channel_sequence: Arc::new(AtomicU64::new(0)),
@@ -604,6 +612,14 @@ impl WorkflowContext {
                     cache.get(&activity_id).cloned()
                 };
                 if let Some(marker_data) = marker_data {
+                    // A recorded marker resolves on the poll *after* the first,
+                    // never the first itself: in the original execution no marker
+                    // can precede the local activity's own scheduling, so sibling
+                    // branches racing in the same pass (`workflow_select!` arms)
+                    // were polled — and submitted their decisions — before any
+                    // result resolved the race (issue #65; see
+                    // `crate::future::yield_once`).
+                    crate::future::yield_once().await;
                     // The marker's completion time is when the workflow originally
                     // observed this result (Go advances replay time from local
                     // activity markers too).
@@ -1911,13 +1927,14 @@ impl WorkflowContext {
     /// Run `f` inside a fresh child scope, cancelling whatever is left in-flight
     /// in that scope on every exit path (normal return *and* early `?` error
     /// returns). This is the documented default for lexical uses — races,
-    /// parallel batches — where `tokio::select!` losers would otherwise leak
-    /// live operations (dropping a future never cancels the server-side work).
+    /// parallel batches — where [`workflow_select!`](crate::workflow_select)
+    /// losers would otherwise leak live operations (dropping a future never
+    /// cancels the server-side work).
     ///
     /// ```rust,ignore
     /// let winner = ctx
     ///     .scoped(|scope| async move {
-    ///         tokio::select! {
+    ///         workflow_select! {
     ///             r = scope.execute_activity("Fast", None, opts.clone()) => r,
     ///             r = scope.execute_activity("Slow", None, opts) => r,
     ///         }
@@ -1967,6 +1984,115 @@ impl WorkflowContext {
     #[doc(hidden)]
     pub fn deliver_cancellation(&self) {
         self.scope.deliver();
+    }
+
+    // ---- Condition-await (ADR 0005; see the `condition` module) ----
+
+    /// Block until `pred` returns true (Go's `workflow.Await`).
+    ///
+    /// Resolves `Ok(())` once the predicate returns true, or `Err` with
+    /// [`WorkflowError::Cancelled`] once this context's cancellation scope is
+    /// cancelled (including workflow-level cancellation reaching the root
+    /// scope), so a cancelled workflow is never stuck behind a predicate that
+    /// can no longer become true. The predicate is checked before cancellation,
+    /// matching Go: a condition that is already true resolves `Ok(())` even on
+    /// a cancelled scope. Note the double await at the call site —
+    /// `ctx.await_condition(...).await?` — the method builds the future, the
+    /// `.await` drives it.
+    ///
+    /// The dispatcher re-evaluates parked predicates whenever the workflow
+    /// would otherwise be fully blocked (every predicate is re-checked against
+    /// the state each pump pass produces), so there is nothing to wake or
+    /// notify: mutate the shared state (from a signal handler task, another
+    /// spawned task, …) and the predicate observes it.
+    ///
+    /// # Predicates must be pure and deterministic
+    ///
+    /// The predicate may be re-evaluated at **any dispatcher-chosen point**, an
+    /// unspecified number of times, during live execution *and* during replay.
+    /// It must only read workflow-local state — no side effects, no wall clock,
+    /// no RNG, no I/O. A predicate that consults anything outside workflow
+    /// state diverges on replay exactly like any other non-deterministic
+    /// workflow code; a predicate with side effects additionally corrupts state
+    /// every re-evaluation. The dispatcher's convergence argument (a
+    /// re-evaluation pass that resolves no condition ends the cycle) also
+    /// relies on purity: an impure predicate can oscillate and stall the
+    /// workflow.
+    ///
+    /// # Example
+    /// ```rust,ignore
+    /// let approvals = Arc::new(Mutex::new(0u32));
+    /// // ... a spawned signal-handler task increments `approvals` ...
+    /// let needed = approvals.clone();
+    /// ctx.await_condition(move || *needed.lock().unwrap() >= 2).await?;
+    /// ```
+    pub fn await_condition<F>(&self, pred: F) -> ConditionFuture<F>
+    where
+        F: FnMut() -> bool + Send,
+    {
+        // Register at call time so registry order is creation order, like every
+        // other deterministic-id draw.
+        let waiters = {
+            let slot = self.condition_waiters.lock().unwrap();
+            slot.as_ref()
+                .expect("Condition waiters not set on WorkflowContext — await_condition requires an attached dispatcher. This is a bug.")
+                .clone()
+        };
+        let entry = waiters.register();
+        ConditionFuture::new(pred, entry, waiters, self.scope.clone())
+    }
+
+    /// [`await_condition`](Self::await_condition) bounded by a durable timer —
+    /// Go's `AwaitWithTimeout` `(ok, err)` rendered in Rust:
+    ///
+    /// - `Ok(true)` — the condition was met;
+    /// - `Ok(false)` — `timeout` elapsed first;
+    /// - `Err` ([`WorkflowError::Cancelled`]) — this context's scope was
+    ///   cancelled first.
+    ///
+    /// The wait is backed by a real cancellable workflow timer. When the
+    /// condition wins after the timer was scheduled, the timer is cancelled (a
+    /// `CancelTimer` decision), so histories do not accumulate stray
+    /// timer-fired events. If the condition is already true at the first poll,
+    /// the timer is never scheduled at all — no timer decisions are emitted
+    /// (deterministic: predicates are pure over deterministic workflow state).
+    /// The condition is polled before the timer, so it wins ties within a pump
+    /// pass.
+    ///
+    /// The timer id and the condition's registry slot are drawn at call time,
+    /// like every other workflow primitive, so id assignment stays stable under
+    /// racing combinators during replay. The predicate purity rules of
+    /// [`await_condition`](Self::await_condition) apply unchanged.
+    pub fn await_condition_with_timeout<F>(
+        &self,
+        timeout: Duration,
+        pred: F,
+    ) -> impl Future<Output = Result<bool, DefaultWorkflowError>> + Send + 'static
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        let timer = self.new_timer(timeout);
+        let condition = self.await_condition(pred);
+        async move {
+            let timer_cancel = timer.cancel_handle();
+            futures::pin_mut!(condition);
+            match futures::future::select(condition, timer).await {
+                futures::future::Either::Left((met, _timer)) => {
+                    // Condition resolved (met or cancelled) first: cancel the
+                    // internal timer so no stray TimerFired lands in history.
+                    // A no-op if the timer was never scheduled (condition true
+                    // at first poll) — zero timer decisions in that case.
+                    timer_cancel.cancel();
+                    met.map(|()| true)
+                }
+                futures::future::Either::Right((fired, _condition)) => match fired {
+                    Ok(()) => Ok(false),
+                    // Only scope cancellation can cancel the internal timer
+                    // (nobody else holds its handle); surface it as cancelled.
+                    Err(TimerCanceled) => Err(WorkflowError::cancelled()),
+                },
+            }
+        }
     }
 
     /// Create a new channel for coordinating between spawned tasks
@@ -2061,14 +2187,15 @@ impl WorkflowContext {
 
     /// Set the dispatcher for this context (for workflow executor)
     pub fn set_dispatcher(&self, dispatcher: Arc<Mutex<WorkflowDispatcher>>) {
-        // Get the dispatcher's pending_tasks, completed_results and join_wakers Arcs to
-        // share with context.
-        let (pending_tasks_arc, completed_results_arc, join_wakers_arc) = {
+        // Get the dispatcher's pending_tasks, completed_results, join_wakers and
+        // condition_waiters Arcs to share with context.
+        let (pending_tasks_arc, completed_results_arc, join_wakers_arc, condition_waiters_arc) = {
             let disp = dispatcher.lock().unwrap();
             (
                 disp.pending_tasks.clone(),
                 disp.get_completed_results_arc(),
                 disp.get_join_wakers_arc(),
+                disp.get_condition_waiters_arc(),
             )
         };
 
@@ -2087,6 +2214,10 @@ impl WorkflowContext {
         // Share the dispatcher's join_wakers Arc with context
         let mut join_opt = self.join_wakers.lock().unwrap();
         *join_opt = Some(join_wakers_arc);
+
+        // Share the dispatcher's condition_waiters Arc with context
+        let mut condition_opt = self.condition_waiters.lock().unwrap();
+        *condition_opt = Some(condition_waiters_arc);
     }
 
     /// Get the dispatcher (for workflow executor)

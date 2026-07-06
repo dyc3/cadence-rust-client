@@ -210,15 +210,18 @@ impl ReplayEngine {
     /// Only machines whose completion event is also part of replayed history
     /// are reported. Command submission is lazy (the id is drawn at call time,
     /// the command submitted on first poll — see #71), so a future parked in a
-    /// racing combinator like `tokio::select!` may legitimately never be
-    /// polled during a replay where its rival is already resolved, leaving an
-    /// unresolved machine unclaimed without any code divergence (#65 tracks
-    /// the deterministic-selector fix). A machine that *resolved* in history
-    /// has no such excuse: the recorded execution went on to observe its
-    /// result, so a re-execution that never drives the decision point has
-    /// diverged. A genuinely removed in-flight decision is therefore flagged
-    /// once its completion lands in history; until then, replacing it with a
-    /// different decision is still caught as extra/mismatch.
+    /// racing combinator like `workflow_select!` may legitimately never be
+    /// polled during a replay where a rival branch is ready at the select's
+    /// very first poll (e.g. a signal already queued), leaving an unresolved
+    /// machine unclaimed without any code divergence. Recorded *results* no
+    /// longer cause this: a recorded outcome is consumed only on the poll
+    /// after the claim (see `has_consumable_result` and issue #65), so every
+    /// racing branch submits — and claims — its decision before any result
+    /// resolves the race. A machine that *resolved* in history therefore has
+    /// no excuse: a re-execution that never drives the decision point has
+    /// diverged. A genuinely removed in-flight decision is flagged once its
+    /// completion lands in history; until then, replacing it with a different
+    /// decision is still caught as extra/mismatch.
     pub fn unclaimed_replay_events(&self) -> Vec<HistoryEvent> {
         let mut events: Vec<HistoryEvent> = self
             .replay_decision_events
@@ -943,6 +946,34 @@ impl ReplayEngine {
         None
     }
 
+    /// Whether a recorded result for this decision is currently consumable — it
+    /// exists and is not held back behind an undelivered cancel request —
+    /// without consuming it or advancing the replay clock.
+    ///
+    /// The sink uses this on an operation's *first* poll (which claims the
+    /// decision) to decide whether to yield once before consuming: resolving a
+    /// recorded outcome on the same poll that submitted the operation would let
+    /// the first-listed branch of a racing combinator (`workflow_select!`) win
+    /// before its rivals were ever polled, leaving their recorded schedule
+    /// decisions unclaimed — an interleaving the original execution could never
+    /// produce (issue #65).
+    pub fn has_consumable_result(&self, decision_type: StateMachineDecisionType, id: &str) -> bool {
+        let Some((key_id, _)) = self.find_result(decision_type, id) else {
+            return false;
+        };
+        !self.result_is_blocked(key_id)
+    }
+
+    /// Whether the result keyed by `key_id` is held back behind an undelivered
+    /// cancel request (see [`CancelGate::blocks_result`]). Shared by the peek
+    /// ([`has_consumable_result`](Self::has_consumable_result)) and consume
+    /// paths so their gating cannot diverge.
+    fn result_is_blocked(&self, key_id: i64) -> bool {
+        self.result_event_ids
+            .get(&key_id)
+            .is_some_and(|&completion_id| self.cancel_gate.blocks_result(completion_id))
+    }
+
     /// Fetch a recorded result and advance the replay clock past the history
     /// position where the workflow observed it. The sink uses these `consume_*`
     /// variants when serving workflow awaits; the plain `get_*` accessors are
@@ -957,10 +988,8 @@ impl ReplayEngine {
         // re-execution must observe the cancellation (delivered at the quiesce
         // point) before consuming any outcome recorded after it, or it would
         // diverge from the original interleaving (see `CancelGate::blocks_result`).
-        if let Some(&completion_id) = self.result_event_ids.get(&key_id) {
-            if self.cancel_gate.blocks_result(completion_id) {
-                return None;
-            }
+        if self.result_is_blocked(key_id) {
+            return None;
         }
         let result = result.clone();
         self.advance_clock_past_result(key_id);

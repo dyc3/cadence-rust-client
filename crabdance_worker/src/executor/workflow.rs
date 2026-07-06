@@ -568,29 +568,51 @@ impl CommandSink for ReplayCommandSink {
                     // Claim the pre-initiated state machine for this id (if history
                     // recorded one) and compare attributes, whether the result is
                     // served from the cache below or the duplicate is suppressed.
-                    let already_completed = {
+                    let has_recorded_result = {
                         let mut engine_lock = engine.lock().unwrap();
                         engine_lock.claim_replay_decision(
                             &DecisionId::new(StateMachineDecisionType::Activity, &cmd.activity_id),
                             &decision_proto,
                         );
-                        engine_lock.consume_activity_result(&cmd.activity_id)
+                        engine_lock.has_consumable_result(
+                            StateMachineDecisionType::Activity,
+                            &cmd.activity_id,
+                        )
                     };
 
-                    if let Some(result) = already_completed {
-                        debug!(activity_id = %cmd.activity_id, "activity completed immediately from history");
-                        return match result {
-                            Ok(data) => Ok(data),
-                            // A cancelled activity (recorded ActivityTaskCanceled) resolves
-                            // as WorkflowError::Cancelled, so a CancellableActivity future
-                            // observes cancellation rather than a generic failure.
-                            Err(crate::registry::ActivityError::Cancelled { details }) => {
-                                Err(WorkflowError::Cancelled { details })
-                            }
-                            Err(e) => Err(WorkflowError::ActivityFailed(
-                                activity_error_to_failure_info(&e),
-                            )),
+                    // A recorded result is consumed on the poll *after* the claim,
+                    // never the same one: in the original execution no outcome can
+                    // precede its own schedule decision, so sibling branches racing
+                    // in the same pass (`workflow_select!` arms) were polled — and
+                    // submitted their schedule decisions — before any result
+                    // resolved the race. The yield reproduces that interleaving on
+                    // a from-scratch re-execution; only the winning branch is
+                    // re-polled, so only its consumption advances the replay clock,
+                    // exactly like the original (issue #65).
+                    if has_recorded_result {
+                        crabdance_workflow::future::yield_once().await;
+                        let consumed = {
+                            let engine_lock = engine.lock().unwrap();
+                            engine_lock.consume_activity_result(&cmd.activity_id)
                         };
+                        if let Some(result) = consumed {
+                            debug!(activity_id = %cmd.activity_id, "activity completed from history");
+                            return match result {
+                                Ok(data) => Ok(data),
+                                // A cancelled activity (recorded ActivityTaskCanceled) resolves
+                                // as WorkflowError::Cancelled, so a CancellableActivity future
+                                // observes cancellation rather than a generic failure.
+                                Err(crate::registry::ActivityError::Cancelled { details }) => {
+                                    Err(WorkflowError::Cancelled { details })
+                                }
+                                Err(e) => Err(WorkflowError::ActivityFailed(
+                                    activity_error_to_failure_info(&e),
+                                )),
+                            };
+                        }
+                        // Consumable at claim time but not now — the cancel gate
+                        // only shifts across pumps, so this is unexpected; fall
+                        // through to the blocked path, which re-checks every poll.
                     }
 
                     // Try to add decision - if it already exists (from replay), add_decision returns false
@@ -668,23 +690,35 @@ impl CommandSink for ReplayCommandSink {
 
                     // Claim the pre-initiated state machine (see the activity arm),
                     // then check whether the timer already resolved in history.
-                    let recorded_result = {
+                    let has_recorded_result = {
                         let mut engine_lock = engine.lock().unwrap();
                         engine_lock.claim_replay_decision(
                             &DecisionId::new(StateMachineDecisionType::Timer, &cmd.timer_id),
                             &decision_proto,
                         );
-                        engine_lock.consume_timer_result(&cmd.timer_id)
+                        engine_lock
+                            .has_consumable_result(StateMachineDecisionType::Timer, &cmd.timer_id)
                     };
 
-                    if let Some(result) = recorded_result {
-                        // A recorded `TimerFired` resolves the timer as fired; a recorded
-                        // `TimerCanceled` (stored as an error) resolves it as cancelled so
-                        // the `CancellableTimer` future observes the cancellation.
-                        return match result {
-                            Ok(_) => Ok(Vec::new()),
-                            Err(_) => Err(WorkflowError::cancelled()),
+                    // Claim on the first poll, consume on the next — see the
+                    // activity arm (racing-combinator interleaving, issue #65).
+                    if has_recorded_result {
+                        crabdance_workflow::future::yield_once().await;
+                        let consumed = {
+                            let engine_lock = engine.lock().unwrap();
+                            engine_lock.consume_timer_result(&cmd.timer_id)
                         };
+                        if let Some(result) = consumed {
+                            // A recorded `TimerFired` resolves the timer as fired; a recorded
+                            // `TimerCanceled` (stored as an error) resolves it as cancelled so
+                            // the `CancellableTimer` future observes the cancellation.
+                            return match result {
+                                Ok(_) => Ok(Vec::new()),
+                                Err(_) => Err(WorkflowError::cancelled()),
+                            };
+                        }
+                        // Unexpectedly held back between polls — fall through to
+                        // the blocked path, which re-checks every poll.
                     }
 
                     // Try to add decision - if it already exists (from replay), add_decision returns false
@@ -781,7 +815,7 @@ impl CommandSink for ReplayCommandSink {
 
                     // Claim the pre-initiated state machine (see the activity arm),
                     // then check if the child workflow already completed.
-                    let already_completed = {
+                    let has_recorded_result = {
                         let mut engine_lock = engine.lock().unwrap();
                         engine_lock.claim_replay_decision(
                             &DecisionId::new(
@@ -790,21 +824,35 @@ impl CommandSink for ReplayCommandSink {
                             ),
                             &decision_proto,
                         );
-                        engine_lock.consume_child_workflow_result(&cmd.workflow_id)
+                        engine_lock.has_consumable_result(
+                            StateMachineDecisionType::ChildWorkflow,
+                            &cmd.workflow_id,
+                        )
                     };
 
-                    if let Some(result) = already_completed {
-                        return match result {
-                            Ok(data) => Ok(data),
-                            // A cancelled child workflow (recorded
-                            // ChildWorkflowExecutionCanceled) resolves as
-                            // WorkflowError::Cancelled with its details, mirroring
-                            // the activity arm, rather than a generic failure.
-                            Err(crate::registry::ActivityError::Cancelled { details }) => {
-                                Err(WorkflowError::Cancelled { details })
-                            }
-                            Err(e) => Err(WorkflowError::child_workflow_failed(e.to_string())),
+                    // Claim on the first poll, consume on the next — see the
+                    // activity arm (racing-combinator interleaving, issue #65).
+                    if has_recorded_result {
+                        crabdance_workflow::future::yield_once().await;
+                        let consumed = {
+                            let engine_lock = engine.lock().unwrap();
+                            engine_lock.consume_child_workflow_result(&cmd.workflow_id)
                         };
+                        if let Some(result) = consumed {
+                            return match result {
+                                Ok(data) => Ok(data),
+                                // A cancelled child workflow (recorded
+                                // ChildWorkflowExecutionCanceled) resolves as
+                                // WorkflowError::Cancelled with its details, mirroring
+                                // the activity arm, rather than a generic failure.
+                                Err(crate::registry::ActivityError::Cancelled { details }) => {
+                                    Err(WorkflowError::Cancelled { details })
+                                }
+                                Err(e) => Err(WorkflowError::child_workflow_failed(e.to_string())),
+                            };
+                        }
+                        // Unexpectedly held back between polls — fall through to
+                        // the blocked path, which re-checks every poll.
                     }
 
                     // Try to add decision - if it already exists (from replay), add_decision returns false
@@ -894,7 +942,7 @@ impl CommandSink for ReplayCommandSink {
 
                     // Claim the pre-initiated state machine (see the activity arm),
                     // then check if the signal already completed in history.
-                    let already_completed = {
+                    let has_recorded_result = {
                         let mut engine_lock = engine.lock().unwrap();
                         engine_lock.claim_replay_decision(
                             &DecisionId::new(
@@ -903,16 +951,30 @@ impl CommandSink for ReplayCommandSink {
                             ),
                             &decision_proto,
                         );
-                        engine_lock.consume_signal_external_workflow_result(&cmd.signal_id)
+                        engine_lock.has_consumable_result(
+                            StateMachineDecisionType::ExternalWorkflowSignal,
+                            &cmd.signal_id,
+                        )
                     };
 
-                    if let Some(result) = already_completed {
-                        return match result {
-                            Ok(_) => Ok(Vec::new()),
-                            Err(e) => Err(WorkflowError::ActivityFailed(
-                                activity_error_to_failure_info(&e),
-                            )),
+                    // Claim on the first poll, consume on the next — see the
+                    // activity arm (racing-combinator interleaving, issue #65).
+                    if has_recorded_result {
+                        crabdance_workflow::future::yield_once().await;
+                        let consumed = {
+                            let engine_lock = engine.lock().unwrap();
+                            engine_lock.consume_signal_external_workflow_result(&cmd.signal_id)
                         };
+                        if let Some(result) = consumed {
+                            return match result {
+                                Ok(_) => Ok(Vec::new()),
+                                Err(e) => Err(WorkflowError::ActivityFailed(
+                                    activity_error_to_failure_info(&e),
+                                )),
+                            };
+                        }
+                        // Unexpectedly held back between polls — fall through and
+                        // park with the pending decision below.
                     }
 
                     // Try to add decision - if it already exists (from replay), add_decision returns false
@@ -958,7 +1020,7 @@ impl CommandSink for ReplayCommandSink {
 
                     // Claim the pre-initiated state machine (see the activity arm),
                     // then check if the cancel request already completed in history.
-                    let already_completed = {
+                    let has_recorded_result = {
                         let mut engine_lock = engine.lock().unwrap();
                         engine_lock.claim_replay_decision(
                             &DecisionId::new(
@@ -967,17 +1029,32 @@ impl CommandSink for ReplayCommandSink {
                             ),
                             &decision_proto,
                         );
-                        engine_lock
-                            .consume_request_cancel_external_workflow_result(&cmd.cancellation_id)
+                        engine_lock.has_consumable_result(
+                            StateMachineDecisionType::ExternalWorkflowCancellation,
+                            &cmd.cancellation_id,
+                        )
                     };
 
-                    if let Some(result) = already_completed {
-                        return match result {
-                            Ok(_) => Ok(Vec::new()),
-                            Err(e) => Err(WorkflowError::ActivityFailed(
-                                activity_error_to_failure_info(&e),
-                            )),
+                    // Claim on the first poll, consume on the next — see the
+                    // activity arm (racing-combinator interleaving, issue #65).
+                    if has_recorded_result {
+                        crabdance_workflow::future::yield_once().await;
+                        let consumed = {
+                            let engine_lock = engine.lock().unwrap();
+                            engine_lock.consume_request_cancel_external_workflow_result(
+                                &cmd.cancellation_id,
+                            )
                         };
+                        if let Some(result) = consumed {
+                            return match result {
+                                Ok(_) => Ok(Vec::new()),
+                                Err(e) => Err(WorkflowError::ActivityFailed(
+                                    activity_error_to_failure_info(&e),
+                                )),
+                            };
+                        }
+                        // Unexpectedly held back between polls — fall through and
+                        // park with the pending decision below.
                     }
 
                     // Try to add decision - if it already exists (from replay), add_decision returns false
@@ -1004,21 +1081,32 @@ impl CommandSink for ReplayCommandSink {
                     debug!(activity_id = %cmd.activity_id, "scheduling local activity");
 
                     // Check if local activity result already exists in replay cache
-                    let already_completed = {
+                    let has_recorded_result = {
                         let engine_lock = engine.lock().unwrap();
-                        engine_lock.consume_local_activity_result(&cmd.activity_id)
+                        engine_lock
+                            .get_local_activity_result(&cmd.activity_id)
+                            .is_some()
                     };
 
-                    if let Some(marker_data) = already_completed {
-                        debug!(activity_id = %cmd.activity_id, "local activity completed from replay cache");
-                        // Return the cached result from replay. Failed markers carry
-                        // the Go-scheme (errReason, errJson) pair, from which the
-                        // typed error is reconstructed (Go's `constructError`) so the
-                        // failure round-trips to the same `ActivityFailureInfo` the
-                        // live execution produced (issue #126).
-                        return crabdance_workflow::local_activity::marker_data_to_result(
-                            marker_data,
-                        );
+                    // Claim on the first poll, consume on the next — see the
+                    // activity arm (racing-combinator interleaving, issue #65).
+                    if has_recorded_result {
+                        crabdance_workflow::future::yield_once().await;
+                        let consumed = {
+                            let engine_lock = engine.lock().unwrap();
+                            engine_lock.consume_local_activity_result(&cmd.activity_id)
+                        };
+                        if let Some(marker_data) = consumed {
+                            debug!(activity_id = %cmd.activity_id, "local activity completed from replay cache");
+                            // Return the cached result from replay. Failed markers carry
+                            // the Go-scheme (errReason, errJson) pair, from which the
+                            // typed error is reconstructed (Go's `constructError`) so the
+                            // failure round-trips to the same `ActivityFailureInfo` the
+                            // live execution produced (issue #126).
+                            return crabdance_workflow::local_activity::marker_data_to_result(
+                                marker_data,
+                            );
+                        }
                     }
 
                     // Not in replay cache - record this as a pending submission
