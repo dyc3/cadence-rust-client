@@ -3,6 +3,7 @@
 //! This crate provides the API for implementing workflows, including
 //! scheduling activities, child workflows, timers, and handling signals.
 
+pub mod cancel_scope;
 pub mod channel;
 pub mod commands;
 pub mod context;
@@ -15,6 +16,7 @@ pub mod session;
 pub mod side_effect_serialization;
 pub mod state_machine;
 
+pub use cancel_scope::{CancelGate, CancelScope, CancelledFuture, ScopeDropGuard};
 pub use channel::*;
 pub use commands::*;
 pub use context::*;

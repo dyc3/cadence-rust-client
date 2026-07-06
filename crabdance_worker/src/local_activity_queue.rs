@@ -8,9 +8,64 @@ use crate::registry::ActivityError;
 use crabdance_core::WorkflowInfo;
 use crabdance_proto::shared::Header;
 use crabdance_workflow::LocalActivityOptions;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+
+/// Cancellation latch for one in-flight local-activity attempt, the worker-local
+/// analogue of Go's `localActivityTask` context cancellation (`task.cancel()` in
+/// `internal_event_handlers.go`). It is cloneable and shared between the decision
+/// loop (which calls [`cancel`](Self::cancel) when the workflow requests
+/// cancellation) and the executor (which selects on [`cancelled`](Self::cancelled)
+/// to interrupt the running attempt). It also backs the local `ActivityContext`'s
+/// [`is_cancelled`](crate::registry::ActivityError) view so cooperative activity
+/// code can observe the request.
+#[derive(Clone, Default, Debug)]
+pub struct LocalActivityCancellation {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl LocalActivityCancellation {
+    /// A fresh, un-cancelled latch.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request cancellation of the attempt, waking any waiter parked in
+    /// [`cancelled`](Self::cancelled). Idempotent.
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once cancellation is requested. Safe against a cancel that races
+    /// the wait: the waiter is registered (`Notified::enable`) *before* the flag
+    /// is re-checked — `notify_waiters` only wakes already-registered waiters
+    /// (registration otherwise happens on first poll), so a racing `cancel()`
+    /// either flips the flag before the re-check or wakes the registered
+    /// waiter; it can never do neither.
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 /// Outcome of a local-activity execution, delivered from the executor back to the
 /// decision loop.
@@ -63,6 +118,12 @@ pub struct LocalActivityTask {
 
     /// Time when the activity was scheduled
     pub scheduled_time: SystemTime,
+
+    /// Cancellation latch for this attempt. The decision loop cancels it when the
+    /// workflow requests cancellation (Go's `RequestCancelLocalActivity` →
+    /// `task.cancel()`); the executor selects on it to interrupt the running
+    /// attempt, completing it with a `CanceledError`.
+    pub cancel: LocalActivityCancellation,
 
     /// Channel to send the result back to the workflow
     pub result_sender: oneshot::Sender<LocalActivityResult>,
@@ -175,6 +236,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: tx,
         };
 
@@ -204,6 +266,7 @@ mod tests {
                 header: None,
                 attempt: 0,
                 scheduled_time: SystemTime::now(),
+                cancel: LocalActivityCancellation::new(),
                 result_sender: tx,
             };
             queue.send(task).expect("Failed to send task");
@@ -233,6 +296,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: tx,
         };
 

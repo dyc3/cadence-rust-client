@@ -183,6 +183,12 @@ struct SessionShared {
     /// session was established from a short-running creation activity's result
     /// (the in-memory test environment).
     creation: Mutex<Option<CreationWatch>>,
+    /// The session's internal cancellation scope (ADR 0004): the creation
+    /// activity and every in-session activity root here, so session failure and
+    /// `complete_session` cancel whatever is still in flight (Go cancels them
+    /// through `sessionCtx`'s cancellation tree). `None` only for sessions
+    /// built directly in tests without establishment.
+    scope: Mutex<Option<Arc<crate::cancel_scope::ScopeNode>>>,
 }
 
 impl fmt::Debug for SessionShared {
@@ -227,7 +233,29 @@ impl SessionInfo {
             shared: Arc::new(SessionShared {
                 state: Mutex::new(SessionState::Open),
                 creation: Mutex::new(None),
+                scope: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Attach the session's internal cancellation scope node (set at
+    /// establishment; see `WorkflowContext::create_session`).
+    pub(crate) fn attach_scope_node(&self, node: Arc<crate::cancel_scope::ScopeNode>) {
+        *self.shared.scope.lock().unwrap() = Some(node);
+    }
+
+    /// The session's internal cancellation scope node, if established with one.
+    pub(crate) fn scope_node(&self) -> Option<Arc<crate::cancel_scope::ScopeNode>> {
+        self.shared.scope.lock().unwrap().clone()
+    }
+
+    /// Cancel the session's internal scope: emits cancel decisions for the
+    /// still-running creation activity and every in-flight in-session activity
+    /// (Go cancels them through the session context's cancellation tree).
+    /// Idempotent; a no-op for sessions without a scope.
+    pub(crate) fn cancel_scope(&self) {
+        if let Some(node) = self.scope_node() {
+            node.cancel();
         }
     }
 
@@ -307,9 +335,22 @@ impl SessionInfo {
             // Any other failure — heartbeat timeout on worker death,
             // execution timeout — fails the session.
             Err(_) => {
-                let mut state = self.shared.state.lock().unwrap();
-                if *state == SessionState::Open {
-                    *state = SessionState::Failed;
+                let failed_now = {
+                    let mut state = self.shared.state.lock().unwrap();
+                    if *state == SessionState::Open {
+                        *state = SessionState::Failed;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                // Session failure cancels the in-flight in-session activities
+                // (ADR 0004 / #150 item 2; Go: the creation-future watcher's
+                // `sessionCancelFunc()`). The state is flipped first so
+                // `execute_activity_in_session` surfaces `SessionFailedError`
+                // rather than a bare cancelled error.
+                if failed_now {
+                    self.cancel_scope();
                 }
             }
         }
@@ -784,6 +825,183 @@ mod tests {
             Ok(Vec::new())
         });
         assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+    }
+
+    /// Emulates a session worker whose in-session activities never complete:
+    /// the creation activity signals establishment then stays running, the
+    /// completion activity succeeds, and everything else blocks in flight.
+    struct BlockingSessionWorker {
+        ctx: Arc<Mutex<Option<WorkflowContext>>>,
+        response: SessionCreationResponse,
+    }
+
+    impl CommandResolver for BlockingSessionWorker {
+        fn resolve(&self, command: &WorkflowCommand) -> Resolution {
+            match command {
+                WorkflowCommand::ScheduleActivity(c)
+                    if c.activity_type == SESSION_CREATION_ACTIVITY =>
+                {
+                    let session_id = String::from_utf8(c.args.clone().unwrap_or_default()).unwrap();
+                    let payload = serde_json::to_vec(&self.response).unwrap();
+                    self.ctx
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("context slot filled before run")
+                        .add_signal(&session_id, payload);
+                    Resolution::Blocked
+                }
+                WorkflowCommand::ScheduleActivity(c)
+                    if c.activity_type == SESSION_COMPLETION_ACTIVITY =>
+                {
+                    Resolution::Done(Ok(Vec::new()))
+                }
+                _ => Resolution::Blocked,
+            }
+        }
+    }
+
+    fn establishment_response() -> SessionCreationResponse {
+        SessionCreationResponse {
+            tasklist: "res-9@host-b".to_string(),
+            host_name: "host-b".to_string(),
+            resource_id: "res-9".to_string(),
+        }
+    }
+
+    /// ADR 0004 (closes the #150 item-2 deferral): `complete_session` cancels
+    /// still-in-flight session activities — and the long-running creation
+    /// activity — through the session's internal scope, *before* scheduling the
+    /// completion activity, which roots outside the scope (Go: `CompleteSession`
+    /// calls `sessionCancelFunc()` then runs the completion activity on the
+    /// uncancelled `completionCtx`).
+    #[test]
+    fn test_complete_session_cancels_in_flight_session_activities() {
+        let ctx_slot: Arc<Mutex<Option<WorkflowContext>>> = Arc::new(Mutex::new(None));
+        let resolver = Arc::new(BlockingSessionWorker {
+            ctx: ctx_slot.clone(),
+            response: establishment_response(),
+        });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+        *ctx_slot.lock().unwrap() = Some(ctx.clone());
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_wf = observed.clone();
+
+        let outcome = driver.run(async move {
+            let session = ctx.create_session("", SessionOptions::default()).await?;
+
+            // A session activity that never completes on its own.
+            let pinned =
+                ctx.execute_activity_in_session(&session, "pinned", None, Default::default());
+            let obs = observed_wf.clone();
+            let join = ctx.spawn(async move {
+                *obs.lock().unwrap() = Some(matches!(pinned.await, Err(ref e) if e.is_cancelled()));
+            });
+            // Let the spawned task poll (and schedule) the activity first.
+            ctx.sleep(Duration::from_secs(1)).await;
+
+            ctx.complete_session(&session).await;
+            let _ = join.join().await;
+            assert_eq!(session.state(), SessionState::Closed);
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
+            "the in-flight session activity must resolve as cancelled"
+        );
+
+        // The session-scope cancels (creation activity + pinned activity) are
+        // emitted before the completion activity is scheduled.
+        let commands = driver.recorded_commands();
+        let cancel_count = commands
+            .iter()
+            .filter(|c| matches!(c, CommandRecord::RequestCancelActivity { .. }))
+            .count();
+        assert_eq!(
+            cancel_count, 2,
+            "both the creation activity and the in-flight session activity are cancelled: {commands:?}"
+        );
+        let first_cancel = commands
+            .iter()
+            .position(|c| matches!(c, CommandRecord::RequestCancelActivity { .. }))
+            .unwrap();
+        let completion_schedule = commands
+            .iter()
+            .position(|c| {
+                matches!(c, CommandRecord::ScheduleActivity { activity_type, .. }
+                    if activity_type == SESSION_COMPLETION_ACTIVITY)
+            })
+            .expect("completion activity scheduled");
+        assert!(
+            first_cancel < completion_schedule,
+            "scope cancellation precedes the completion activity (Go's decision order): {commands:?}"
+        );
+    }
+
+    /// ADR 0004 (closes the #150 item-2 deferral): a session failure (worker
+    /// death observed through the creation watch) cancels still-in-flight
+    /// session activities through the session's internal scope, and the
+    /// `SessionFailedError` fast-path still precedes the scope's fail-fast.
+    #[test]
+    fn test_session_failure_cancels_in_flight_session_activities() {
+        let ctx_slot: Arc<Mutex<Option<WorkflowContext>>> = Arc::new(Mutex::new(None));
+        let resolver = Arc::new(BlockingSessionWorker {
+            ctx: ctx_slot.clone(),
+            response: establishment_response(),
+        });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
+        let ctx = driver.context();
+        *ctx_slot.lock().unwrap() = Some(ctx.clone());
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_wf = observed.clone();
+
+        let outcome = driver.run(async move {
+            let session = ctx.create_session("", SessionOptions::default()).await?;
+
+            let pinned =
+                ctx.execute_activity_in_session(&session, "pinned", None, Default::default());
+            let obs = observed_wf.clone();
+            let join = ctx.spawn(async move {
+                *obs.lock().unwrap() = Some(matches!(pinned.await, Err(ref e) if e.is_cancelled()));
+            });
+            ctx.sleep(Duration::from_secs(1)).await;
+
+            // Worker death: the creation watch resolves with a heartbeat-timeout
+            // failure; observing the state flips Open → Failed and cancels the
+            // session scope.
+            session.attach_creation_future(Box::pin(async { Err(heartbeat_timeout_failure()) }));
+            assert_eq!(session.state(), SessionState::Failed);
+
+            let _ = join.join().await;
+
+            // SessionFailedError precedes the scope's cancelled fail-fast.
+            let err = ctx
+                .execute_activity_in_session(&session, "late", None, Default::default())
+                .await
+                .expect_err("failed session must not schedule");
+            assert!(is_session_failed_error(&err), "got {err:?}");
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
+            "the in-flight session activity must resolve as cancelled"
+        );
+        assert!(
+            driver
+                .recorded_commands()
+                .iter()
+                .any(|c| matches!(c, CommandRecord::RequestCancelActivity { .. })),
+            "session failure emits cancel requests for in-flight session activities"
+        );
     }
 
     /// A session whose worker died (creation future fails with a heartbeat

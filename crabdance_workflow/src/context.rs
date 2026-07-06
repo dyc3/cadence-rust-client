@@ -4,8 +4,8 @@
 //! scheduling activities, child workflows, handling signals, and more.
 
 use crate::commands::{
-    CancelTimerCommand, RecordMarkerCommand, RequestCancelActivityCommand, ScheduleActivityCommand,
-    ScheduleLocalActivityCommand, StartChildWorkflowCommand, StartTimerCommand, WorkflowCommand,
+    RecordMarkerCommand, ScheduleActivityCommand, ScheduleLocalActivityCommand,
+    StartChildWorkflowCommand, StartTimerCommand, WorkflowCommand,
 };
 use crate::local_activity::LocalActivityMarkerData;
 use crabdance_core::{
@@ -40,16 +40,11 @@ type SignalQueues = Arc<Mutex<HashMap<String, Vec<(i64, Vec<u8>)>>>>;
 /// next one. Shared between the context and every [`SignalChannel`] it hands out.
 type SignalWakers = Arc<Mutex<HashMap<String, Vec<Waker>>>>;
 
-/// Wakers parked by a blocked [`CancellationChannel::recv`]. A task that finds the
-/// workflow not yet cancelled parks its real waker here;
-/// [`WorkflowContext::set_cancelled`] drains and wakes them when cancellation is
-/// requested, so a task awaiting cancellation mid-pump is re-polled within the same
-/// decision task rather than only on the next one. Shared between the context and
-/// every [`CancellationChannel`] it hands out.
-type CancelWakers = Arc<Mutex<Vec<Waker>>>;
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::cancel_scope::{
+    CancelGate, CancelScope, CancelledFuture, OpEntry, OpKind, ScopeNode, ScopedOpFuture,
+};
 use crate::channel::{channel, Receiver, Sender};
 use crate::dispatcher::{JoinWakers, WorkflowDispatcher, WorkflowTask};
 use crate::replay_clock::ReplayClock;
@@ -135,7 +130,11 @@ pub struct ReplayState {
     /// Shared with the producing engine (an `Arc` clone), so a local activity
     /// completing mid-task is visible to both.
     pub local_activity_results: Arc<Mutex<HashMap<String, LocalActivityMarkerData>>>,
-    pub cancel_requested: bool,
+    /// The workflow-cancel gate, shared with the producing engine (an `Arc`
+    /// clone): records whether/where a `WorkflowExecutionCancelRequested` was
+    /// folded out of history, and whether it has been delivered to the workflow
+    /// this task. See [`CancelGate`].
+    pub cancel_gate: Arc<CancelGate>,
     /// The deterministic clock + replay flag, shared with the producing engine
     /// (an `Arc` clone) so both advance together as execution consumes history.
     pub clock: Arc<ReplayClock>,
@@ -151,7 +150,7 @@ impl ReplayState {
             mutable_side_effects: HashMap::new(),
             change_versions: HashMap::new(),
             local_activity_results: Arc::new(Mutex::new(HashMap::new())),
-            cancel_requested: false,
+            cancel_gate: Arc::new(CancelGate::none()),
             clock: Arc::new(ReplayClock::live(current_time_nanos)),
         }
     }
@@ -232,11 +231,11 @@ pub struct WorkflowContext {
     // mid-pump (not just on the next decision task).
     signal_wakers: SignalWakers,
     query_handlers: Arc<Mutex<HashMap<String, QueryHandler>>>,
-    cancelled: Arc<AtomicBool>,
-    // Wakers parked by blocked `CancellationChannel::recv`s. Woken by `set_cancelled`
-    // so a task awaiting cancellation is re-polled when a cancel request arrives
-    // mid-pump (not just on the next decision task).
-    cancel_wakers: CancelWakers,
+    // This context's node in the cancellation tree (ADR 0004). The root context
+    // holds the root node; contexts produced by `new_scope` /
+    // `new_disconnected_scope` hold child nodes. Operations register in the
+    // node of the context that created them.
+    scope: Arc<ScopeNode>,
     // Side effect result caches for replay
     side_effect_results: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
     mutable_side_effects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -352,8 +351,7 @@ impl WorkflowContext {
             signals: Arc::new(Mutex::new(state.signals)),
             signal_wakers: Arc::new(Mutex::new(HashMap::new())),
             query_handlers,
-            cancelled: Arc::new(AtomicBool::new(state.cancel_requested)),
-            cancel_wakers: Arc::new(Mutex::new(Vec::new())),
+            scope: ScopeNode::root(state.cancel_gate, state.clock.clone()),
             side_effect_results: Arc::new(Mutex::new(state.side_effect_results)),
             mutable_side_effects: Arc::new(Mutex::new(state.mutable_side_effects)),
             log_in_replay: Arc::new(AtomicBool::new(false)),
@@ -461,6 +459,24 @@ impl WorkflowContext {
         &self.workflow_info
     }
 
+    /// Register an operation in this context's cancellation scope and wrap its
+    /// schedule command in the scope-aware future (submits lazily on first poll;
+    /// fails fast without a schedule decision when the scope is cancelled).
+    fn scoped_op(
+        &self,
+        kind: OpKind,
+        wait_for_cancellation: bool,
+        command: WorkflowCommand,
+    ) -> ScopedOpFuture {
+        let op = Arc::new(OpEntry::new(
+            kind,
+            wait_for_cancellation,
+            self.command_sink.clone(),
+        ));
+        self.scope.register_op(op.clone());
+        ScopedOpFuture::new(command, op, self.scope.clone())
+    }
+
     /// Execute an activity
     ///
     /// You probably want to use the [`crabdance_macros::call_activity`] macro instead of calling this directly, as it saves a lot of boilerplate around serialization and type safety.
@@ -470,20 +486,31 @@ impl WorkflowContext {
     /// stays stable under racing combinators like `tokio::select!` (see
     /// [`WorkflowContext::sleep`]). The schedule decision is still only
     /// submitted when the future is polled.
+    ///
+    /// The activity roots in this context's cancellation scope: cancelling the
+    /// scope emits `RequestCancelActivityTask` for it (honoring
+    /// [`ActivityOptions::wait_for_cancellation`]), and executing on an
+    /// already-cancelled scope fails fast with [`WorkflowError::Cancelled`]
+    /// without emitting a schedule decision.
     pub fn execute_activity(
         &self,
         activity_type: &str,
         args: Option<Vec<u8>>,
         options: ActivityOptions,
     ) -> impl Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static {
+        let activity_id = self.next_id();
+        let wait_for_cancellation = options.wait_for_cancellation;
         let command = WorkflowCommand::ScheduleActivity(ScheduleActivityCommand {
-            activity_id: self.next_id(),
+            activity_id: activity_id.clone(),
             activity_type: activity_type.to_string(),
             args,
             options,
         });
-        let sink = self.command_sink.clone();
-        async move { sink.submit(command).await }
+        self.scoped_op(
+            OpKind::Activity { activity_id },
+            wait_for_cancellation,
+            command,
+        )
     }
 
     /// Execute an activity, returning a [`CancellableActivity`] that can be cancelled
@@ -519,18 +546,15 @@ impl WorkflowContext {
             args,
             options,
         });
-        let future = self.command_sink.submit(command);
-        let handle = ActivityCancelHandle {
-            activity_id,
-            sink: self.command_sink.clone(),
-            canceled: Arc::new(AtomicBool::new(false)),
-            waker: Arc::new(Mutex::new(None)),
-        };
-        CancellableActivity {
-            future,
-            handle,
+        let future = self.scoped_op(
+            OpKind::Activity { activity_id },
             wait_for_cancellation,
-        }
+            command,
+        );
+        let handle = ActivityCancelHandle {
+            op: future.op().clone(),
+        };
+        CancellableActivity { future, handle }
     }
 
     /// Execute a local activity (executed synchronously in workflow thread)
@@ -548,8 +572,31 @@ impl WorkflowContext {
         let activity_type = activity_type.to_string();
         let clock = self.clock.clone();
         let local_activity_results = self.local_activity_results.clone();
-        let sink = self.command_sink.clone();
+        let scope = self.scope.clone();
+        // Register the operation in this context's cancellation scope at CALL time
+        // (creation order drives the cancel cascade, exactly like activities /
+        // timers / children). Local activities honor Go's cancel semantics: the
+        // cancelled attempt completes with a `CanceledError` recorded in its
+        // marker, and the future resolves from that completion — never eagerly on
+        // the cancel — so `wait_for_cancellation = true`. `RequestCancelLocalActivity`
+        // is worker-local (no wire decision), but the OpEntry plumbing is identical.
+        let op = Arc::new(OpEntry::new(
+            OpKind::LocalActivity {
+                activity_id: activity_id.clone(),
+            },
+            true,
+            self.command_sink.clone(),
+        ));
+        self.scope.register_op(op.clone());
         async move {
+            // Fail fast on a cancelled scope before consulting the replay cache
+            // or scheduling: cancellation state is deterministic, so a run that
+            // fail-fasts here recorded no marker in history either. This mirrors
+            // `ScopedOpFuture`'s pre-submission fail-fast (Go's `Created ->
+            // Completed`, net-zero decisions) and deliberately emits nothing.
+            if scope.is_cancelled() {
+                return Err(WorkflowError::cancelled());
+            }
             // During replay, resolve from the recorded marker when one exists.
             if clock.is_replay() {
                 let marker_data = {
@@ -572,16 +619,19 @@ impl WorkflowContext {
                 // the activity rather than failing the workflow.
             }
 
-            // Execution mode - schedule local activity
+            // Execution mode - schedule local activity through the scope-aware
+            // future so an in-flight local activity is interrupted only via the
+            // completion path when its scope is cancelled (`wait_for_cancellation
+            // = true`): the cancel request submits `RequestCancelLocalActivity`,
+            // the worker records a cancelled marker, and this future resolves from
+            // that marker — never eagerly, keeping replay deterministic.
             let command = WorkflowCommand::ScheduleLocalActivity(ScheduleLocalActivityCommand {
                 activity_id,
                 activity_type,
                 args,
                 options,
             });
-
-            // Submit and wait for result
-            sink.submit(command).await
+            ScopedOpFuture::new(command, op, scope).await
         }
     }
 
@@ -591,6 +641,12 @@ impl WorkflowContext {
     /// the deterministic sequence at call time (see [`WorkflowContext::sleep`]);
     /// an explicit id consumes no sequence number. The start decision is only
     /// submitted when the returned future is polled.
+    ///
+    /// The child roots in this context's cancellation scope: cancelling the
+    /// scope requests cancellation of the child (honoring
+    /// [`ChildWorkflowOptions::wait_for_cancellation`] and Go's v0.18.4
+    /// pre-start race semantics), and starting on an already-cancelled scope
+    /// fails fast without emitting a start decision.
     pub fn execute_child_workflow(
         &self,
         workflow_type: &str,
@@ -602,15 +658,67 @@ impl WorkflowContext {
         } else {
             options.workflow_id.clone()
         };
+        let wait_for_cancellation = options.wait_for_cancellation;
 
         let command = WorkflowCommand::StartChildWorkflow(StartChildWorkflowCommand {
-            workflow_id,
+            workflow_id: workflow_id.clone(),
             workflow_type: workflow_type.to_string(),
             args,
             options,
         });
-        let sink = self.command_sink.clone();
-        async move { sink.submit(command).await }
+        self.scoped_op(
+            OpKind::ChildWorkflow { workflow_id },
+            wait_for_cancellation,
+            command,
+        )
+    }
+
+    /// Execute a child workflow, returning a [`CancellableChildWorkflow`] that can
+    /// be cancelled from workflow code (completing the #62/#63 handle symmetry
+    /// for children; Go's `RequestCancelChildWorkflow` via a cancellable context).
+    ///
+    /// Awaiting the returned [`CancellableChildWorkflow`] resolves to the child's
+    /// result, exactly like [`execute_child_workflow`](Self::execute_child_workflow).
+    /// To cancel, take a [`ChildWorkflowCancelHandle`] with
+    /// [`CancellableChildWorkflow::cancel_handle`] *before* awaiting (awaiting
+    /// consumes the child) and call [`ChildWorkflowCancelHandle::cancel`] from
+    /// another `select!` branch or task. Cancelling a started child submits a
+    /// child-only `RequestCancelExternalWorkflowExecution` decision; a child
+    /// cancelled between its start decision and its started event follows Go's
+    /// v0.18.4 hold-and-forward behavior.
+    ///
+    /// [`ChildWorkflowOptions::wait_for_cancellation`] controls how the future
+    /// resolves after a cancel request: when `false` (the default) it resolves
+    /// immediately with [`WorkflowError::Cancelled`]; when `true` it resolves
+    /// only once the child's terminal event arrives.
+    pub fn execute_child_workflow_cancellable(
+        &self,
+        workflow_type: &str,
+        args: Option<Vec<u8>>,
+        options: ChildWorkflowOptions,
+    ) -> CancellableChildWorkflow {
+        let workflow_id = if options.workflow_id.is_empty() {
+            self.next_id()
+        } else {
+            options.workflow_id.clone()
+        };
+        let wait_for_cancellation = options.wait_for_cancellation;
+
+        let command = WorkflowCommand::StartChildWorkflow(StartChildWorkflowCommand {
+            workflow_id: workflow_id.clone(),
+            workflow_type: workflow_type.to_string(),
+            args,
+            options,
+        });
+        let future = self.scoped_op(
+            OpKind::ChildWorkflow { workflow_id },
+            wait_for_cancellation,
+            command,
+        );
+        let handle = ChildWorkflowCancelHandle {
+            op: future.op().clone(),
+        };
+        CancellableChildWorkflow { future, handle }
     }
 
     /// Get a signal channel for receiving signals
@@ -1403,6 +1511,15 @@ impl WorkflowContext {
             ..Default::default()
         };
 
+        // The session's internal cancellation scope (ADR 0004): the creation
+        // activity and every in-session activity root here, so session failure
+        // and `complete_session` can cancel whatever is still in flight (Go's
+        // `sessionCtx = WithCancel(completionCtx)`). The completion activity
+        // deliberately roots *outside* this scope (Go runs it on the
+        // uncancelled `completionCtx`).
+        let session_scope = self.new_scope();
+        let session_scope_node = session_scope.scope_node().clone();
+
         // The (long-running) creation activity acquires a session token, signals
         // the creation response, then heartbeats for the session's lifetime (Go's
         // `sessionCreationActivity`). Race the response signal against the
@@ -1419,7 +1536,9 @@ impl WorkflowContext {
         // The command is built by hand (rather than through `execute_activity`)
         // so the activity id is known: after establishment the still-running
         // activity is watched *out-of-band* through the sink's replay-gated
-        // `watch_activity` seam, keyed by that id.
+        // `watch_activity` seam, keyed by that id. It is registered in the
+        // session scope (via `scoped_op`), so completing or failing the session
+        // requests its cancellation (Go's creation activity under `sessionCtx`).
         let creation_activity_id = self.next_id();
         let creation_command = WorkflowCommand::ScheduleActivity(ScheduleActivityCommand {
             activity_id: creation_activity_id.clone(),
@@ -1427,9 +1546,13 @@ impl WorkflowContext {
             args: Some(session_id.clone().into_bytes()),
             options: creation_options,
         });
-        let creation_sink = self.command_sink.clone();
-        let creation_future: crate::session::CreationFuture =
-            Box::pin(async move { creation_sink.submit(creation_command).await });
+        let creation_future: crate::session::CreationFuture = Box::pin(session_scope.scoped_op(
+            OpKind::Activity {
+                activity_id: creation_activity_id.clone(),
+            },
+            false,
+            creation_command,
+        ));
         let response_future = Box::pin(async move { response_channel.recv().await });
 
         use futures::future::Either;
@@ -1453,6 +1576,7 @@ impl WorkflowContext {
                 // would consume the recorded result at re-execution-dependent
                 // points and diverge on replay.
                 info.attach_creation_watch(self.command_sink.clone(), creation_activity_id);
+                info.attach_scope_node(session_scope_node);
                 self.set_current_session(Some(info.clone()));
                 self.add_open_session(&info);
                 Ok(info)
@@ -1473,6 +1597,7 @@ impl WorkflowContext {
                     response.resource_id,
                     response.tasklist,
                 );
+                info.attach_scope_node(session_scope_node);
                 self.set_current_session(Some(info.clone()));
                 self.add_open_session(&info);
                 Ok(info)
@@ -1493,6 +1618,13 @@ impl WorkflowContext {
     /// Delegates to [`WorkflowContext::execute_activity`], so the activity id is
     /// drawn from the deterministic sequence at call time (when the session is
     /// open); a failed session consumes no sequence number.
+    ///
+    /// The activity roots in the session's internal cancellation scope (not this
+    /// context's): session failure and
+    /// [`complete_session`](Self::complete_session) request cancellation of
+    /// still-in-flight session activities (Go cancels them through the session
+    /// context's cancellation tree). The `SessionFailedError` check deliberately
+    /// precedes the scope's cancelled fail-fast.
     pub fn execute_activity_in_session(
         &self,
         session: &crate::session::SessionInfo,
@@ -1502,7 +1634,14 @@ impl WorkflowContext {
     ) -> impl Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send + 'static {
         let prepared = if session.state() == crate::session::SessionState::Open {
             options.task_list = session.tasklist.clone();
-            Ok(self.execute_activity(activity_type, args, options))
+            // Root in the session's scope when it has one (established
+            // sessions); sessions built directly in tests fall back to this
+            // context's scope.
+            let ctx = match session.scope_node() {
+                Some(node) => self.with_scope_node(node),
+                None => self.clone(),
+            };
+            Ok(ctx.execute_activity(activity_type, args, options))
         } else {
             Err(crate::session::session_failed_error())
         };
@@ -1517,6 +1656,12 @@ impl WorkflowContext {
     /// Complete a session, releasing the worker's token via the internal completion
     /// activity. A no-op if the session is not open.
     ///
+    /// Cancels the session's internal scope first — requesting cancellation of
+    /// the long-running creation activity and any still-in-flight session
+    /// activities (Go's `CompleteSession` calls `sessionCancelFunc()` before the
+    /// completion activity) — then runs the completion activity rooted in *this*
+    /// context, outside the session scope, so it survives the cancellation.
+    ///
     /// Delegates to [`WorkflowContext::execute_activity`], so the completion
     /// activity's id is drawn from the deterministic sequence at call time (when
     /// the session is open).
@@ -1525,6 +1670,9 @@ impl WorkflowContext {
         session: &crate::session::SessionInfo,
     ) -> impl Future<Output = ()> + Send + 'static {
         let completion = if session.state() == crate::session::SessionState::Open {
+            // Cancel in-flight session work before scheduling the completion
+            // activity, matching Go's decision order.
+            session.cancel_scope();
             let completion_options = ActivityOptions {
                 task_list: session.tasklist.clone(),
                 schedule_to_start_timeout: Duration::from_secs(3),
@@ -1564,12 +1712,20 @@ impl WorkflowContext {
     /// timer consumed a sequence number would differ between original execution
     /// and replay, shifting every later id and diverging from history. The
     /// timer decision itself is still only submitted when the future is polled.
+    /// The timer roots in this context's cancellation scope: cancelling the
+    /// scope cancels the timer and resolves this future early (its `()` output
+    /// cannot carry the cancellation — check
+    /// [`is_cancelled`](Self::is_cancelled), or use
+    /// [`new_timer`](Self::new_timer) to observe it as an error).
     pub fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
         let timer_id = self.next_id();
-        let command = WorkflowCommand::StartTimer(StartTimerCommand { timer_id, duration });
-        let sink = self.command_sink.clone();
+        let command = WorkflowCommand::StartTimer(StartTimerCommand {
+            timer_id: timer_id.clone(),
+            duration,
+        });
+        let future = self.scoped_op(OpKind::Timer { timer_id }, false, command);
         async move {
-            let _ = sink.submit(command).await;
+            let _ = future.await;
         }
     }
 
@@ -1608,12 +1764,9 @@ impl WorkflowContext {
             timer_id: timer_id.clone(),
             duration,
         });
-        let future = self.command_sink.submit(command);
+        let future = self.scoped_op(OpKind::Timer { timer_id }, false, command);
         let handle = TimerCancelHandle {
-            timer_id,
-            sink: self.command_sink.clone(),
-            canceled: Arc::new(AtomicBool::new(false)),
-            waker: Arc::new(Mutex::new(None)),
+            op: future.op().clone(),
         };
         CancellableTimer { future, handle }
     }
@@ -1713,31 +1866,107 @@ impl WorkflowContext {
         std::future::pending().await
     }
 
-    /// Get a cancellation channel
-    pub fn get_cancellation_channel(&self) -> CancellationChannel {
-        CancellationChannel::new(self.cancelled.clone(), self.cancel_wakers.clone())
+    // ---- Cancellation scopes (ADR 0004; see the `cancel_scope` module) ----
+
+    /// This context's node in the cancellation tree (crate-internal wiring).
+    pub(crate) fn scope_node(&self) -> &Arc<ScopeNode> {
+        &self.scope
     }
 
-    /// Check if workflow is cancelled
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+    /// Clone this context with a different scope node — the child context a
+    /// [`CancelScope`] wraps.
+    fn with_scope_node(&self, scope: Arc<ScopeNode>) -> WorkflowContext {
+        let mut ctx = self.clone();
+        ctx.scope = scope;
+        ctx
     }
 
-    pub fn set_cancelled(&self, cancelled: bool) {
-        // Hold the wakers lock across the store + drain so a `recv` racing on another
-        // thread cannot check the flag, miss it, and park after we drained — the same
-        // hold-lock-across-check pattern as `CancellationChannel::recv` (and
-        // `JoinHandle::join`).
-        let mut wakers = self.cancel_wakers.lock().unwrap();
-        self.cancelled.store(cancelled, Ordering::Relaxed);
-        if cancelled {
-            // Wake every task parked on cancellation so a cancel request delivered
-            // mid-pump re-polls them within the same decision task (load-bearing under
-            // the poll-on-wake dispatcher, which only re-polls woken tasks).
-            for waker in wakers.drain(..) {
-                waker.wake();
-            }
+    /// Create a child cancellation scope of this context's scope.
+    ///
+    /// Operations created through the returned [`CancelScope`] (which derefs to
+    /// a [`WorkflowContext`]) root in the new scope; [`CancelScope::cancel`]
+    /// cancels exactly that subtree. Cancelling this (parent) context's scope —
+    /// including workflow-level cancellation reaching the root — cancels the
+    /// child scope too. A scope created under an already-cancelled parent is
+    /// born cancelled.
+    pub fn new_scope(&self) -> CancelScope {
+        let node = ScopeNode::child(&self.scope, true);
+        CancelScope::new(self.with_scope_node(node))
+    }
+
+    /// Create a *disconnected* cancellation scope: same type as
+    /// [`new_scope`](Self::new_scope), but with no inbound cancel edge from this
+    /// context (Go's `NewDisconnectedContext`). Parent or workflow-level
+    /// cancellation does not reach it; only its own clones can cancel it.
+    ///
+    /// Intended for cleanup/compensation work that must run after cancellation.
+    /// **The scope still dies with the execution**: work in a disconnected scope
+    /// must be awaited before the workflow returns — fire-and-forget cleanup
+    /// silently never runs, because the execution closes first.
+    pub fn new_disconnected_scope(&self) -> CancelScope {
+        let node = ScopeNode::child(&self.scope, false);
+        CancelScope::new(self.with_scope_node(node))
+    }
+
+    /// Run `f` inside a fresh child scope, cancelling whatever is left in-flight
+    /// in that scope on every exit path (normal return *and* early `?` error
+    /// returns). This is the documented default for lexical uses — races,
+    /// parallel batches — where `tokio::select!` losers would otherwise leak
+    /// live operations (dropping a future never cancels the server-side work).
+    ///
+    /// ```rust,ignore
+    /// let winner = ctx
+    ///     .scoped(|scope| async move {
+    ///         tokio::select! {
+    ///             r = scope.execute_activity("Fast", None, opts.clone()) => r,
+    ///             r = scope.execute_activity("Slow", None, opts) => r,
+    ///         }
+    ///     })
+    ///     .await; // the losing activity receives a cancel request here
+    /// ```
+    pub fn scoped<F, Fut>(&self, f: F) -> impl Future<Output = Fut::Output> + Send + 'static
+    where
+        F: FnOnce(CancelScope) -> Fut,
+        Fut: Future + Send + 'static,
+        Fut::Output: Send,
+    {
+        let scope = self.new_scope();
+        let future = f(scope.clone());
+        async move {
+            let output = future.await;
+            scope.cancel();
+            output
         }
+    }
+
+    /// Whether this context's cancellation scope is cancelled. For the root
+    /// context this reports workflow-level cancellation (the server's
+    /// `WorkflowExecutionCancelRequested` cancels the root scope automatically,
+    /// at its history-ordered position).
+    pub fn is_cancelled(&self) -> bool {
+        self.scope.is_cancelled()
+    }
+
+    /// Resolves once this context's scope is cancelled (for the root context:
+    /// once the workflow is cancelled). The per-scope replacement for the
+    /// removed `CancellationChannel`.
+    ///
+    /// Cancellation affects operations, never code: nothing aborts a spawned
+    /// task, so long-running logic should either await this or let a cancelled
+    /// operation error surface (match with
+    /// [`WorkflowError::is_cancelled`](crate::future::WorkflowError::is_cancelled)).
+    pub fn cancelled(&self) -> CancelledFuture {
+        CancelledFuture::new(self.scope.clone())
+    }
+
+    /// Deliver a workflow-level cancellation to the root scope: engine wiring
+    /// for the server's `WorkflowExecutionCancelRequested` (the worker calls
+    /// this at the event's history-ordered position) and the testsuite's
+    /// cancel-workflow trigger. Not for workflow code — cancel a
+    /// [`CancelScope`] instead.
+    #[doc(hidden)]
+    pub fn deliver_cancellation(&self) {
+        self.scope.deliver();
     }
 
     /// Create a new channel for coordinating between spawned tasks
@@ -2042,40 +2271,8 @@ impl SignalChannel {
     }
 }
 
-/// Cancellation channel
-pub struct CancellationChannel {
-    cancelled: Arc<AtomicBool>,
-    // Registry (shared with the context) where a still-pending `recv` parks its waker
-    // so `set_cancelled(true)` re-polls it within the same pump (see `CancelWakers`).
-    wakers: CancelWakers,
-}
-
-impl CancellationChannel {
-    pub fn new(cancelled: Arc<AtomicBool>, wakers: CancelWakers) -> Self {
-        Self { cancelled, wakers }
-    }
-
-    pub async fn recv(&mut self) {
-        poll_fn(|cx| {
-            // Hold the wakers lock across the check + registration so a
-            // `set_cancelled(true)` racing on another thread cannot slip between them
-            // and leave us parked forever (same pattern as `JoinHandle::join`).
-            let mut wakers = self.wakers.lock().unwrap();
-            if self.cancelled.load(Ordering::Relaxed) {
-                Poll::Ready(())
-            } else {
-                // Park the real waker so `set_cancelled` re-polls this task when a
-                // cancel request arrives mid-pump. Dedup by `will_wake` so repeated
-                // polls of the same parked task don't accumulate wakers.
-                if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                    wakers.push(cx.waker().clone());
-                }
-                Poll::Pending
-            }
-        })
-        .await
-    }
-}
+// The former `CancellationChannel` was subsumed by `WorkflowContext::cancelled()`
+// (a per-scope future; see the `cancel_scope` module and ADR 0004).
 
 /// Error returned by awaiting a [`CancellableTimer`] that was cancelled before it fired.
 ///
@@ -2093,25 +2290,18 @@ pub struct TimerCanceled;
 /// has fired or been cancelled.
 #[derive(Clone)]
 pub struct TimerCancelHandle {
-    timer_id: String,
-    sink: Arc<dyn CommandSink>,
-    canceled: Arc<AtomicBool>,
-    /// The waker of the task awaiting the paired [`CancellableTimer`], parked while the
-    /// timer is pending. [`cancel`](Self::cancel) wakes it so a cross-task cancel re-polls
-    /// the awaiting task within the same pump (see the poll-on-wake dispatcher). Shared
-    /// with the future via `Clone`.
-    waker: Arc<Mutex<Option<Waker>>>,
+    op: Arc<OpEntry>,
 }
 
 impl TimerCancelHandle {
     /// The deterministic id of the timer this handle cancels.
     pub fn timer_id(&self) -> &str {
-        &self.timer_id
+        self.op.op_id()
     }
 
     /// Whether cancellation has already been requested through this timer.
     pub fn is_canceled(&self) -> bool {
-        self.canceled.load(Ordering::SeqCst)
+        self.op.is_canceled()
     }
 
     /// Request cancellation of the timer.
@@ -2119,25 +2309,15 @@ impl TimerCancelHandle {
     /// Submits a `CancelTimer` decision for the timer (driving the timer decision
     /// state machine's cancel transition) and causes the paired [`CancellableTimer`]
     /// future to resolve with [`TimerCanceled`]. Idempotent: repeated calls, or a
-    /// call after the timer already fired, do nothing.
+    /// call after the timer already fired, do nothing. Cancelling a timer whose
+    /// start decision was never submitted (the future was never polled) emits no
+    /// decisions at all.
     ///
     /// The `CancelTimer` command is submitted synchronously and in order (like a
     /// marker), so it cannot be reordered relative to surrounding workflow decisions
     /// — a determinism requirement.
     pub fn cancel(&self) {
-        // Only the first cancellation submits a decision; later calls are no-ops.
-        if self.canceled.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.sink
-            .submit_now(WorkflowCommand::CancelTimer(CancelTimerCommand {
-                timer_id: self.timer_id.clone(),
-            }));
-        // Wake the task awaiting the timer so a cross-task cancel is observed within the
-        // current pump rather than only on the next decision task.
-        if let Some(waker) = self.waker.lock().unwrap().take() {
-            waker.wake();
-        }
+        self.op.request_cancel();
     }
 }
 
@@ -2147,7 +2327,7 @@ impl TimerCancelHandle {
 /// `Err(`[`TimerCanceled`]`)` if it is cancelled first (see
 /// [`cancel_handle`](Self::cancel_handle)).
 pub struct CancellableTimer {
-    future: Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>,
+    future: ScopedOpFuture,
     handle: TimerCancelHandle,
 }
 
@@ -2171,31 +2351,18 @@ impl Future for CancellableTimer {
     type Output = Result<(), TimerCanceled>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
-        // Poll the underlying StartTimer submission first: its first poll is what
-        // registers/claims the timer decision against replay history (and, during
-        // replay, consumes the recorded result). Only when it is still pending do we
-        // let a pending cancellation resolve the future — so a cancelled-but-awaited
-        // timer both resolves as cancelled *and* has its decision claimed during
-        // replay.
-        match self.future.as_mut().poll(cx) {
+        // The underlying scope-aware future polls the StartTimer submission
+        // first (its first poll registers/claims the timer decision against
+        // replay history) and resolves with a cancelled error whether the
+        // cancellation came from this timer's handle, its owning scope, or a
+        // recorded `TimerCanceled` in history.
+        match Pin::new(&mut self.future).poll(cx) {
             // The timer fired.
             Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
-            // During replay of a cancelled timer, the recorded result is a
-            // cancellation rather than a firing.
             Poll::Ready(Err(WorkflowError::Cancelled { .. })) => Poll::Ready(Err(TimerCanceled)),
             // Any other resolution is treated as the timer completing.
             Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
-            Poll::Pending => {
-                // The StartTimer submission is still in flight; a cancellation
-                // request resolves the timer as cancelled.
-                if self.handle.canceled.load(Ordering::SeqCst) {
-                    Poll::Ready(Err(TimerCanceled))
-                } else {
-                    // Park our waker so a cross-task `cancel()` re-polls us this pump.
-                    *self.handle.waker.lock().unwrap() = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -2208,25 +2375,18 @@ impl Future for CancellableTimer {
 /// has completed or been cancelled.
 #[derive(Clone)]
 pub struct ActivityCancelHandle {
-    activity_id: String,
-    sink: Arc<dyn CommandSink>,
-    canceled: Arc<AtomicBool>,
-    /// The waker of the task awaiting the paired [`CancellableActivity`], parked while the
-    /// activity is in flight. [`cancel`](Self::cancel) wakes it so a cross-task cancel
-    /// re-polls the awaiting task within the same pump (see the poll-on-wake dispatcher).
-    /// Shared with the future via `Clone`.
-    waker: Arc<Mutex<Option<Waker>>>,
+    op: Arc<OpEntry>,
 }
 
 impl ActivityCancelHandle {
     /// The deterministic id of the activity this handle cancels.
     pub fn activity_id(&self) -> &str {
-        &self.activity_id
+        self.op.op_id()
     }
 
     /// Whether cancellation has already been requested through this handle.
     pub fn is_canceled(&self) -> bool {
-        self.canceled.load(Ordering::SeqCst)
+        self.op.is_canceled()
     }
 
     /// Request cancellation of the activity.
@@ -2235,28 +2395,15 @@ impl ActivityCancelHandle {
     /// activity decision state machine's cancel transition). Whether the paired
     /// [`CancellableActivity`] future then resolves immediately depends on the
     /// activity's `wait_for_cancellation` option. Idempotent: repeated calls, or a call
-    /// after the activity already completed, do nothing.
+    /// after the activity already completed, do nothing. Cancelling an activity whose
+    /// schedule decision was never submitted (the future was never polled) emits no
+    /// decisions at all.
     ///
     /// The `RequestCancelActivityTask` command is submitted synchronously and in order
     /// (like a marker), so it cannot be reordered relative to surrounding workflow
     /// decisions — a determinism requirement.
     pub fn cancel(&self) {
-        // Only the first cancellation submits a decision; later calls are no-ops.
-        if self.canceled.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.sink.submit_now(WorkflowCommand::RequestCancelActivity(
-            RequestCancelActivityCommand {
-                activity_id: self.activity_id.clone(),
-            },
-        ));
-        // Wake the task awaiting the activity so a cross-task cancel is observed within the
-        // current pump. (When `wait_for_cancellation` is set the future stays pending until
-        // the terminal event, so the re-poll harmlessly re-parks — the wake is still
-        // required for the immediate-cancel case.)
-        if let Some(waker) = self.waker.lock().unwrap().take() {
-            waker.wake();
-        }
+        self.op.request_cancel();
     }
 }
 
@@ -2269,9 +2416,8 @@ impl ActivityCancelHandle {
 /// [`wait_for_cancellation`](crabdance_core::ActivityOptions::wait_for_cancellation) is
 /// `false`, or only once its terminal event arrives when `true`.
 pub struct CancellableActivity {
-    future: Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>,
+    future: ScopedOpFuture,
     handle: ActivityCancelHandle,
-    wait_for_cancellation: bool,
 }
 
 impl CancellableActivity {
@@ -2293,25 +2439,87 @@ impl Future for CancellableActivity {
     type Output = Result<Vec<u8>, DefaultWorkflowError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
-        // Poll the underlying ScheduleActivity submission first: its first poll is what
-        // registers/claims the activity decision against replay history (and, during
-        // replay, consumes the recorded result — including a recorded cancellation).
-        match self.future.as_mut().poll(cx) {
-            // The activity resolved (completed, failed, or — from history — cancelled).
-            Poll::Ready(result) => Poll::Ready(result),
-            Poll::Pending => {
-                // The activity is still in flight. With `wait_for_cancellation == false`,
-                // a cancel request resolves the future immediately as cancelled; with
-                // `true`, we keep waiting for the activity's terminal event.
-                if !self.wait_for_cancellation && self.handle.canceled.load(Ordering::SeqCst) {
-                    Poll::Ready(Err(WorkflowError::cancelled()))
-                } else {
-                    // Park our waker so a cross-task `cancel()` re-polls us this pump.
-                    *self.handle.waker.lock().unwrap() = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            }
-        }
+        // The underlying scope-aware future polls the ScheduleActivity
+        // submission first (its first poll registers/claims the decision
+        // against replay history — including consuming a recorded
+        // cancellation) and handles `wait_for_cancellation` for cancellations
+        // from this handle or the owning scope.
+        Pin::new(&mut self.future).poll(cx)
+    }
+}
+
+/// A cheap, cloneable handle used to cancel a [`CancellableChildWorkflow`].
+///
+/// Obtain one with [`CancellableChildWorkflow::cancel_handle`] before awaiting the
+/// child, then hand it to another `select!` branch or spawned task and call
+/// [`cancel`](Self::cancel). Cancelling is idempotent and is a no-op once the child
+/// has completed or been cancelled.
+#[derive(Clone)]
+pub struct ChildWorkflowCancelHandle {
+    op: Arc<OpEntry>,
+}
+
+impl ChildWorkflowCancelHandle {
+    /// The workflow id of the child this handle cancels.
+    pub fn workflow_id(&self) -> &str {
+        self.op.op_id()
+    }
+
+    /// Whether cancellation has already been requested through this handle.
+    pub fn is_canceled(&self) -> bool {
+        self.op.is_canceled()
+    }
+
+    /// Request cancellation of the child workflow.
+    ///
+    /// Drives the child-workflow decision state machine's cancel transition: a
+    /// started child emits a child-only `RequestCancelExternalWorkflowExecution`
+    /// decision; a child cancelled between its start decision and its started
+    /// event follows Go's v0.18.4 hold-and-forward behavior (the cancel decision
+    /// is emitted once the started event arrives); a child whose start decision
+    /// was never sent emits no decisions at all. Whether the paired
+    /// [`CancellableChildWorkflow`] future resolves immediately depends on
+    /// `wait_for_cancellation`. Idempotent.
+    pub fn cancel(&self) {
+        self.op.request_cancel();
+    }
+}
+
+/// A cancellable child workflow returned by
+/// [`WorkflowContext::execute_child_workflow_cancellable`].
+///
+/// This is a `Future`: awaiting it resolves to the child's result
+/// (`Result<Vec<u8>, `[`DefaultWorkflowError`]`>`), exactly like
+/// [`WorkflowContext::execute_child_workflow`]. A cancelled child resolves with
+/// [`WorkflowError::Cancelled`] — immediately when the child's
+/// [`wait_for_cancellation`](crabdance_core::ChildWorkflowOptions::wait_for_cancellation)
+/// is `false`, or only once its terminal event arrives when `true`.
+pub struct CancellableChildWorkflow {
+    future: ScopedOpFuture,
+    handle: ChildWorkflowCancelHandle,
+}
+
+impl CancellableChildWorkflow {
+    /// Obtain a [`ChildWorkflowCancelHandle`] for this child workflow.
+    ///
+    /// Call this *before* awaiting the child — awaiting consumes the
+    /// `CancellableChildWorkflow` — then use the returned handle to cancel it from
+    /// elsewhere.
+    pub fn cancel_handle(&self) -> ChildWorkflowCancelHandle {
+        self.handle.clone()
+    }
+
+    /// The workflow id assigned to this child.
+    pub fn workflow_id(&self) -> &str {
+        self.handle.workflow_id()
+    }
+}
+
+impl Future for CancellableChildWorkflow {
+    type Output = Result<Vec<u8>, DefaultWorkflowError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.future).poll(cx)
     }
 }
 

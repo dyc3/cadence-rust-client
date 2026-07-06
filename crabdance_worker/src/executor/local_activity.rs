@@ -12,17 +12,36 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use crabdance_activity::ActivityContext;
+use crabdance_activity::{ActivityContext, ActivityRuntime};
 use crabdance_core::{ContextPropagator, DataConverter, JsonDataConverter, RetryPolicy};
 
 use crate::autoscaler::{RateLimiter, UNLIMITED_RPS};
-use crate::local_activity_queue::{LocalActivityQueue, LocalActivityResult, LocalActivityTask};
+use crate::local_activity_queue::{
+    LocalActivityCancellation, LocalActivityQueue, LocalActivityResult, LocalActivityTask,
+};
 use crate::registry::{ActivityError, Registry};
 use crate::shutdown::TaskTracker;
 
 /// Default ceiling on concurrently-executing local activities, matching the
 /// worker option default (`max_concurrent_local_activity_execution_size`).
 const DEFAULT_MAX_CONCURRENT_LOCAL_ACTIVITIES: usize = 1000;
+
+/// Minimal [`ActivityRuntime`] for a local activity, backing its
+/// `ActivityContext::is_cancelled()` from the task's cancellation latch (Go
+/// cancels the local activity's `context.Context`). Local activities don't
+/// heartbeat, so [`record_heartbeat`](ActivityRuntime::record_heartbeat) is a
+/// no-op.
+struct LocalActivityRuntime {
+    cancel: LocalActivityCancellation,
+}
+
+impl ActivityRuntime for LocalActivityRuntime {
+    fn record_heartbeat(&self, _details: Option<Vec<u8>>) {}
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+}
 
 /// Shared, `'static` execution state cloned into every spawned local-activity
 /// task. Splitting this out of [`LocalActivityExecutor`] lets each task run
@@ -225,6 +244,20 @@ impl ExecutionContext {
         let deadline = started + task.options.schedule_to_close_timeout;
 
         loop {
+            // Cancellation requested (Go's `task.cancel()`): complete the local
+            // activity with a `CanceledError` through the normal result path so
+            // the decision loop records a cancelled marker. A cancelled attempt is
+            // never retried (see `should_retry`).
+            if task.cancel.is_cancelled() {
+                let error = ActivityError::cancelled();
+                let _ = task.result_sender.send(LocalActivityResult {
+                    result: Err(error.clone()),
+                    attempt,
+                    backoff: None,
+                });
+                return Err(error);
+            }
+
             // Check timeout before attempting execution
             if Instant::now() >= deadline {
                 warn!(
@@ -322,8 +355,13 @@ impl ExecutionContext {
                         "retrying local activity after backoff"
                     );
 
-                    // Wait for backoff
-                    tokio::time::sleep(backoff).await;
+                    // Wait for backoff, but abandon the wait if cancellation is
+                    // requested mid-backoff — the top-of-loop check then completes
+                    // the activity as cancelled without a further attempt.
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = task.cancel.cancelled() => {}
+                    }
                     attempt += 1;
                     task.attempt = attempt;
                 }
@@ -374,6 +412,13 @@ impl ExecutionContext {
         if let Some(channel) = &self.worker_stop_channel {
             ctx.set_worker_stop_channel(channel.clone());
         }
+
+        // Expose the cancellation latch through the context so cooperative
+        // activity code can observe `ctx.is_cancelled()` (Go's cancelled
+        // `context.Context`). The runner below also interrupts the attempt.
+        ctx.set_runtime(Arc::new(LocalActivityRuntime {
+            cancel: task.cancel.clone(),
+        }));
 
         // Extract the workflow's propagation context from the task's header
         // through the configured propagators, so the local activity observes the
@@ -434,17 +479,34 @@ impl ExecutionContext {
         // schedule-to-close timeout, and aborting the tokio task is the equivalent —
         // the activity is halted at its next await point (issue #110).
         let abort_handle = handle.abort_handle();
+        // Race the attempt against a cancellation request: when the workflow
+        // cancels the local activity (Go's `task.cancel()`), abandon the running
+        // function (its context is done) and surface a `CanceledError`
+        // immediately, matching Go's abandon-on-cancel semantics. Biased so a
+        // pending cancel wins over a not-yet-observed completion.
+        let attempt_or_cancel = async {
+            tokio::select! {
+                biased;
+                _ = task.cancel.cancelled() => None,
+                joined = handle => Some(joined),
+            }
+        };
         // Bound the attempt by the shared schedule-to-close deadline on the tokio
         // clock (`timeout_at`), so a virtual-time test drives the timeout the same
         // way real time does — no wall-clock `SystemTime` mixed in.
-        match tokio::time::timeout_at(deadline, handle).await {
-            Ok(Ok(result)) => result,
+        match tokio::time::timeout_at(deadline, attempt_or_cancel).await {
+            Ok(Some(Ok(result))) => result,
             // A `JoinError` here is not a panic (those are caught above) but a task
             // abort/cancel; surface it as a panic error with no stack.
-            Ok(Err(join_err)) => Err(ActivityError::panicked(
+            Ok(Some(Err(join_err))) => Err(ActivityError::panicked(
                 format!("Activity task failed: {join_err}"),
                 String::new(),
             )),
+            // Cancellation observed before completion: abandon the attempt.
+            Ok(None) => {
+                abort_handle.abort();
+                Err(ActivityError::cancelled())
+            }
             Err(_) => {
                 abort_handle.abort();
                 Err(ActivityError::Timeout(
@@ -705,6 +767,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
 
@@ -750,6 +813,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
 
@@ -793,6 +857,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
 
@@ -951,6 +1016,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
 
@@ -1012,6 +1078,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
 
@@ -1238,6 +1305,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
 
@@ -1289,6 +1357,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
         (task, result_rx)
@@ -1620,6 +1689,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
         queue.send(task).expect("send task");
@@ -1697,6 +1767,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
         queue.send(task).expect("send task");
@@ -1775,6 +1846,7 @@ mod tests {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: result_tx,
         };
         queue.send(task).expect("send task");

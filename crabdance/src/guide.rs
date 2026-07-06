@@ -238,6 +238,108 @@ pub mod workflows {
     //! # Ok(()) }
     //! ```
     //!
+    //! ## Cancellation scopes
+    //!
+    //! When a client cancels a running workflow (`client.cancel_workflow(...)`), that
+    //! cancellation now **propagates automatically**: the server's
+    //! `WorkflowExecutionCancelRequested` cancels the workflow's *root scope* at its
+    //! history-ordered position, and every in-flight operation created from `ctx` —
+    //! activities, timers, child workflows — receives a real cancel request. A
+    //! cancelled operation's future resolves with a *cancelled error*, and a workflow
+    //! that returns a cancelled error closes as **Canceled** (`CancelWorkflowExecution`).
+    //!
+    //! <div class="warning">
+    //!
+    //! **Behavior change — semver-noteworthy for upgraders.** Previously workflow-level
+    //! cancellation was an advisory flag that propagated to nothing, and a workflow that
+    //! returned early closed as **Failed**. Now in-flight activities and children
+    //! genuinely receive cancel requests, and a cancelled root closes as **Canceled**,
+    //! not Failed. The old `get_cancellation_channel` / `CancellationChannel` surface is
+    //! replaced by [`ctx.cancelled()`](crate::workflow::WorkflowContext::cancelled).
+    //!
+    //! </div>
+    //!
+    //! Observe cancellation with
+    //! [`ctx.is_cancelled()`](crate::workflow::WorkflowContext::is_cancelled) (a poll) or
+    //! by awaiting [`ctx.cancelled()`](crate::workflow::WorkflowContext::cancelled) (a
+    //! future that resolves once the workflow is cancelled) — the per-scope replacement
+    //! for the removed cancellation channel. Cancellation affects *operations*, never
+    //! *code*: nothing aborts your async tasks at an `.await`, so long-running logic
+    //! either awaits `cancelled()` or lets a cancelled operation error surface.
+    //!
+    //! ### Cancelled errors are control flow — don't blind-retry
+    //!
+    //! After a cancel, innocent-looking operations start returning cancelled errors.
+    //! Match them with
+    //! [`is_cancelled()`](crate::workflow::WorkflowError::is_cancelled) and treat them as
+    //! control flow, not as a transient failure to retry:
+    //!
+    //! ```no_run
+    //! # use crabdance::prelude::*;
+    //! # async fn demo(ctx: WorkflowContext) -> Result<(), WorkflowError> {
+    //! # let opts = ActivityOptions::default();
+    //! if let Err(e) = ctx.execute_activity("do_work", None, opts.clone()).await {
+    //!     if !e.is_cancelled() {
+    //!         return Err(e); // a genuine failure — propagate (or retry) as usual
+    //!     }
+    //!     // Cancelled: run compensation in a *disconnected* scope so the cleanup
+    //!     // survives the cancellation, then close the workflow as Canceled.
+    //!     let cleanup = ctx.new_disconnected_scope();
+    //!     cleanup
+    //!         .execute_activity("release_resources", None, opts)
+    //!         .await?; // MUST be awaited — see the warning below
+    //!     return Err(WorkflowError::cancelled());
+    //! }
+    //! # Ok(()) }
+    //! ```
+    //!
+    //! ### Scopes for races and batches
+    //!
+    //! [`ctx.new_scope()`](crate::workflow::WorkflowContext::new_scope) creates a child
+    //! [`CancelScope`](crate::workflow::CancelScope); operations created from a scope
+    //! belong to it, and `scope.cancel()` cancels exactly that subtree (siblings are
+    //! untouched). Because dropping a future never talks to the server, a
+    //! `tokio::select!` loser would otherwise leak its live operation — so the
+    //! [`scoped`](crate::workflow::WorkflowContext::scoped) combinator cancels whatever
+    //! is left in-flight on every exit path. Use it for cancel-the-losers races and
+    //! parallel batches:
+    //!
+    //! ```no_run
+    //! # use crabdance::prelude::*;
+    //! # async fn demo(ctx: WorkflowContext) -> Result<(), WorkflowError> {
+    //! # let opts = ActivityOptions::default();
+    //! let winner = ctx
+    //!     .scoped(|scope| async move {
+    //!         tokio::select! {
+    //!             r = scope.execute_activity("fast", None, opts.clone()) => r,
+    //!             r = scope.execute_activity("slow", None, opts) => r,
+    //!         }
+    //!     })
+    //!     .await?; // the losing activity receives a real cancel request here
+    //! let _ = winner;
+    //! # Ok(()) }
+    //! ```
+    //!
+    //! ### Disconnected scopes for cleanup
+    //!
+    //! [`ctx.new_disconnected_scope()`](crate::workflow::WorkflowContext::new_disconnected_scope)
+    //! (Go's `NewDisconnectedContext`) has no inbound cancel edge, so workflow-level
+    //! cancellation does not reach the work inside it — exactly what compensation and
+    //! cleanup need.
+    //!
+    //! <div class="warning">
+    //!
+    //! **A disconnected scope still dies with the execution.** Cleanup work in a
+    //! disconnected scope must be **awaited before the workflow returns**. Fire-and-forget
+    //! cleanup (spawning it and returning immediately) silently never runs, because the
+    //! execution closes first — this is the number-one predicted misuse.
+    //!
+    //! </div>
+    //!
+    //! For opt-in RAII cancel-on-drop (defer-style coverage), take a
+    //! [`scope.drop_guard()`](crate::workflow::CancelScope::drop_guard); a plain drop of a
+    //! scope, future, or clone never cancels anything.
+    //!
     //! ## `continue_as_new`
     //!
     //! A workflow's history grows with every event. A workflow that loops "forever"

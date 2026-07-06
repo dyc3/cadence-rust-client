@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use tokio::sync::{broadcast, oneshot, Mutex};
+use std::sync::Mutex;
+use tokio::sync::{broadcast, oneshot};
 use tracing::{error, info, warn};
 
 use crabdance_core::{
@@ -44,7 +45,11 @@ struct ActivityRuntimeImpl {
 
 impl crabdance_activity::ActivityRuntime for ActivityRuntimeImpl {
     fn record_heartbeat(&self, details: Option<Vec<u8>>) {
-        let mut d = self.heartbeat_details.blocking_lock();
+        // A std mutex with a store-only critical section: this sync trait method
+        // is called from *inside* async activity code, where blocking_lock on a
+        // tokio mutex panics ("Cannot block the current thread from within a
+        // runtime").
+        let mut d = self.heartbeat_details.lock().unwrap();
         *d = details;
     }
 
@@ -754,7 +759,7 @@ impl ActivityTaskHandler {
                 // heartbeat response, which flip `is_cancelled`).
                 let details = match details {
                     Some(d) => Some(d),
-                    None => cancel_details.lock().await.clone(),
+                    None => cancel_details.lock().unwrap().clone(),
                 };
                 ActivityDisposition::Canceled { details }
             }
@@ -1766,5 +1771,27 @@ mod tests {
             Some(RecordedResponse::Canceled { details: None })
         );
         assert_eq!(env.available_tokens(), 1, "token reclaimed on worker stop");
+    }
+
+    /// Regression: `record_heartbeat` is a sync trait method invoked from inside
+    /// async activity code. With a tokio mutex it called `blocking_lock`, which
+    /// panics inside the runtime ("Cannot block the current thread from within a
+    /// runtime"); the std-mutex critical section must not.
+    #[tokio::test]
+    async fn test_record_heartbeat_does_not_panic_inside_async_runtime() {
+        let heartbeat_details = Arc::new(Mutex::new(None));
+        let runtime = ActivityRuntimeImpl {
+            heartbeat_details: heartbeat_details.clone(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        use crabdance_activity::ActivityRuntime as _;
+        runtime.record_heartbeat(Some(b"progress".to_vec()));
+
+        assert_eq!(
+            heartbeat_details.lock().unwrap().as_deref(),
+            Some(b"progress".as_slice()),
+            "the recorded details are visible to the heartbeat loop"
+        );
     }
 }

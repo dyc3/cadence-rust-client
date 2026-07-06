@@ -14,11 +14,12 @@
 //! [`InMemoryCommandSink`] resolves timers against the mock clock, acknowledges
 //! markers, and delegates everything else to a caller-supplied [`CommandResolver`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +63,12 @@ pub enum CommandRecord {
     },
     RequestCancelActivity {
         activity_id: String,
+    },
+    RequestCancelLocalActivity {
+        activity_id: String,
+    },
+    RequestCancelChildWorkflow {
+        workflow_id: String,
     },
     SignalExternalWorkflow {
         workflow_id: String,
@@ -109,6 +116,16 @@ impl CommandRecord {
             WorkflowCommand::RequestCancelActivity(c) => CommandRecord::RequestCancelActivity {
                 activity_id: c.activity_id.clone(),
             },
+            WorkflowCommand::RequestCancelLocalActivity(c) => {
+                CommandRecord::RequestCancelLocalActivity {
+                    activity_id: c.activity_id.clone(),
+                }
+            }
+            WorkflowCommand::RequestCancelChildWorkflow(c) => {
+                CommandRecord::RequestCancelChildWorkflow {
+                    workflow_id: c.workflow_id.clone(),
+                }
+            }
             WorkflowCommand::SignalExternalWorkflow(c) => CommandRecord::SignalExternalWorkflow {
                 workflow_id: c.workflow_id.clone(),
                 signal_name: c.signal_name.clone(),
@@ -213,6 +230,31 @@ struct SinkInner {
     /// outcome: `continue_as_new` parks the root task forever after submitting, so
     /// without this the driver would otherwise mistake it for a blocked workflow.
     continued_as_new: Option<ContinuedAsNew>,
+    /// Cancellation state for in-flight local-activity submissions, keyed by
+    /// activity id. A `ScheduleLocalActivity` registers one when it is submitted
+    /// (whether the resolver returns `Blocked` or a `Delayed*` completion), and a
+    /// later `RequestCancelLocalActivity` flips it so the pending submission
+    /// resolves with a cancelled error. First resolution wins: once cancelled, the
+    /// underlying (possibly delayed) completion future is abandoned, so a delayed
+    /// completion that later fires cannot double-resolve the workflow future.
+    la_cancels: HashMap<String, Arc<LaCancelState>>,
+}
+
+/// Shared cancel latch for one in-flight local-activity submission in the
+/// in-memory driver (the analogue of the worker's per-task cancellation token).
+#[derive(Default)]
+struct LaCancelState {
+    cancelled: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl LaCancelState {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
 }
 
 /// A [`CommandSink`] that resolves timers against a mock clock, acknowledges markers,
@@ -231,6 +273,7 @@ impl InMemoryCommandSink {
                 next_timer_key: 0,
                 commands: Vec::new(),
                 continued_as_new: None,
+                la_cancels: HashMap::new(),
             })),
             resolver,
         }
@@ -351,6 +394,52 @@ impl CommandSink for InMemoryCommandSink {
             // schedule is simply abandoned. Recorded above so `recorded_commands` reflects
             // the cancellation request.
             WorkflowCommand::RequestCancelActivity(_) => Box::pin(async { Ok(Vec::new()) }),
+            // A local activity is resolved by the caller's resolver just like any
+            // other command, but wrapped so a later `RequestCancelLocalActivity`
+            // can resolve the pending submission with a cancelled error (the
+            // in-memory analogue of the worker cancelling the running attempt).
+            WorkflowCommand::ScheduleLocalActivity(ref cmd) => {
+                let activity_id = cmd.activity_id.clone();
+                let state = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let state = Arc::new(LaCancelState::default());
+                    inner.la_cancels.insert(activity_id, state.clone());
+                    state
+                };
+                let inner: Pin<Box<dyn Future<Output = _> + Send>> = match self
+                    .resolver
+                    .resolve(&command)
+                {
+                    Resolution::Done(result) => Box::pin(async move { result }),
+                    Resolution::DelayedDone(delay, result) => {
+                        self.schedule_deferred(delay, Box::new(move || result))
+                    }
+                    Resolution::DelayedFn(delay, compute) => self.schedule_deferred(delay, compute),
+                    Resolution::Blocked => Box::pin(std::future::pending()),
+                };
+                Box::pin(CancellableLocalActivityFuture { state, inner })
+            }
+            // Requesting local-activity cancellation flips the pending submission's
+            // cancel latch (set when it was scheduled) so its future resolves with a
+            // cancelled error, then acknowledges. Recorded above so
+            // `recorded_commands` reflects the cancellation.
+            WorkflowCommand::RequestCancelLocalActivity(ref cmd) => {
+                let state = self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .la_cancels
+                    .get(&cmd.activity_id)
+                    .cloned();
+                if let Some(state) = state {
+                    state.cancel();
+                }
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            // Requesting child-workflow cancellation is likewise a deterministic
+            // acknowledgement in an in-memory run: the paired future resolves from its
+            // own `wait_for_cancellation` flag, and the in-flight start is abandoned.
+            WorkflowCommand::RequestCancelChildWorkflow(_) => Box::pin(async { Ok(Vec::new()) }),
             // Markers (side effects, mutable side effects, version) and search-attribute
             // upserts are deterministic acknowledgements in an in-memory run.
             WorkflowCommand::RecordMarker(_) | WorkflowCommand::UpsertSearchAttributes(_) => {
@@ -425,6 +514,41 @@ impl Future for DelayedResolutionFuture {
             Poll::Ready(compute())
         } else {
             Poll::Pending
+        }
+    }
+}
+
+/// Wraps a pending local-activity submission so a `RequestCancelLocalActivity`
+/// can resolve it with a cancelled error. The workflow-side [`ScopedOpFuture`]
+/// for a local activity uses `wait_for_cancellation = true`, so it resolves only
+/// from this completion — mirroring the worker, where the cancelled attempt's
+/// result flows back through the marker/oneshot path rather than resolving the
+/// future eagerly on the cancel request itself.
+///
+/// [`ScopedOpFuture`]: crate::cancel_scope
+struct CancellableLocalActivityFuture {
+    state: Arc<LaCancelState>,
+    inner: Pin<Box<dyn Future<Output = Result<Vec<u8>, DefaultWorkflowError>> + Send>>,
+}
+
+impl Future for CancellableLocalActivityFuture {
+    type Output = Result<Vec<u8>, DefaultWorkflowError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        // Cancellation wins over a not-yet-ready completion: once the latch is
+        // set, resolve cancelled and abandon the (possibly delayed) inner future
+        // so it can never double-fire.
+        if this.state.cancelled.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(crate::future::WorkflowError::cancelled()));
+        }
+        match this.inner.as_mut().poll(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => {
+                // Park so a cross-task `RequestCancelLocalActivity` re-polls us.
+                *this.state.waker.lock().unwrap() = Some(cx.waker().clone());
+                Poll::Pending
+            }
         }
     }
 }
@@ -888,12 +1012,14 @@ mod tests {
         let result = outcome.into_completed().expect("should complete").unwrap();
         assert_eq!(result, vec![1], "timer future should resolve as cancelled");
 
-        // Both the StartTimer and the CancelTimer were recorded, in order.
+        // A cancel that precedes the first poll suppresses the start decision
+        // entirely, so neither StartTimer nor CancelTimer is emitted (Go's
+        // `Created -> Completed` net-zero behavior).
         let commands = driver.recorded_commands();
-        assert!(commands
+        assert!(!commands
             .iter()
             .any(|c| matches!(c, CommandRecord::StartTimer { .. })));
-        assert!(commands
+        assert!(!commands
             .iter()
             .any(|c| matches!(c, CommandRecord::CancelTimer { .. })));
     }
@@ -906,15 +1032,22 @@ mod tests {
         let _ = driver.run(async move {
             let timer = ctx.new_timer(Duration::from_secs(60));
             let handle = timer.cancel_handle();
+            // Await the timer from a spawned task so its StartTimer decision is
+            // submitted (first poll) before the cancels.
+            let join = ctx.spawn(timer);
+            ctx.sleep(Duration::from_secs(1)).await;
             handle.cancel();
             handle.cancel(); // second cancel is a no-op
-            let _ = timer.await;
+            let _ = join.join().await;
             Ok(Vec::new())
         });
 
-        // Only a single CancelTimer command is recorded despite two cancel() calls.
-        let cancels = driver
-            .recorded_commands()
+        // The started timer was cancelled exactly once despite two cancel() calls.
+        let commands = driver.recorded_commands();
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::StartTimer { duration_millis, .. } if *duration_millis == 60_000)));
+        let cancels = commands
             .into_iter()
             .filter(|c| matches!(c, CommandRecord::CancelTimer { .. }))
             .count();
@@ -927,12 +1060,12 @@ mod tests {
         Arc::new(|_: &WorkflowCommand| Resolution::Blocked)
     }
 
-    /// AC #1 / AC #3 (false): cancelling a started activity emits a
-    /// `RequestCancelActivity` command, and with `wait_for_cancellation: false` the
-    /// future resolves as cancelled immediately rather than waiting out the (blocked)
-    /// activity.
+    /// A cancel that precedes the activity's first poll suppresses the schedule
+    /// decision entirely and resolves the future as cancelled (Go's
+    /// `Created -> Completed` net-zero behavior) — regardless of
+    /// `wait_for_cancellation`, since no cancel request was ever sent to wait on.
     #[test]
-    fn cancelled_activity_resolves_as_cancelled_when_not_waiting() {
+    fn cancelled_before_poll_activity_fails_fast_without_decisions() {
         let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
         let ctx = driver.context();
 
@@ -941,7 +1074,7 @@ mod tests {
                 "slow",
                 None,
                 crabdance_core::ActivityOptions {
-                    wait_for_cancellation: false,
+                    wait_for_cancellation: true,
                     ..Default::default()
                 },
             );
@@ -955,6 +1088,58 @@ mod tests {
         assert_eq!(
             result,
             vec![1],
+            "activity future should resolve as cancelled"
+        );
+
+        // Neither the ScheduleActivity nor a RequestCancelActivity was emitted.
+        let commands = driver.recorded_commands();
+        assert!(!commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::ScheduleActivity { .. })));
+        assert!(!commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::RequestCancelActivity { .. })));
+    }
+
+    /// AC #1 / AC #3 (false): cancelling a started (polled, in-flight) activity emits
+    /// a `RequestCancelActivity` command, and with `wait_for_cancellation: false` the
+    /// future resolves as cancelled immediately rather than waiting out the (blocked)
+    /// activity.
+    #[test]
+    fn cancelled_activity_resolves_as_cancelled_when_not_waiting() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_wf = observed.clone();
+
+        let outcome = driver.run(async move {
+            let activity = ctx.execute_activity_cancellable(
+                "slow",
+                None,
+                crabdance_core::ActivityOptions {
+                    wait_for_cancellation: false,
+                    ..Default::default()
+                },
+            );
+            let handle = activity.cancel_handle();
+            // Await from a spawned task so the schedule decision is submitted
+            // (first poll) before the cancel.
+            let obs = observed_wf.clone();
+            let join = ctx.spawn(async move {
+                let was_cancelled = matches!(activity.await, Err(ref e) if e.is_cancelled());
+                *obs.lock().unwrap() = Some(was_cancelled);
+            });
+            ctx.sleep(Duration::from_secs(1)).await;
+            handle.cancel();
+            let _ = join.join().await;
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
             "activity future should resolve as cancelled"
         );
 
@@ -985,8 +1170,13 @@ mod tests {
                     ..Default::default()
                 },
             );
-            activity.cancel_handle().cancel();
-            let _ = activity.await;
+            let handle = activity.cancel_handle();
+            // Await from a spawned task so the schedule decision is submitted
+            // (first poll) before the cancel.
+            let join = ctx.spawn(activity);
+            ctx.sleep(Duration::from_secs(1)).await;
+            handle.cancel();
+            let _ = join.join().await;
             Ok(Vec::new())
         });
 
@@ -997,12 +1187,22 @@ mod tests {
     }
 
     /// AC #3 (true): with `wait_for_cancellation: true`, a cancel request does not
-    /// pre-empt a terminal result that arrives — the future resolves on the activity's
-    /// completion (the echo resolver completes it here).
+    /// pre-empt a terminal result that arrives — the future resolves on the
+    /// activity's completion (delivered at +30s of virtual time here).
     #[test]
     fn cancellable_activity_resolves_on_completion_when_waiting() {
-        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let resolver: Arc<dyn CommandResolver> =
+            Arc::new(|command: &WorkflowCommand| match command {
+                WorkflowCommand::ScheduleActivity(_) => {
+                    Resolution::DelayedDone(Duration::from_secs(30), Ok(b"late".to_vec()))
+                }
+                _ => Resolution::Blocked,
+            });
+        let driver = WorkflowDriver::new(test_workflow_info(), resolver);
         let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let observed_wf = observed.clone();
 
         let outcome = driver.run(async move {
             let activity = ctx.execute_activity_cancellable(
@@ -1013,17 +1213,29 @@ mod tests {
                     ..Default::default()
                 },
             );
-            activity.cancel_handle().cancel();
-            let result = activity.await?;
-            Ok(result)
+            let handle = activity.cancel_handle();
+            let obs = observed_wf.clone();
+            let join = ctx.spawn(async move {
+                if let Ok(result) = activity.await {
+                    *obs.lock().unwrap() = Some(result);
+                }
+            });
+            ctx.sleep(Duration::from_secs(1)).await;
+            handle.cancel();
+            let _ = join.join().await;
+            Ok(Vec::new())
         });
 
-        let result = outcome.into_completed().expect("should complete").unwrap();
-        assert_eq!(result, b"greet".to_vec());
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(b"late".to_vec()),
+            "the waiting future must resolve with the terminal result, not the cancel"
+        );
     }
 
-    /// The activity cancel handle is idempotent: repeated `cancel()` calls submit only a
-    /// single `RequestCancelActivity` command.
+    /// The activity cancel handle is idempotent: repeated `cancel()` calls on a
+    /// started activity submit only a single `RequestCancelActivity` command.
     #[test]
     fn activity_cancel_handle_is_idempotent() {
         let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
@@ -1039,9 +1251,11 @@ mod tests {
                 },
             );
             let handle = activity.cancel_handle();
+            let join = ctx.spawn(activity);
+            ctx.sleep(Duration::from_secs(1)).await;
             handle.cancel();
             handle.cancel(); // second cancel is a no-op
-            let _ = activity.await;
+            let _ = join.join().await;
             Ok(Vec::new())
         });
 
@@ -1051,6 +1265,58 @@ mod tests {
             .filter(|c| matches!(c, CommandRecord::RequestCancelActivity { .. }))
             .count();
         assert_eq!(cancels, 1);
+    }
+
+    /// ADR 0004: cancelling a scope with an in-flight (Blocked) local activity
+    /// submits a `RequestCancelLocalActivity` and resolves the local-activity
+    /// future as cancelled — via the completion path (`wait_for_cancellation =
+    /// true`), never eagerly. Mirrors the activity/timer cancellation tests.
+    #[test]
+    fn scope_cancel_resolves_inflight_local_activity_as_cancelled() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_wf = observed.clone();
+
+        let outcome = driver.run(async move {
+            let scope = ctx.new_scope();
+            let la = scope.execute_local_activity(
+                "slow_la",
+                None,
+                crate::context::LocalActivityOptions {
+                    schedule_to_close_timeout: Duration::from_secs(60),
+                    retry_policy: None,
+                },
+            );
+            // Await from a spawned task so the ScheduleLocalActivity is submitted
+            // (first poll) before the cancel.
+            let obs = observed_wf.clone();
+            let join = ctx.spawn(async move {
+                let was_cancelled = matches!(la.await, Err(ref e) if e.is_cancelled());
+                *obs.lock().unwrap() = Some(was_cancelled);
+            });
+            ctx.sleep(Duration::from_secs(1)).await;
+            scope.cancel();
+            let _ = join.join().await;
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
+            "an in-flight local activity must resolve as cancelled when its scope is cancelled"
+        );
+
+        // Both the schedule and the worker-local cancel were recorded.
+        let commands = driver.recorded_commands();
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::ScheduleLocalActivity { .. })));
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::RequestCancelLocalActivity { .. })));
     }
 
     #[test]
@@ -1699,12 +1965,13 @@ mod tests {
     }
 
     #[test]
-    fn set_cancelled_mid_pump_wakes_blocked_cancellation_recv_within_one_pump() {
-        // Issue #153: task A blocks on `CancellationChannel::recv` (parks its waker);
-        // task B calls `set_cancelled(true)` in the same pump. A can only observe the
-        // cancellation this pump if `recv` registered its real waker and
-        // `set_cancelled` woke it — before the fix, `recv` returned Pending without
-        // registering, so A stayed blocked until the next decision task.
+    fn cancel_delivery_mid_pump_wakes_blocked_cancelled_future_within_one_pump() {
+        // Issue #153 (rebased onto scopes, ADR 0004): task A blocks on
+        // `ctx.cancelled()` (parks its waker in the root scope); task B delivers a
+        // workflow-level cancellation in the same pump. A can only observe the
+        // cancellation this pump if the cancelled-future registered its real waker
+        // and delivery woke it — otherwise A stays blocked until the next decision
+        // task.
         let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
         let ctx = driver.context();
 
@@ -1712,19 +1979,19 @@ mod tests {
         let observed_root = observed.clone();
 
         let root = async move {
-            let mut cancellation = ctx.get_cancellation_channel();
+            let cancellation = ctx.cancelled();
             let ctx_cancel = ctx.clone();
 
             let obs = observed_root.clone();
-            // Task A (id 1): block on the cancellation channel, then record the wake.
+            // Task A (id 1): block on cancellation, then record the wake.
             let a = ctx.spawn(async move {
-                cancellation.recv().await;
+                cancellation.await;
                 obs.store(true, Ordering::SeqCst);
             });
 
-            // Task B (id 2): request cancellation mid-pump.
+            // Task B (id 2): deliver a workflow-level cancellation mid-pump.
             ctx.spawn(async move {
-                ctx_cancel.set_cancelled(true);
+                ctx_cancel.deliver_cancellation();
             });
 
             a.join().await.ok();
@@ -1734,7 +2001,7 @@ mod tests {
         let all_done = run_single_pump(&driver, root);
         assert!(
             all_done,
-            "set_cancelled mid-pump must wake the blocked cancellation recv and \
+            "cancel delivery mid-pump must wake the blocked cancelled() future and \
              complete all tasks within one pump"
         );
         assert!(
@@ -1791,6 +2058,426 @@ mod tests {
             *observed.lock().unwrap(),
             Some(true),
             "the awaiting task must observe the activity as cancelled"
+        );
+    }
+
+    // ------------------------------------------------------------------------------
+    // Cancellation scopes (ADR 0004).
+    // ------------------------------------------------------------------------------
+
+    /// Extract the ids of all RequestCancelActivity records, in emission order.
+    fn cancelled_activity_ids(commands: &[CommandRecord]) -> Vec<String> {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                CommandRecord::RequestCancelActivity { activity_id } => Some(activity_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// AC: scoped cancel cancels exactly its subtree — a sibling scope's
+    /// in-flight operation is untouched.
+    #[test]
+    fn scope_cancel_cancels_exactly_its_subtree() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_wf = observed.clone();
+        let sibling: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let sibling_wf = sibling.clone();
+
+        let _ = driver.run(async move {
+            let scope_a = ctx.new_scope();
+            let scope_b = ctx.new_scope();
+
+            let a1 = scope_a.execute_activity("a1", None, Default::default());
+            let obs = observed_wf.clone();
+            let join_a = ctx.spawn(async move {
+                *obs.lock().unwrap() = Some(matches!(a1.await, Err(ref e) if e.is_cancelled()));
+            });
+
+            let b1 = scope_b.execute_activity("b1", None, Default::default());
+            let sib = sibling_wf.clone();
+            ctx.spawn(async move {
+                // Never resolves in this run: the sibling scope is not cancelled.
+                let _ = b1.await;
+                *sib.lock().unwrap() = Some(true);
+            });
+
+            // Let both spawned tasks poll (and schedule) their activities.
+            ctx.sleep(Duration::from_secs(1)).await;
+
+            scope_a.cancel();
+            assert!(scope_a.is_cancelled());
+            assert!(!scope_b.is_cancelled(), "sibling scope must be unaffected");
+
+            let _ = join_a.join().await;
+            Ok(Vec::new())
+        });
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
+            "the cancelled scope's activity must resolve as cancelled"
+        );
+        assert_eq!(
+            *sibling.lock().unwrap(),
+            None,
+            "the sibling scope's activity must stay in flight"
+        );
+        // Exactly one cancel decision: a1's (id 0), not b1's (id 1).
+        assert_eq!(
+            cancelled_activity_ids(&driver.recorded_commands()),
+            vec!["0".to_string()]
+        );
+    }
+
+    /// The cascade walks the subtree in creation order: ops and nested scopes
+    /// interleave as they were created.
+    #[test]
+    fn scope_cancel_emits_subtree_cancels_in_creation_order() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let _ = driver.run(async move {
+            let scope = ctx.new_scope();
+            let first = scope.execute_activity("first", None, Default::default());
+            let nested = scope.new_scope();
+            let second = nested.execute_activity("second", None, Default::default());
+            let third = scope.execute_activity("third", None, Default::default());
+
+            let j1 = ctx.spawn(first);
+            let j2 = ctx.spawn(second);
+            let j3 = ctx.spawn(third);
+            ctx.sleep(Duration::from_secs(1)).await;
+
+            scope.cancel();
+            assert!(nested.is_cancelled(), "nested scope cancelled with parent");
+            let _ = (j1.join().await, j2.join().await, j3.join().await);
+            Ok(Vec::new())
+        });
+
+        // Creation order: first (id 0), the nested scope (its op: id 1), third (id 2).
+        assert_eq!(
+            cancelled_activity_ids(&driver.recorded_commands()),
+            vec!["0".to_string(), "1".to_string(), "2".to_string()],
+            "cancel decisions must be emitted for the whole subtree in creation order"
+        );
+    }
+
+    /// AC: a disconnected scope survives workflow-level cancellation — its
+    /// operations still schedule and complete, while root-scope operations fail
+    /// fast.
+    #[test]
+    fn disconnected_scope_survives_workflow_cancellation() {
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let cleanup = ctx.new_disconnected_scope();
+
+            // Workflow-level cancellation (the server's cancel request).
+            ctx.deliver_cancellation();
+            assert!(ctx.is_cancelled());
+            assert!(
+                !cleanup.is_cancelled(),
+                "no inbound cancel edge into a disconnected scope"
+            );
+
+            // Root-scope ops fail fast without a schedule decision...
+            let err = ctx
+                .execute_activity("root-op", None, Default::default())
+                .await
+                .expect_err("root scope is cancelled");
+            assert!(err.is_cancelled());
+
+            // ...while the disconnected scope still does real work.
+            let out = cleanup
+                .execute_activity("cleanup", None, Default::default())
+                .await?;
+            Ok(out)
+        });
+
+        let result = outcome.into_completed().expect("should complete").unwrap();
+        assert_eq!(result, b"cleanup".to_vec());
+
+        // Only the cleanup activity was ever scheduled.
+        let scheduled: Vec<String> = driver
+            .recorded_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                CommandRecord::ScheduleActivity { activity_type, .. } => Some(activity_type),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scheduled, vec!["cleanup".to_string()]);
+    }
+
+    /// AC: new ops on a cancelled scope fail fast with no schedule decision;
+    /// scopes created under a cancelled parent are born cancelled.
+    #[test]
+    fn cancelled_scope_fails_fast_and_children_born_cancelled() {
+        let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+        let ctx = driver.context();
+
+        let outcome = driver.run(async move {
+            let scope = ctx.new_scope();
+            scope.cancel();
+
+            let err = scope
+                .execute_activity("never", None, Default::default())
+                .await
+                .expect_err("op on a cancelled scope");
+            assert!(err.is_cancelled());
+
+            // Timers fail fast too: the sleep resolves immediately (no timer
+            // decision), observable as no virtual time passing.
+            let before = scope.now();
+            scope.sleep(Duration::from_secs(3600)).await;
+            assert_eq!(scope.now(), before, "cancelled sleep must not fire a timer");
+
+            // Local activities fail fast without recording a marker.
+            let err = scope
+                .execute_local_activity(
+                    "local",
+                    None,
+                    crate::context::LocalActivityOptions {
+                        schedule_to_close_timeout: Duration::from_secs(10),
+                        retry_policy: None,
+                    },
+                )
+                .await
+                .expect_err("local activity on a cancelled scope");
+            assert!(err.is_cancelled());
+
+            let child = scope.new_scope();
+            assert!(
+                child.is_cancelled(),
+                "child of a cancelled parent is born cancelled"
+            );
+
+            Ok(Vec::new())
+        });
+
+        assert!(matches!(outcome, DriverOutcome::Completed(Ok(_))));
+        assert!(
+            driver.recorded_commands().is_empty(),
+            "fail-fast ops must emit no decisions at all: {:?}",
+            driver.recorded_commands()
+        );
+    }
+
+    /// The `scoped` combinator cancels leftovers on every exit path: the select
+    /// loser (a still-in-flight activity) receives a cancel request when the
+    /// closure's future completes.
+    #[test]
+    fn scoped_combinator_cancels_leftovers_on_exit() {
+        let driver = WorkflowDriver::new(test_workflow_info(), parked_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_wf = observed.clone();
+
+        let outcome = driver.run(async move {
+            let obs = observed_wf.clone();
+            let winner = ctx
+                .scoped(|scope| async move {
+                    // The loser: an activity that never completes, awaited in a
+                    // spawned task so it is scheduled.
+                    let parked = scope.execute_activity("parked", None, Default::default());
+                    let obs = obs.clone();
+                    scope.spawn(async move {
+                        *obs.lock().unwrap() =
+                            Some(matches!(parked.await, Err(ref e) if e.is_cancelled()));
+                    });
+                    // Yield so the spawned task polls (and schedules) the loser
+                    // before the winner completes the block.
+                    scope.sleep(Duration::from_secs(1)).await;
+                    // The winner.
+                    scope
+                        .execute_activity("after", None, Default::default())
+                        .await
+                })
+                .await?;
+            Ok(winner)
+        });
+
+        let result = outcome.into_completed().expect("should complete").unwrap();
+        assert_eq!(result, b"after".to_vec());
+        assert_eq!(
+            cancelled_activity_ids(&driver.recorded_commands()),
+            vec!["0".to_string()],
+            "the leftover activity must be cancelled when the scoped block exits"
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
+            "the leftover's future resolves as cancelled"
+        );
+    }
+
+    /// `drop_guard` gives opt-in RAII cancel-on-drop; plain drops of scopes and
+    /// futures never cancel anything.
+    #[test]
+    fn drop_guard_cancels_on_drop_but_plain_drop_never_does() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let _ = driver.run(async move {
+            // Plain drop: no cancellation.
+            let plain = ctx.new_scope();
+            let op = plain.execute_activity("plain-op", None, Default::default());
+            let _join = ctx.spawn(op);
+            ctx.sleep(Duration::from_secs(1)).await;
+            let probe = plain.clone();
+            drop(plain);
+            assert!(!probe.is_cancelled(), "plain drop must not cancel");
+
+            // Drop guard: cancels on drop...
+            let guarded = ctx.new_scope();
+            {
+                let _guard = guarded.drop_guard();
+            }
+            assert!(guarded.is_cancelled(), "drop_guard must cancel on drop");
+
+            // ...unless disarmed.
+            let disarmed = ctx.new_scope();
+            {
+                let guard = disarmed.drop_guard();
+                guard.disarm();
+            }
+            assert!(!disarmed.is_cancelled(), "disarmed guard must not cancel");
+
+            Ok(Vec::new())
+        });
+
+        // The plain-dropped scope's in-flight activity was never cancelled.
+        assert!(cancelled_activity_ids(&driver.recorded_commands()).is_empty());
+    }
+
+    /// AC: workflow-level cancellation propagates through the root scope to
+    /// in-flight operations (activities and timers), which resolve with the
+    /// existing cancelled errors.
+    #[test]
+    fn workflow_cancellation_propagates_to_in_flight_root_ops() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_wf = observed.clone();
+
+        let _ = driver.run(async move {
+            let activity = ctx.execute_activity("work", None, Default::default());
+            let timer = ctx.new_timer(Duration::from_secs(3600));
+
+            let obs_a = observed_wf.clone();
+            let ja = ctx.spawn(async move {
+                if matches!(activity.await, Err(ref e) if e.is_cancelled()) {
+                    obs_a.lock().unwrap().push("activity-cancelled");
+                }
+            });
+            let obs_t = observed_wf.clone();
+            let jt = ctx.spawn(async move {
+                if timer.await.is_err() {
+                    obs_t.lock().unwrap().push("timer-cancelled");
+                }
+            });
+            ctx.sleep(Duration::from_secs(1)).await;
+
+            ctx.deliver_cancellation();
+            let _ = (ja.join().await, jt.join().await);
+            Ok(Vec::new())
+        });
+
+        let observed = observed.lock().unwrap();
+        assert!(observed.contains(&"activity-cancelled"), "{observed:?}");
+        assert!(observed.contains(&"timer-cancelled"), "{observed:?}");
+        let commands = driver.recorded_commands();
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::RequestCancelActivity { .. })));
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::CancelTimer { .. })));
+    }
+
+    /// The child-workflow cancel handle (completing the #62/#63 symmetry):
+    /// cancelling a started child emits a single RequestCancelChildWorkflow
+    /// command (idempotent), and with `wait_for_cancellation: false` the future
+    /// resolves as cancelled immediately.
+    #[test]
+    fn child_workflow_cancel_handle_cancels_started_child() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let observed_wf = observed.clone();
+
+        let _ = driver.run(async move {
+            let child = ctx.execute_child_workflow_cancellable("Child", None, Default::default());
+            let handle = child.cancel_handle();
+            let obs = observed_wf.clone();
+            let join = ctx.spawn(async move {
+                *obs.lock().unwrap() = Some(matches!(child.await, Err(ref e) if e.is_cancelled()));
+            });
+            ctx.sleep(Duration::from_secs(1)).await;
+            handle.cancel();
+            handle.cancel(); // idempotent
+            let _ = join.join().await;
+            Ok(Vec::new())
+        });
+
+        assert_eq!(*observed.lock().unwrap(), Some(true));
+        let commands = driver.recorded_commands();
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, CommandRecord::StartChildWorkflow { .. })));
+        let cancels = commands
+            .iter()
+            .filter(|c| matches!(c, CommandRecord::RequestCancelChildWorkflow { .. }))
+            .count();
+        assert_eq!(cancels, 1, "repeated cancels emit a single command");
+    }
+
+    /// `cancelled()` is per-scope: a waiter on a child scope resolves when that
+    /// scope is cancelled, while a waiter on the root does not.
+    #[test]
+    fn cancelled_future_is_per_scope() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let observed: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_wf = observed.clone();
+
+        let _ = driver.run(async move {
+            let scope = ctx.new_scope();
+
+            let obs_s = observed_wf.clone();
+            let scope_waiter = scope.cancelled();
+            let js = ctx.spawn(async move {
+                scope_waiter.await;
+                obs_s.lock().unwrap().push("scope-cancelled");
+            });
+            let obs_r = observed_wf.clone();
+            let root_waiter = ctx.cancelled();
+            ctx.spawn(async move {
+                root_waiter.await;
+                obs_r.lock().unwrap().push("root-cancelled");
+            });
+            ctx.sleep(Duration::from_secs(1)).await;
+
+            scope.cancel();
+            let _ = js.join().await;
+            Ok(Vec::new())
+        });
+
+        let observed = observed.lock().unwrap();
+        assert_eq!(
+            *observed,
+            vec!["scope-cancelled"],
+            "only the cancelled scope's waiter resolves"
         );
     }
 }

@@ -274,6 +274,21 @@ pub fn marker_data_to_result(
         Ok(result)
     } else if let Some(reason) = data.err_reason {
         let details = data.err_json.unwrap_or_default();
+        // A cancelled local activity (Go records a `CanceledError` marker when the
+        // running attempt's context is cancelled, `internal_event_handlers.go`)
+        // must round-trip to `WorkflowError::Cancelled`, not a generic
+        // `ActivityFailed(Cancelled)`: only `Cancelled` satisfies
+        // `is_cancelled()`, so the workflow's `?` closes the execution with
+        // `CancelWorkflowExecution` on replay exactly as the live cancel did.
+        if matches!(
+            crabdance_core::construct_error(&reason, &details),
+            crabdance_core::CadenceError::Canceled(_)
+        ) {
+            let details = (!details.is_empty()).then_some(details);
+            return Err(crate::future::WorkflowError::cancelled_with_details(
+                details,
+            ));
+        }
         Err(crate::future::WorkflowError::ActivityFailed(
             reconstruct_activity_failure_info(&reason, &details),
         ))
@@ -550,6 +565,48 @@ mod tests {
         let result = marker_data_to_result(marker);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), b"success");
+    }
+
+    #[test]
+    fn test_cancelled_local_activity_marker_round_trips_to_cancelled() {
+        // A cancelled local activity records a `CanceledError` marker (Go's
+        // errReasonCanceled). It must round-trip to `WorkflowError::Cancelled`, not
+        // a generic activity failure: only `Cancelled` satisfies `is_cancelled()`,
+        // so the workflow's `?` closes the execution with `CancelWorkflowExecution`
+        // on replay exactly as it did live.
+        let marker = LocalActivityMarkerData::failure(
+            "la-cancel".to_string(),
+            "MyLocalActivity".to_string(),
+            crabdance_core::ERR_REASON_CANCELED.to_string(),
+            Some(b"cancel-details".to_vec()),
+            ts(7),
+            0,
+            None,
+        );
+
+        let encoded =
+            encode_local_activity_marker(&JsonDataConverter, &marker).expect("encode marker");
+        let decoded = decode_local_activity_marker(&encoded).expect("decode marker");
+
+        match marker_data_to_result(decoded) {
+            Err(err) => {
+                assert!(
+                    err.is_cancelled(),
+                    "a cancelled marker must resolve to a cancelled error, got {err:?}"
+                );
+                match err {
+                    crate::future::WorkflowError::Cancelled { details } => {
+                        assert_eq!(
+                            details,
+                            Some(b"cancel-details".to_vec()),
+                            "cancel details must survive the marker round trip"
+                        );
+                    }
+                    other => panic!("expected WorkflowError::Cancelled, got {other:?}"),
+                }
+            }
+            Ok(_) => panic!("a cancelled marker must not decode as a successful result"),
+        }
     }
 
     #[test]

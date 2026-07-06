@@ -8,7 +8,9 @@
 use crabdance_activity::ActivityContext;
 use crabdance_core::{WorkflowExecution, WorkflowInfo, WorkflowType};
 use crabdance_worker::executor::local_activity::LocalActivityExecutor;
-use crabdance_worker::local_activity_queue::{LocalActivityQueue, LocalActivityTask};
+use crabdance_worker::local_activity_queue::{
+    LocalActivityCancellation, LocalActivityQueue, LocalActivityTask,
+};
 use crabdance_worker::registry::{Activity, Registry};
 use crabdance_worker::{ActivityError, WorkflowRegistry};
 use crabdance_workflow::LocalActivityOptions;
@@ -96,6 +98,7 @@ async fn test_local_activity_queue_and_executor() {
         header: None,
         attempt: 0,
         scheduled_time: SystemTime::now(),
+        cancel: LocalActivityCancellation::new(),
         result_sender: tx,
     };
 
@@ -182,6 +185,7 @@ async fn test_local_activity_not_found() {
         header: None,
         attempt: 0,
         scheduled_time: SystemTime::now(),
+        cancel: LocalActivityCancellation::new(),
         result_sender: tx,
     };
 
@@ -312,6 +316,7 @@ async fn test_local_activity_execution_count() {
             header: None,
             attempt: 0,
             scheduled_time: SystemTime::now(),
+            cancel: LocalActivityCancellation::new(),
             result_sender: tx,
         };
 
