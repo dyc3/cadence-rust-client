@@ -266,12 +266,13 @@ mod tests {
         assert_eq!(outcome, 7);
     }
 
-    /// Trailing comma after the default body is accepted.
+    /// The default arm's trailing comma is optional (`$(,)?` in the muncher):
+    /// this exercises the no-comma spelling; the tests above cover the comma.
     #[tokio::test]
-    async fn test_default_arm_trailing_comma() {
+    async fn test_default_arm_without_trailing_comma() {
         let outcome = crate::workflow_select! {
             v = std::future::pending::<u32>() => v,
-            default => 99,
+            default => 99
         };
         assert_eq!(outcome, 99);
     }

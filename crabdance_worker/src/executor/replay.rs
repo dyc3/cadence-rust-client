@@ -961,12 +961,17 @@ impl ReplayEngine {
         let Some((key_id, _)) = self.find_result(decision_type, id) else {
             return false;
         };
-        if let Some(&completion_id) = self.result_event_ids.get(&key_id) {
-            if self.cancel_gate.blocks_result(completion_id) {
-                return false;
-            }
-        }
-        true
+        !self.result_is_blocked(key_id)
+    }
+
+    /// Whether the result keyed by `key_id` is held back behind an undelivered
+    /// cancel request (see [`CancelGate::blocks_result`]). Shared by the peek
+    /// ([`has_consumable_result`](Self::has_consumable_result)) and consume
+    /// paths so their gating cannot diverge.
+    fn result_is_blocked(&self, key_id: i64) -> bool {
+        self.result_event_ids
+            .get(&key_id)
+            .is_some_and(|&completion_id| self.cancel_gate.blocks_result(completion_id))
     }
 
     /// Fetch a recorded result and advance the replay clock past the history
@@ -983,10 +988,8 @@ impl ReplayEngine {
         // re-execution must observe the cancellation (delivered at the quiesce
         // point) before consuming any outcome recorded after it, or it would
         // diverge from the original interleaving (see `CancelGate::blocks_result`).
-        if let Some(&completion_id) = self.result_event_ids.get(&key_id) {
-            if self.cancel_gate.blocks_result(completion_id) {
-                return None;
-            }
+        if self.result_is_blocked(key_id) {
+            return None;
         }
         let result = result.clone();
         self.advance_clock_past_result(key_id);
