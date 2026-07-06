@@ -41,6 +41,25 @@ The property that replaying a workflow produces the identical sequence of comman
 A leak is any workflow-side operation whose result or ordering is decided outside
 the dispatcher (e.g. a detached `tokio::spawn`, wall-clock time, `rand`).
 
+**Workflow Select**:
+Racing several workflow operations (signal receives, timers, activity/child
+futures) and taking whichever completes first, with *fixed top-to-bottom branch
+priority* so replay picks the same winner regardless of real-time arrival order.
+Expressed by the `workflow_select!` macro; a trailing `default` arm makes the
+select non-blocking (taken only when no other branch is ready). Losing branches
+are not cancelled by losing — pair with a Cancellation Scope to cancel leftovers.
+_Avoid_: Selector (Go's object API — a non-goal per ADR 0001), bare
+`tokio::select!` in workflow code (randomized branch polling diverges on replay).
+
+**Condition Await**:
+Parking a workflow until a pure, deterministic predicate over workflow-local
+state becomes true — the primitive behind human-in-the-loop waits ("block until
+N approvals"). The predicate may be re-evaluated at any dispatcher-chosen point,
+so it must be side-effect-free. A pending condition await resolves with a
+cancelled error when its scope is cancelled, and has a timeout variant backed by
+a real (cancellable) timer.
+_Avoid_: busy-wait, poll loop (it is waker-driven, not spinning).
+
 **Cancellation Scope**:
 A grouping of workflow operations (activities, timers, child workflows, nested
 scopes) with a shared cancel switch, arranged in a tree rooted at the workflow
