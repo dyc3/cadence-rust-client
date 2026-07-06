@@ -143,11 +143,15 @@ pub(super) fn failure_to_details(failure: Option<pb::Failure>) -> Option<Vec<u8>
 // no wire counterpart encode to the wire `Invalid` sentinel; the `Invalid` sentinel and
 // any unknown wire value decode to `None`.
 //
-// NOTE: `DecisionTaskFailedCause` is deliberately NOT handled here. Its domain enum is
-// Thrift-shaped (different variant names, missing/extra variants) and does not map
-// cleanly by name to the proto wire enum — realigning it is tracked in #161. The one
-// remaining raw `as i32` cast for it lives in `conversions/decision.rs` with a pointer
-// to that follow-up.
+// NOTE: `DecisionTaskFailedCause` (below) is Thrift-shaped in the domain — beyond the
+// usual extra `Invalid = 0` shift, several variants are *renamed* between the domain and
+// wire enums (e.g. domain `BadContinueAsNewWorkflowExecutionAttributes` ↔ wire
+// `BadContinueAsNewAttributes`, domain `ResetStickyTasklist` ↔ wire `ResetStickyTaskList`)
+// and each side carries variants with no counterpart on the other. Because
+// `wire_enum_conv!` maps each `Domain::Variant => Wire::Variant` pair by hand, the renames
+// are handled by simply listing the corresponding pair; domain-only variants are omitted
+// and encode to the wire `Invalid` sentinel, and wire-only values decode to `None`. This
+// closes the last raw `as i32` cast from issue #159 (tracked as #161).
 
 /// Generate by-name `to_pb` (domain → wire `i32`) and `from_pb` (wire `i32` → domain)
 /// conversions for an enum whose domain and wire representations differ only in variant
@@ -340,6 +344,57 @@ wire_enum_conv! {
     api_types::PendingActivityState::Scheduled => pb::PendingActivityState::Scheduled,
     api_types::PendingActivityState::Started => pb::PendingActivityState::Started,
     api_types::PendingActivityState::CancelRequested => pb::PendingActivityState::CancelRequested,
+}
+
+wire_enum_conv! {
+    domain: api_types::DecisionTaskFailedCause,
+    wire: pb::DecisionTaskFailedCause,
+    invalid: pb::DecisionTaskFailedCause::Invalid,
+    to_pb: decision_task_failed_cause_to_pb,
+    from_pb: decision_task_failed_cause_from_pb,
+    api_types::DecisionTaskFailedCause::UnhandledDecision
+        => pb::DecisionTaskFailedCause::UnhandledDecision,
+    api_types::DecisionTaskFailedCause::BadScheduleActivityAttributes
+        => pb::DecisionTaskFailedCause::BadScheduleActivityAttributes,
+    api_types::DecisionTaskFailedCause::BadRequestCancelActivityAttributes
+        => pb::DecisionTaskFailedCause::BadRequestCancelActivityAttributes,
+    api_types::DecisionTaskFailedCause::BadStartTimerAttributes
+        => pb::DecisionTaskFailedCause::BadStartTimerAttributes,
+    api_types::DecisionTaskFailedCause::BadCancelTimerAttributes
+        => pb::DecisionTaskFailedCause::BadCancelTimerAttributes,
+    api_types::DecisionTaskFailedCause::BadRecordMarkerAttributes
+        => pb::DecisionTaskFailedCause::BadRecordMarkerAttributes,
+    api_types::DecisionTaskFailedCause::BadCompleteWorkflowExecutionAttributes
+        => pb::DecisionTaskFailedCause::BadCompleteWorkflowExecutionAttributes,
+    api_types::DecisionTaskFailedCause::BadFailWorkflowExecutionAttributes
+        => pb::DecisionTaskFailedCause::BadFailWorkflowExecutionAttributes,
+    api_types::DecisionTaskFailedCause::BadCancelWorkflowExecutionAttributes
+        => pb::DecisionTaskFailedCause::BadCancelWorkflowExecutionAttributes,
+    api_types::DecisionTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes
+        => pb::DecisionTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+    // Renamed: domain `BadContinueAsNewWorkflowExecutionAttributes` ↔ wire `BadContinueAsNewAttributes`.
+    api_types::DecisionTaskFailedCause::BadContinueAsNewWorkflowExecutionAttributes
+        => pb::DecisionTaskFailedCause::BadContinueAsNewAttributes,
+    api_types::DecisionTaskFailedCause::StartTimerDuplicateId
+        => pb::DecisionTaskFailedCause::StartTimerDuplicateId,
+    // Renamed: domain `ResetStickyTasklist` ↔ wire `ResetStickyTaskList`.
+    api_types::DecisionTaskFailedCause::ResetStickyTasklist
+        => pb::DecisionTaskFailedCause::ResetStickyTaskList,
+    api_types::DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure
+        => pb::DecisionTaskFailedCause::WorkflowWorkerUnhandledFailure,
+    // Renamed: domain `BadStartChildWorkflowExecutionAttributes` ↔ wire `BadStartChildExecutionAttributes`.
+    api_types::DecisionTaskFailedCause::BadStartChildWorkflowExecutionAttributes
+        => pb::DecisionTaskFailedCause::BadStartChildExecutionAttributes,
+    api_types::DecisionTaskFailedCause::ForceCloseDecision
+        => pb::DecisionTaskFailedCause::ForceCloseDecision,
+    api_types::DecisionTaskFailedCause::FailoverCloseDecision
+        => pb::DecisionTaskFailedCause::FailoverCloseDecision,
+    api_types::DecisionTaskFailedCause::BadSignalWorkflowExecutionAttributes
+        => pb::DecisionTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+    // Domain-only variants (`BadSignalExternalWorkflowExecutionAttributes`,
+    // `BadRequestCancelWorkflowExecutionAttributes`) have no wire counterpart and encode to
+    // the `Invalid` sentinel; wire-only variants (`BadSignalInputSize`, `ResetWorkflow`,
+    // `BadBinary`, `ScheduleActivityDuplicateId`, `BadSearchAttributes`) decode to `None`.
 }
 
 #[cfg(test)]
@@ -549,6 +604,79 @@ mod enum_roundtrip_tests {
             pending_activity_state_from_pb,
             pb::PendingActivityState::Invalid,
             [A::Scheduled, A::Started, A::CancelRequested]
+        );
+    }
+
+    #[test]
+    fn test_decision_task_failed_cause_roundtrip() {
+        use api_types::DecisionTaskFailedCause as C;
+        // Every domain variant that HAS a wire counterpart must survive the round-trip
+        // (this includes the three renamed pairs).
+        assert_roundtrip!(
+            decision_task_failed_cause_to_pb,
+            decision_task_failed_cause_from_pb,
+            pb::DecisionTaskFailedCause::Invalid,
+            [
+                C::UnhandledDecision,
+                C::BadScheduleActivityAttributes,
+                C::BadRequestCancelActivityAttributes,
+                C::BadStartTimerAttributes,
+                C::BadCancelTimerAttributes,
+                C::BadRecordMarkerAttributes,
+                C::BadCompleteWorkflowExecutionAttributes,
+                C::BadFailWorkflowExecutionAttributes,
+                C::BadCancelWorkflowExecutionAttributes,
+                C::BadRequestCancelExternalWorkflowExecutionAttributes,
+                C::BadContinueAsNewWorkflowExecutionAttributes,
+                C::StartTimerDuplicateId,
+                C::ResetStickyTasklist,
+                C::WorkflowWorkerUnhandledFailure,
+                C::BadStartChildWorkflowExecutionAttributes,
+                C::ForceCloseDecision,
+                C::FailoverCloseDecision,
+                C::BadSignalWorkflowExecutionAttributes,
+            ]
+        );
+
+        // Domain ordinal 0 (`UnhandledDecision`) must NOT collapse to the wire `Invalid`
+        // sentinel (also 0) — the raw `as i32` cast this replaces did exactly that.
+        assert_eq!(
+            decision_task_failed_cause_to_pb(Some(C::UnhandledDecision)),
+            pb::DecisionTaskFailedCause::UnhandledDecision as i32
+        );
+
+        // Renamed variants land on their wire counterpart by name, not by ordinal.
+        assert_eq!(
+            decision_task_failed_cause_to_pb(Some(C::BadContinueAsNewWorkflowExecutionAttributes)),
+            pb::DecisionTaskFailedCause::BadContinueAsNewAttributes as i32
+        );
+        assert_eq!(
+            decision_task_failed_cause_to_pb(Some(C::ResetStickyTasklist)),
+            pb::DecisionTaskFailedCause::ResetStickyTaskList as i32
+        );
+        assert_eq!(
+            decision_task_failed_cause_to_pb(Some(C::BadStartChildWorkflowExecutionAttributes)),
+            pb::DecisionTaskFailedCause::BadStartChildExecutionAttributes as i32
+        );
+
+        // Domain-only variants have no wire counterpart and encode to the `Invalid` sentinel.
+        assert_eq!(
+            decision_task_failed_cause_to_pb(Some(C::BadSignalExternalWorkflowExecutionAttributes)),
+            pb::DecisionTaskFailedCause::Invalid as i32
+        );
+        assert_eq!(
+            decision_task_failed_cause_to_pb(Some(C::BadRequestCancelWorkflowExecutionAttributes)),
+            pb::DecisionTaskFailedCause::Invalid as i32
+        );
+
+        // Wire-only variants have no domain counterpart and decode to `None`.
+        assert_eq!(
+            decision_task_failed_cause_from_pb(pb::DecisionTaskFailedCause::ResetWorkflow as i32),
+            None
+        );
+        assert_eq!(
+            decision_task_failed_cause_from_pb(pb::DecisionTaskFailedCause::BadBinary as i32),
+            None
         );
     }
 }

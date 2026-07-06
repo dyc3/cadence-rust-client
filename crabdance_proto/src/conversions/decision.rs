@@ -99,12 +99,10 @@ impl From<api::RespondDecisionTaskFailedRequest> for pb::RespondDecisionTaskFail
     fn from(req: api::RespondDecisionTaskFailedRequest) -> Self {
         pb::RespondDecisionTaskFailedRequest {
             task_token: req.task_token,
-            // FIXME(#161): this is the one remaining domain→wire enum cast that is NOT
-            // fixed by-name. Unlike the other #159 enums, `DecisionTaskFailedCause` is
-            // Thrift-shaped in the domain (extra `Invalid`, renamed variants, and variants
-            // with no proto counterpart), so it needs a domain-enum realignment rather
-            // than a mechanical by-name map. Tracked in #161; left as a raw cast until then.
-            cause: req.cause as i32,
+            // Encode by NAME, not by ordinal: the domain `DecisionTaskFailedCause` is
+            // Thrift-shaped (no `Invalid = 0`, renamed variants) so a raw `as i32` cast
+            // would shift/misname the cause on the wire (see #161).
+            cause: decision_task_failed_cause_to_pb(Some(req.cause)),
             details: bytes_to_payload(req.details),
             identity: req.identity,
             binary_checksum: req.binary_checksum,
