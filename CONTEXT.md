@@ -41,6 +41,21 @@ The property that replaying a workflow produces the identical sequence of comman
 A leak is any workflow-side operation whose result or ordering is decided outside
 the dispatcher (e.g. a detached `tokio::spawn`, wall-clock time, `rand`).
 
+**Cancellation Scope**:
+A grouping of workflow operations (activities, timers, child workflows, nested
+scopes) with a shared cancel switch, arranged in a tree rooted at the workflow
+itself. Cancelling a scope cancels exactly the in-flight operations rooted in its
+subtree — server-side, via the proper cancel decisions, not by merely dropping
+futures. A scope is expressed as a child workflow context (the Go `WithCancel`
+model): operations belong to whichever scope's context created them.
+_Avoid_: cancellation token (a flag with no tree), abort (implies non-cooperative).
+
+**Disconnected Scope**:
+A child scope that does not inherit its parent's cancellation — work rooted in it
+survives workflow-level cancel. Exists for cleanup and compensation logic that must
+run *because* everything else is being cancelled (Go's `NewDisconnectedContext`).
+_Avoid_: detached context, orphan scope.
+
 ## Execution Identity
 
 **Workflow ID**:
