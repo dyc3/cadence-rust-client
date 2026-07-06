@@ -198,10 +198,13 @@ async fn trial_expiry_reminder(
     // non-deterministic, which breaks workflow replay. Always use `ctx.sleep`.
     let deadline = ctx.sleep(Duration::from_secs(3));
 
-    // Race the two: whichever completes first wins. `tokio::select!` polls both
-    // branches; because both the timer and the signal are deterministic replay
-    // constructs, this race replays identically.
-    let outcome = tokio::select! {
+    // Race the two: the first ready branch wins. `workflow_select!` (from the
+    // prelude) is `tokio::select!` with fixed top-to-bottom branch priority, so
+    // when both branches are ready in the same scheduler pass the winner is
+    // the same on the original run and on replay. NEVER use bare
+    // `tokio::select!` in workflow code: it polls from a random branch, which
+    // silently breaks replay determinism.
+    let outcome = workflow_select! {
         // Branch A: the user confirmed before the deadline.
         _signal = async { confirmed.recv().await } => {
             ctx.log_info("user_confirmed signal arrived before deadline — skipping reminder");

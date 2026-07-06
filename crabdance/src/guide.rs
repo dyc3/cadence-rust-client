@@ -27,6 +27,7 @@
 //! - [`determinism`] — the replay contract, `side_effect`, `get_version`
 //! - [`signals_and_queries`] — reacting to external events and exposing state
 //! - [`timers`] — durable delays and the timer/signal race
+//! - [`selecting_and_waiting`] — `workflow_select!` and condition-await, done deterministically
 //! - [`testing`] — unit-testing workflow logic without a server
 //! - [`error_handling`] — workflow vs activity errors, retryable vs fatal
 //! - [`no_macros`] — the trait API the macros desugar to
@@ -299,7 +300,8 @@ pub mod workflows {
     //! [`CancelScope`](crate::workflow::CancelScope); operations created from a scope
     //! belong to it, and `scope.cancel()` cancels exactly that subtree (siblings are
     //! untouched). Because dropping a future never talks to the server, a
-    //! `tokio::select!` loser would otherwise leak its live operation — so the
+    //! [`workflow_select!`](crate::workflow::workflow_select) loser would otherwise
+    //! leak its live operation — so the
     //! [`scoped`](crate::workflow::WorkflowContext::scoped) combinator cancels whatever
     //! is left in-flight on every exit path. Use it for cancel-the-losers races and
     //! parallel batches:
@@ -310,7 +312,7 @@ pub mod workflows {
     //! # let opts = ActivityOptions::default();
     //! let winner = ctx
     //!     .scoped(|scope| async move {
-    //!         tokio::select! {
+    //!         workflow_select! {
     //!             r = scope.execute_activity("fast", None, opts.clone()) => r,
     //!             r = scope.execute_activity("slow", None, opts) => r,
     //!         }
@@ -480,6 +482,9 @@ pub mod activities {
     //!     if ctx.is_cancelled() {
     //!         return Err(ActivityError::cancelled());
     //!     }
+    //!     // Bare tokio::select! is fine here: activities run on the real tokio
+    //!     // runtime, not the deterministic dispatcher — the workflow_select!
+    //!     // rule applies to workflow code only.
     //!     tokio::select! {
     //!         _ = ctx.worker_stopping() => {
     //!             // Worker is shutting down: checkpoint and bail so a retry resumes.
@@ -560,6 +565,12 @@ pub mod determinism {
     //! - **Direct I/O**: network, disk, DB. That is exactly what activities are for.
     //! - **Unordered iteration**: iterating a `HashMap` visits keys in a random order
     //!   that can differ between replays. Sort first, or use an ordered collection.
+    //! - **Bare `tokio::select!`**: it picks the branch it starts polling from *at
+    //!   random*, so when two branches are ready at once the original run and a
+    //!   replay can pick different winners — silently. Use
+    //!   [`workflow_select!`](crate::workflow::workflow_select), which fixes branch
+    //!   priority top-to-bottom (see
+    //!   [`selecting_and_waiting`](crate::guide::selecting_and_waiting)).
     //!
     //! A useful test: if you deleted your process's memory and re-ran the function with
     //! only the history to go on, would it make the same decisions? If any line would
@@ -696,7 +707,8 @@ pub mod signals_and_queries {
     //! The most common signal pattern is "wait for approval, but give up after a
     //! deadline". Because both a signal `recv` and a durable
     //! [`ctx.sleep`](crate::workflow::WorkflowContext::sleep) are just futures, you race
-    //! them with `tokio::select!`:
+    //! them with [`workflow_select!`](crate::workflow::workflow_select) (never bare
+    //! `tokio::select!` — see [`selecting_and_waiting`](crate::guide::selecting_and_waiting)):
     //!
     //! ```no_run
     //! # use crabdance::prelude::*;
@@ -704,7 +716,7 @@ pub mod signals_and_queries {
     //! let mut approved = ctx.get_signal_channel("approved");
     //! let deadline = ctx.sleep(Duration::from_secs(24 * 60 * 60)); // 24h
     //!
-    //! tokio::select! {
+    //! workflow_select! {
     //!     sig = approved.recv() => {
     //!         // Approval arrived first.
     //!         let _ = sig;
@@ -719,6 +731,12 @@ pub mod signals_and_queries {
     //! This exact shape drives the payment-confirmation and onboarding-reminder
     //! integration tests. See [`timers`](crate::guide::timers) for more on the durable timer half of the
     //! race, and [`patterns::long_running_timers`](crate::guide::patterns::long_running_timers) for the long-horizon version.
+    //!
+    //! When what you are waiting for is *state* rather than an event — "signals have
+    //! pushed the approval count to two" — skip the channel bookkeeping and park on the
+    //! condition itself with
+    //! [`ctx.await_condition`](crate::workflow::WorkflowContext::await_condition); see
+    //! [`selecting_and_waiting`](crate::guide::selecting_and_waiting).
 }
 
 pub mod timers {
@@ -772,7 +790,8 @@ pub mod timers {
     //! ## Racing a timer against a signal
     //!
     //! Most timers exist to bound a wait for something else. Race a durable
-    //! `ctx.sleep` against a signal `recv` with `tokio::select!` — the timeout idiom
+    //! `ctx.sleep` against a signal `recv` with
+    //! [`workflow_select!`](crate::workflow::workflow_select) — the timeout idiom
     //! from [`signals_and_queries`](crate::guide::signals_and_queries):
     //!
     //! ```no_run
@@ -781,7 +800,7 @@ pub mod timers {
     //! let mut reminder_ack = ctx.get_signal_channel("acknowledged");
     //! let wait = ctx.sleep(Duration::from_secs(3 * 24 * 60 * 60)); // 3 days
     //!
-    //! tokio::select! {
+    //! workflow_select! {
     //!     _ = reminder_ack.recv() => { /* user acknowledged in time */ }
     //!     _ = wait => {
     //!         // 3 days passed: send a follow-up reminder.
@@ -789,6 +808,11 @@ pub mod timers {
     //! }
     //! # Ok(()) }
     //! ```
+    //!
+    //! To bound a wait on workflow *state* instead of a single signal, use
+    //! [`ctx.await_condition_with_timeout`](crate::workflow::WorkflowContext::await_condition_with_timeout),
+    //! which manages the deadline timer for you (and cancels it when the condition
+    //! wins) — see [`selecting_and_waiting`](crate::guide::selecting_and_waiting).
     //!
     //! ## Very long or periodic waits
     //!
@@ -798,6 +822,154 @@ pub mod timers {
     //! fresh run with an empty history (see [`workflows`](crate::guide::workflows) and
     //! [`patterns::long_running_timers`](crate::guide::patterns::long_running_timers)). The runnable example is
     //! `cargo run -p crabdance_examples --bin long_running_timers`.
+}
+
+pub mod selecting_and_waiting {
+    //! # Selecting and waiting on conditions
+    //!
+    //! Two primitives cover "wait for whichever happens first" and "wait until my
+    //! state says so": [`workflow_select!`](crate::workflow::workflow_select) (Go's
+    //! `Selector`) and
+    //! [`ctx.await_condition`](crate::workflow::WorkflowContext::await_condition)
+    //! (Go's `Await`). Both are deterministic-dispatcher-aware; their standard-library
+    //! lookalikes are not.
+    //!
+    //! ## `workflow_select!`: the only select for workflow code
+    //!
+    //! Bare `tokio::select!` picks the branch it starts polling from **at random**.
+    //! When two branches are ready in the same scheduler pass — routine during
+    //! replay, where recorded results resolve many futures at once — the original
+    //! execution and a replay can pick different winners, silently corrupting the
+    //! run. `workflow_select!` is `tokio::select!` with `biased;` forced: branch
+    //! priority is fixed top-to-bottom, so the winner is a pure function of workflow
+    //! state. The syntax is otherwise exactly tokio's (patterns, `if` guards,
+    //! `else`); writing `biased;` yourself is a compile error.
+    //!
+    //! ```no_run
+    //! # use crabdance::prelude::*;
+    //! # async fn demo(ctx: WorkflowContext) -> Result<(), WorkflowError> {
+    //! # let opts = ActivityOptions::default();
+    //! let mut approved = ctx.get_signal_channel("approved");
+    //! let charge = ctx.execute_activity("charge_card", None, opts);
+    //! let deadline = ctx.sleep(Duration::from_secs(3600));
+    //!
+    //! workflow_select! {
+    //!     _ = approved.recv() => { /* signal first */ }
+    //!     r = charge => { let _ = r?; /* activity first */ }
+    //!     _ = deadline => { /* timed out */ }
+    //! }
+    //! # Ok(()) }
+    //! ```
+    //!
+    //! A trailing `default => expr` arm makes the select non-blocking (Go's
+    //! `Selector.AddDefault`): it is taken exactly when no earlier branch is ready at
+    //! the first poll. It must be the last arm and cannot be combined with `else`.
+    //! One quirk to know, same as Go: a *fresh* activity future submits its schedule
+    //! decision on its first poll, so a default-armed select over it both schedules
+    //! the activity and takes the default branch.
+    //!
+    //! ```no_run
+    //! # use crabdance::prelude::*;
+    //! # async fn demo(ctx: WorkflowContext) -> Result<(), WorkflowError> {
+    //! let mut orders = ctx.get_signal_channel("orders");
+    //! workflow_select! {
+    //!     Some(order) = orders.recv() => { let _ = order; /* drain one */ }
+    //!     default => { /* nothing queued right now */ }
+    //! }
+    //! # Ok(()) }
+    //! ```
+    //!
+    //! **Losers are not cancelled by losing.** Dropping a future never talks to the
+    //! server, so a losing branch's operation keeps running server-side. Races that
+    //! must reclaim their losers wrap the select in
+    //! [`ctx.scoped(...)`](crate::workflow::WorkflowContext::scoped) — see
+    //! [`workflows`](crate::guide::workflows) — which cancels leftovers on every exit
+    //! path.
+    //!
+    //! ## `await_condition`: park until your state says go
+    //!
+    //! When the thing you are waiting for is a *predicate over workflow state* —
+    //! "two approvals arrived", "the batch is full" — racing channels by hand adds
+    //! bookkeeping for nothing. Park on the condition itself:
+    //!
+    //! ```no_run
+    //! # use crabdance::prelude::*;
+    //! # use std::sync::{Arc, Mutex};
+    //! # async fn demo(ctx: WorkflowContext) -> Result<(), WorkflowError> {
+    //! let approvals = Arc::new(Mutex::new(0u32));
+    //!
+    //! // A signal-handler task mutates the shared state...
+    //! let mut approve = ctx.get_signal_channel("approve");
+    //! let count = approvals.clone();
+    //! ctx.spawn(async move {
+    //!     while approve.recv().await.is_some() {
+    //!         *count.lock().unwrap() += 1;
+    //!     }
+    //! });
+    //!
+    //! // ...and the main path parks until the predicate holds. Note the double
+    //! // await: the method builds the future, `.await` drives it.
+    //! let needed = approvals.clone();
+    //! ctx.await_condition(move || *needed.lock().unwrap() >= 2).await?;
+    //! # Ok(()) }
+    //! ```
+    //!
+    //! There is nothing to wake or notify: the dispatcher re-evaluates parked
+    //! predicates whenever the workflow would otherwise be fully blocked. Do **not**
+    //! hand-roll this with a `poll_fn` returning `Pending` — under the deterministic
+    //! dispatcher nothing would ever re-poll it, and the workflow stalls forever.
+    //!
+    //! The future resolves `Err(cancelled)` if the calling context's cancellation
+    //! scope is cancelled, so a cancelled workflow is never wedged behind a predicate
+    //! that can no longer become true — handle it like any other cancelled error (see
+    //! [`workflows`](crate::guide::workflows)).
+    //!
+    //! **Predicates must be pure and deterministic.** They may be re-evaluated at any
+    //! dispatcher-chosen point, any number of times, live and during replay: no
+    //! side effects, no wall clock, no RNG, no I/O — read workflow-local state only.
+    //!
+    //! To bound the wait, use
+    //! [`ctx.await_condition_with_timeout`](crate::workflow::WorkflowContext::await_condition_with_timeout):
+    //! `Ok(true)` means the condition was met, `Ok(false)` means the timeout elapsed,
+    //! `Err` means the scope was cancelled. It is backed by a real durable timer that
+    //! is cancelled automatically when the condition wins.
+    //!
+    //! ```no_run
+    //! # use crabdance::prelude::*;
+    //! # use std::sync::{Arc, Mutex};
+    //! # async fn demo(ctx: WorkflowContext) -> Result<(), WorkflowError> {
+    //! # let approvals = Arc::new(Mutex::new(0u32));
+    //! # let needed = approvals.clone();
+    //! let approved = ctx
+    //!     .await_condition_with_timeout(Duration::from_secs(24 * 3600), move || {
+    //!         *needed.lock().unwrap() >= 2
+    //!     })
+    //!     .await?;
+    //! if !approved {
+    //!     // 24h elapsed with fewer than two approvals: take the timeout path.
+    //! }
+    //! # Ok(()) }
+    //! ```
+    //!
+    //! ## Enforcing the select rule mechanically
+    //!
+    //! Add this to a `clippy.toml` next to your workflow crate's `Cargo.toml`:
+    //!
+    //! ```toml
+    //! disallowed-methods = [
+    //!     { path = "tokio::macros::support::thread_rng_n", reason = "this is an unbiased (randomized) tokio::select!, which silently breaks workflow replay determinism; use crabdance_workflow::workflow_select! in workflow code" },
+    //! ]
+    //! ```
+    //!
+    //! `thread_rng_n` is the RNG hook that only an *unbiased* `tokio::select!`
+    //! expands, so the lint flags exactly the dangerous selects while
+    //! `workflow_select!` (always biased) stays clean. Two caveats: the path is a
+    //! tokio implementation detail, so re-check the lint still fires after major
+    //! tokio upgrades; and clippy honors only crate-level
+    //! `#![allow(clippy::disallowed_methods)]` around macro expansions, which is how
+    //! a mixed crate with legitimate randomized selects (activities, plain servers)
+    //! opts out. (Disallowing the `tokio::select` *macro* instead would also flag
+    //! every `workflow_select!` call site — clippy pierces macro expansions.)
 }
 
 pub mod testing {
@@ -1136,7 +1308,7 @@ pub mod patterns {
         //!     ..Default::default()
         //! };
         //!
-        //! tokio::select! {
+        //! workflow_select! {
         //!     _ = done.recv() => { /* user finished; no reminder needed */ }
         //!     _ = ctx.sleep(Duration::from_secs(3 * 24 * 60 * 60)) => {
         //!         // 3 days elapsed with no completion: nudge them.

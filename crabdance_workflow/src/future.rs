@@ -372,3 +372,41 @@ impl ActivityError<BoxError> {
         matches!(self, Self::Retryable(_) | Self::RetryableWithDelay(_, _))
     }
 }
+
+/// A future that returns `Pending` exactly once, waking itself immediately, so
+/// the enclosing task is re-polled on the dispatcher's next pass.
+///
+/// Replay paths use this to avoid resolving a recorded outcome on the same poll
+/// that submitted the operation (claimed its decision): in the original
+/// execution no outcome can precede its own schedule decision, so sibling
+/// branches racing in the same pass — `workflow_select!` arms — were polled,
+/// and submitted their schedule decisions, before any result resolved the
+/// race. Yielding once between claim and consume reproduces that interleaving
+/// on a from-scratch re-execution (issue #65); without it, the first-listed
+/// branch would resolve on its first poll and its rivals would never submit,
+/// leaving their recorded decisions unclaimed.
+pub fn yield_once() -> YieldOnce {
+    YieldOnce { yielded: false }
+}
+
+/// Future returned by [`yield_once`].
+pub struct YieldOnce {
+    yielded: bool,
+}
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if self.yielded {
+            std::task::Poll::Ready(())
+        } else {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}

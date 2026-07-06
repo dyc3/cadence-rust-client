@@ -1597,17 +1597,16 @@ mod tests {
         ));
     }
 
-    /// Parks an activity future in a biased `tokio::select!` against a signal,
-    /// then schedules a follow-up activity. The "parked" activity never resolves,
+    /// Parks an activity future in a `workflow_select!` against a signal, then
+    /// schedules a follow-up activity. The "parked" activity never resolves,
     /// so the signal always wins the race; whether the parked branch is ever
     /// *polled* depends on when the signal arrives.
     async fn select_race_workflow(ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
         let mut signal = ctx.get_signal_channel("go");
         let parked = ctx.execute_activity("parked", None, Default::default());
-        tokio::select! {
-            // Biased so poll order is deterministic: with the signal already
+        crate::workflow_select! {
+            // Branch priority is fixed top-to-bottom: with the signal already
             // queued, the parked branch is never polled.
-            biased;
             _ = signal.recv() => {}
             _ = parked => {}
         }
