@@ -9,6 +9,8 @@ pub enum WorkflowCommand {
     ScheduleLocalActivity(ScheduleLocalActivityCommand),
     StartChildWorkflow(StartChildWorkflowCommand),
     RequestCancelActivity(RequestCancelActivityCommand),
+    RequestCancelLocalActivity(RequestCancelLocalActivityCommand),
+    RequestCancelChildWorkflow(RequestCancelChildWorkflowCommand),
     StartTimer(StartTimerCommand),
     CancelTimer(CancelTimerCommand),
     CompleteWorkflow(CompleteWorkflowCommand),
@@ -59,6 +61,30 @@ pub struct CancelTimerCommand {
 #[derive(Debug)]
 pub struct RequestCancelActivityCommand {
     pub activity_id: String,
+}
+
+/// Request cancellation of an in-flight local activity started by this workflow
+/// (Go's `RequestCancelLocalActivity` in `internal/workflow.go`, which calls
+/// `task.cancel()` on the pending local-activity task). Unlike the other cancel
+/// commands this is **worker-local**: it is not a wire decision and drives no
+/// decision state machine. The worker cancels the running attempt (or, if the
+/// activity had not yet reached the executor, drops the pending submission) and
+/// completes it with a `CanceledError` **through the normal completion path**, so
+/// the result is recorded in the local-activity marker and replay stays
+/// deterministic — the workflow future never resolves eagerly from the cancel.
+#[derive(Debug)]
+pub struct RequestCancelLocalActivityCommand {
+    pub activity_id: String,
+}
+
+/// Request cancellation of a child workflow started by this workflow (Go's
+/// `RequestCancelChildWorkflow`): routed through the child-workflow decision
+/// state machine, emitting a child-only `RequestCancelExternalWorkflowExecution`
+/// decision once the child has started (with Go's v0.18.4 pre-start race
+/// semantics before that).
+#[derive(Debug)]
+pub struct RequestCancelChildWorkflowCommand {
+    pub workflow_id: String,
 }
 
 #[derive(Debug)]

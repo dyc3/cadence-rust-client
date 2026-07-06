@@ -1,7 +1,9 @@
 use crate::executor::cache::{CachedWorkflow, WorkflowCache, WorkflowExecutionKey};
 use crate::executor::live_local_activities::LiveLocalActivities;
 use crate::executor::replay::ReplayEngine;
-use crate::local_activity_queue::{LocalActivityQueue, LocalActivityResult};
+use crate::local_activity_queue::{
+    LocalActivityCancellation, LocalActivityQueue, LocalActivityResult,
+};
 use crate::registry::Registry;
 use crate::replay_verifier::{extra_decision_error, mismatch_error, missing_decision_error};
 use crate::{NonDeterministicWorkflowPolicy, WorkerOptions};
@@ -38,7 +40,7 @@ use crabdance_workflow::state_machine::{
     RequestCancelExternalWorkflowDecisionStateMachine, SignalExternalWorkflowDecisionStateMachine,
     StateMachineDecisionType, TimerDecisionStateMachine,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -189,6 +191,17 @@ type LocalActivityWakers = Arc<
     Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Vec<u8>, DefaultWorkflowError>>>>,
 >;
 
+/// Activity ids whose cancellation was requested this decision task (via
+/// `RequestCancelLocalActivity`). A pending submission carrying one of these is
+/// completed as cancelled through the marker path instead of being dispatched.
+type LocalActivityCancelRequests = Arc<Mutex<HashSet<String>>>;
+
+/// Cancellation latches for local activities already dispatched to the executor
+/// this decision task, keyed by activity id, so a `RequestCancelLocalActivity`
+/// arriving after dispatch can interrupt the running attempt (Go's
+/// `task.cancel()`).
+type LocalActivityCancelTokens = Arc<Mutex<HashMap<String, LocalActivityCancellation>>>;
+
 struct ReplayCommandSink {
     engine: Arc<Mutex<ReplayEngine>>,
     default_task_list: String,
@@ -199,6 +212,14 @@ struct ReplayCommandSink {
     pending_local_activity_submissions: Arc<Mutex<Vec<PendingLocalActivitySubmission>>>,
     // Map of activity_id to waker for unblocking workflow when local activity completes
     local_activity_wakers: LocalActivityWakers,
+    // Activity ids whose cancellation the workflow requested this task, and the
+    // per-attempt cancellation latches for already-dispatched local activities.
+    // Shared with the decision loop so a `RequestCancelLocalActivity` (submitted
+    // synchronously when the workflow's scope is cancelled) can either mark a
+    // still-pending submission for cancelled completion or interrupt a running
+    // attempt.
+    local_activity_cancel_requests: LocalActivityCancelRequests,
+    local_activity_cancel_tokens: LocalActivityCancelTokens,
     // Deterministic per-decision-task counter for generating stable marker IDs. Using
     // wall-clock time here would produce a different ID on replay than on the original
     // execution, corrupting replay matching.
@@ -470,6 +491,8 @@ impl CommandSink for ReplayCommandSink {
         let default_task_list = self.default_task_list.clone();
         let pending_local_activity_submissions = self.pending_local_activity_submissions.clone();
         let local_activity_wakers = self.local_activity_wakers.clone();
+        let local_activity_cancel_requests = self.local_activity_cancel_requests.clone();
+        let local_activity_cancel_tokens = self.local_activity_cancel_tokens.clone();
         let marker_sequence = self.marker_sequence.clone();
         // Snapshot the current run's memo / search attributes so continue-as-new can
         // inherit them when its options omit them (Go parity).
@@ -681,10 +704,27 @@ impl CommandSink for ReplayCommandSink {
                     };
 
                     if !added {
-                        // Decision already exists (pre-created during replay)
-                        // Timer is in progress, block until fired
+                        // Decision already exists (pre-created during replay). Block,
+                        // but re-check the recorded result on every poll rather than
+                        // parking forever: a timer result held back behind the cancel
+                        // gate (e.g. a disconnected-scope timer that fired after the
+                        // cancel event) is `None` until the cancellation is delivered,
+                        // and must resolve once delivery + rearm re-drive this poll.
+                        // With no recorded result the timer stays pending as before.
                         debug!(timer_id = %cmd.timer_id, "timer already scheduled, blocking until fired");
-                        return std::future::pending().await;
+                        let engine = engine.clone();
+                        let timer_id = cmd.timer_id.clone();
+                        return futures::future::poll_fn(move |_cx| {
+                            let engine_lock = engine.lock().unwrap();
+                            match engine_lock.consume_timer_result(&timer_id) {
+                                Some(Ok(_)) => std::task::Poll::Ready(Ok(Vec::new())),
+                                Some(Err(_)) => {
+                                    std::task::Poll::Ready(Err(WorkflowError::cancelled()))
+                                }
+                                None => std::task::Poll::Pending,
+                            }
+                        })
+                        .await;
                     }
                 }
                 WorkflowCommand::CancelTimer(cmd) => {
@@ -705,6 +745,22 @@ impl CommandSink for ReplayCommandSink {
                     // never re-emitted.
                     let mut engine_lock = engine.lock().unwrap();
                     let id = DecisionId::new(StateMachineDecisionType::Activity, cmd.activity_id);
+                    if let Some(decision) = engine_lock.decisions_helper.get_decision(&id) {
+                        decision.cancel();
+                    }
+                    return Ok(Vec::new());
+                }
+                WorkflowCommand::RequestCancelChildWorkflow(cmd) => {
+                    // Mirror the RequestCancelActivity arm: drive the child-workflow
+                    // decision state machine's cancel transition. From `Started` this
+                    // reaches `CanceledAfterStarted`, whose `get_decision` emits a
+                    // child-only `RequestCancelExternalWorkflowExecution`. A machine
+                    // already terminal from replay (its `ChildWorkflowExecutionCanceled`
+                    // is in history) is a no-op, so a cancel already recorded is never
+                    // re-emitted.
+                    let mut engine_lock = engine.lock().unwrap();
+                    let id =
+                        DecisionId::new(StateMachineDecisionType::ChildWorkflow, cmd.workflow_id);
                     if let Some(decision) = engine_lock.decisions_helper.get_decision(&id) {
                         decision.cancel();
                     }
@@ -770,10 +826,31 @@ impl CommandSink for ReplayCommandSink {
                     };
 
                     if !added {
-                        // Decision already exists (pre-created during replay)
-                        // Child workflow is in progress, block until completed
+                        // Decision already exists (pre-created during replay). Block,
+                        // but re-check the recorded result on every poll rather than
+                        // parking forever (see the timer/activity arms): a child result
+                        // held back behind the cancel gate is `None` until the
+                        // cancellation is delivered and must resolve after delivery +
+                        // rearm. With no recorded result the child stays pending.
                         debug!(workflow_id = %cmd.workflow_id, "child workflow already initiated, blocking until completion");
-                        return std::future::pending().await;
+                        let engine = engine.clone();
+                        let workflow_id = cmd.workflow_id.clone();
+                        return futures::future::poll_fn(move |_cx| {
+                            let engine_lock = engine.lock().unwrap();
+                            match engine_lock.consume_child_workflow_result(&workflow_id) {
+                                Some(Ok(data)) => std::task::Poll::Ready(Ok(data)),
+                                Some(Err(crate::registry::ActivityError::Cancelled {
+                                    details,
+                                })) => std::task::Poll::Ready(Err(WorkflowError::Cancelled {
+                                    details,
+                                })),
+                                Some(Err(e)) => std::task::Poll::Ready(Err(
+                                    WorkflowError::child_workflow_failed(e.to_string()),
+                                )),
+                                None => std::task::Poll::Pending,
+                            }
+                        })
+                        .await;
                     }
                 }
                 WorkflowCommand::ContinueAsNewWorkflow(cmd) => {
@@ -981,6 +1058,36 @@ impl CommandSink for ReplayCommandSink {
                             }))
                         }
                     }
+                }
+                WorkflowCommand::RequestCancelLocalActivity(cmd) => {
+                    // Worker-local cancel of a local activity (Go's
+                    // `RequestCancelLocalActivity` → `task.cancel()`). This is
+                    // submitted synchronously via `submit_now` when the owning
+                    // scope is cancelled, so it must complete on its first poll: it
+                    // does only synchronous work below and returns `Ok`.
+                    debug!(activity_id = %cmd.activity_id, "requesting local activity cancellation");
+                    // Record the request so a still-pending submission (not yet
+                    // handed to the executor) is completed as cancelled through the
+                    // marker path when the decision loop drains it.
+                    local_activity_cancel_requests
+                        .lock()
+                        .unwrap()
+                        .insert(cmd.activity_id.clone());
+                    // If the activity is already running, interrupt the attempt;
+                    // its cancelled result then flows back through the normal
+                    // oneshot → marker path. A sibling local activity cancelled by
+                    // a scope cancel that fires between two completions hits this
+                    // branch. (A cancel racing a cross-heartbeat carry-over instead
+                    // falls to the pending path above, recording a cancelled marker
+                    // and abandoning the prior task's running attempt.)
+                    if let Some(token) = local_activity_cancel_tokens
+                        .lock()
+                        .unwrap()
+                        .get(&cmd.activity_id)
+                    {
+                        token.cancel();
+                    }
+                    return Ok(Vec::new());
                 }
                 WorkflowCommand::RecordMarker(cmd) => {
                     debug!(marker_name = %cmd.marker_name, "recording marker");
@@ -1473,6 +1580,15 @@ impl WorkflowExecutor {
         if let Some(tx) = waker {
             let result_to_send = match result {
                 Ok(bytes) => Ok(bytes),
+                // A cancelled local activity resolves the workflow future to
+                // `WorkflowError::Cancelled` (not a generic `ActivityFailed`): only
+                // that satisfies `is_cancelled()`, so the workflow's `?` closes the
+                // execution with `CancelWorkflowExecution`. This mirrors the replay
+                // path (`marker_data_to_result` maps a `CanceledError` marker the
+                // same way), keeping live and replay identical.
+                Err(crate::registry::ActivityError::Cancelled { details }) => {
+                    Err(WorkflowError::cancelled_with_details(details))
+                }
                 Err(err) => Err(WorkflowError::ActivityFailed(
                     activity_error_to_failure_info(&err),
                 )),
@@ -1947,6 +2063,10 @@ impl WorkflowExecutor {
         // keeps replay and live execution identical.
         let pending_local_activity_submissions = Arc::new(Mutex::new(Vec::new()));
         let local_activity_wakers = Arc::new(Mutex::new(HashMap::new()));
+        let local_activity_cancel_requests: LocalActivityCancelRequests =
+            Arc::new(Mutex::new(HashSet::new()));
+        let local_activity_cancel_tokens: LocalActivityCancelTokens =
+            Arc::new(Mutex::new(HashMap::new()));
         let propagation_seed = if let Some((_, _, cached_seed)) = cached_state.as_ref() {
             cached_seed.clone()
         } else {
@@ -1963,6 +2083,8 @@ impl WorkflowExecutor {
             workflow_info: workflow_info.clone(),
             pending_local_activity_submissions: pending_local_activity_submissions.clone(),
             local_activity_wakers: local_activity_wakers.clone(),
+            local_activity_cancel_requests: local_activity_cancel_requests.clone(),
+            local_activity_cancel_tokens: local_activity_cancel_tokens.clone(),
             marker_sequence: Arc::new(AtomicU64::new(0)),
             propagation: propagation.clone(),
             propagators: self.options.context_propagators.clone(),
@@ -2089,6 +2211,12 @@ impl WorkflowExecutor {
             self.live_local_activities.take(&key);
         let mut force_create_new_decision_task = false;
 
+        // The workflow-cancel gate shared with the root scope. When a
+        // `WorkflowExecutionCancelRequested` was folded from history, the
+        // cancellation is delivered at the quiesce point below (once nothing
+        // recorded is left to consume), reproducing its history-ordered position.
+        let cancel_gate = { engine_arc.lock().unwrap().cancel_gate() };
+
         // Main execution loop - drive the workflow, run its local activities, and
         // heartbeat the decision task when they outlive its deadline.
         loop {
@@ -2125,6 +2253,20 @@ impl WorkflowExecutor {
                             Ok(output) => {
                                 info!("workflow completed successfully");
                                 engine.decisions_helper.complete_workflow_execution(output);
+                            }
+                            // A terminal error whose type `is_cancelled()` closes the
+                            // workflow with `CancelWorkflowExecution` (Go's close-decision
+                            // selection in `completeWorkflow`), not `FailWorkflowExecution`.
+                            // This is the history-ordered outcome of a cancelled root scope
+                            // (delivered `WorkflowExecutionCancelRequested`) or a workflow
+                            // that returns a cancelled error itself. No panic metric.
+                            Err(e) if e.is_cancelled() => {
+                                info!("workflow cancelled");
+                                let details = match e {
+                                    WorkflowError::Cancelled { details } => details,
+                                    _ => None,
+                                };
+                                engine.decisions_helper.cancel_workflow_execution(details);
                             }
                             Err(e) => {
                                 error!(error = %e, "workflow failed");
@@ -2172,6 +2314,30 @@ impl WorkflowExecutor {
                 break; // Exit loop - workflow is done
             }
 
+            if cancel_gate.pending_delivery() {
+                // Deliver the workflow-level cancellation at the quiesce point: cancels
+                // the root scope (emitting cancel decisions for in-flight operations in
+                // creation order), releases results held back behind the cancel event,
+                // and wakes parked waiters. Re-arm every task so pull-gated futures
+                // (disconnected scopes, gated recorded results) are re-polled.
+                //
+                // `deliver_cancellation` submits commands through the sink, which locks
+                // the engine — no engine lock is held here. `pending_delivery()` goes
+                // false after delivery, so this fires at most once per task.
+                context.deliver_cancellation();
+                // The quiesce point is the live segment: all recorded history for this
+                // task has been consumed (nothing progressed above), so any operation
+                // scheduled as a consequence of the delivered cancellation — e.g.
+                // compensation in a disconnected scope — is genuinely new work, not
+                // replay. Flip the clock to live so those decisions are not mis-flagged
+                // as replay divergences ("extra replay decision"). During a full-history
+                // replay the clock is already live here (the recorded terminal events
+                // advanced it), so this is a no-op in that path.
+                engine_arc.lock().unwrap().clock().set_replay(false);
+                dispatcher.lock().unwrap().rearm_all();
+                continue;
+            }
+
             debug!("all tasks blocked");
 
             // Submit any newly-scheduled local activities. A still-running activity
@@ -2187,12 +2353,51 @@ impl WorkflowExecutor {
                 let activity_id = submission.activity_id.clone();
                 let activity_type = submission.activity_type.clone();
 
+                // Cancel-before-dispatch: the owning scope was cancelled before
+                // this local activity reached the executor (the common case, since
+                // workflow-level cancellation is delivered at the quiesce point
+                // just above, before this drain). Complete it as cancelled through
+                // the normal completion path — Go records a `CanceledError` marker
+                // for the cancelled attempt — rather than running it. A carried
+                // (cross-heartbeat) still-running attempt takes this path too: its
+                // cancelled marker is recorded now and the prior task's running
+                // attempt is left to wind down when its (dropped) receiver closes.
+                if local_activity_cancel_requests
+                    .lock()
+                    .unwrap()
+                    .contains(&activity_id)
+                {
+                    debug!(activity_id = %activity_id, "local activity cancelled before dispatch; recording cancelled result");
+                    let (result_tx, result_rx) = oneshot::channel();
+                    // Route through the same oneshot the executor would use, so the
+                    // marker recording + workflow wake happens uniformly below.
+                    let _ = result_tx.send(LocalActivityResult {
+                        result: Err(crate::registry::ActivityError::cancelled()),
+                        attempt: 0,
+                        backoff: None,
+                    });
+                    // Drop any carried receiver so the abandoned attempt's later
+                    // result is discarded (the cancelled marker is authoritative).
+                    carried.remove(&activity_id);
+                    outstanding.insert(activity_id, (activity_type, result_rx));
+                    continue;
+                }
+
                 let result_rx = if let Some(rx) = carried.remove(&activity_id) {
                     debug!(activity_id = %activity_id, "re-attaching local activity carried across heartbeat");
                     rx
                 } else {
                     debug!(activity_id = %activity_id, "submitting local activity");
                     let (result_tx, result_rx) = oneshot::channel();
+                    // Register a cancellation latch reachable from the sink so a
+                    // `RequestCancelLocalActivity` that arrives after dispatch (e.g.
+                    // a scope cancel between two sibling completions) can interrupt
+                    // this running attempt.
+                    let cancel = LocalActivityCancellation::new();
+                    local_activity_cancel_tokens
+                        .lock()
+                        .unwrap()
+                        .insert(activity_id.clone(), cancel.clone());
                     let task = LocalActivityTask {
                         activity_id: activity_id.clone(),
                         activity_type: activity_type.clone(),
@@ -2202,10 +2407,15 @@ impl WorkflowExecutor {
                         header: submission.header,
                         attempt: 0,
                         scheduled_time: std::time::SystemTime::now(),
+                        cancel,
                         result_sender: result_tx,
                     };
                     if self.local_activity_queue.send(task).is_err() {
                         error!(activity_id = %activity_id, "failed to submit local activity task");
+                        local_activity_cancel_tokens
+                            .lock()
+                            .unwrap()
+                            .remove(&activity_id);
                         continue;
                     }
                     result_rx
@@ -2249,6 +2459,13 @@ impl WorkflowExecutor {
                     let (activity_type, _rx) = outstanding
                         .remove(&activity_id)
                         .expect("completed local activity must be tracked as outstanding");
+                    // This attempt is finished (possibly with a cancelled result);
+                    // drop its cancellation latch so a late cancel request is a
+                    // harmless no-op.
+                    local_activity_cancel_tokens
+                        .lock()
+                        .unwrap()
+                        .remove(&activity_id);
                     // Record the marker (in program order — this activity's marker
                     // is appended now) and wake the workflow coroutine.
                     self.record_local_activity_result(
@@ -4623,9 +4840,21 @@ mod tests {
                 let timer = ctx.new_timer(Duration::from_secs(30));
                 let handle = timer.cancel_handle();
                 let mut signal = ctx.get_signal_channel("cancel");
-                let _ = signal.recv().await;
-                handle.cancel();
-                let cancelled = timer.await.is_err();
+                // ADR 0004: op command submission is lazy — a timer that is never
+                // polled emits no StartTimer decision. Race the timer against the
+                // cancel signal (biased: timer polled first) so it is genuinely in
+                // flight (StartTimer submitted) when the signal fires cancel().
+                // On a full replay whose TimerCanceled is already in history, the
+                // timer's first poll resolves cancelled from the recorded result and
+                // the signal branch is never reached, so no cancel is re-emitted.
+                let cancelled = tokio::select! {
+                    biased;
+                    r = timer => r.is_err(),
+                    _ = signal.recv() => {
+                        handle.cancel();
+                        true
+                    }
+                };
                 Ok(vec![cancelled as u8])
             })
         }
@@ -4806,9 +5035,21 @@ mod tests {
                 );
                 let handle = activity.cancel_handle();
                 let mut signal = ctx.get_signal_channel("cancel");
-                let _ = signal.recv().await;
-                handle.cancel();
-                let cancelled = matches!(activity.await, Err(ref e) if e.is_cancelled());
+                // ADR 0004: op command submission is lazy — an activity that is
+                // never polled emits no ScheduleActivityTask decision. Race the
+                // activity against the cancel signal (biased: activity polled first)
+                // so it is genuinely in flight when the signal fires cancel(). On a
+                // full replay whose ActivityTaskCanceled is already in history, the
+                // activity's first poll resolves cancelled from the recorded result
+                // and the signal branch is never reached, so no cancel is re-emitted.
+                let cancelled = tokio::select! {
+                    biased;
+                    r = activity => matches!(r, Err(ref e) if e.is_cancelled()),
+                    _ = signal.recv() => {
+                        handle.cancel();
+                        true
+                    }
+                };
                 Ok(vec![cancelled as u8])
             })
         }
@@ -5034,6 +5275,762 @@ mod tests {
             complete_result(&decisions),
             Some(vec![1]),
             "the replayed activity future must still resolve as cancelled: {decisions:?}"
+        );
+    }
+
+    fn cancel_requested(event_id: i64, ts: i64) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::WorkflowExecutionCancelRequested,
+            attributes: None,
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    /// Whether a `CancelWorkflowExecution` close decision is present (ADR 0004:
+    /// a root result whose error `is_cancelled()` closes with this, not
+    /// `FailWorkflowExecution`).
+    fn has_cancel_workflow(decisions: &[Decision]) -> bool {
+        decisions.iter().any(|d| {
+            matches!(
+                &d.attributes,
+                Some(
+                    crabdance_proto::shared::DecisionAttributes::CancelWorkflowExecutionDecisionAttributes(_)
+                )
+            )
+        })
+    }
+
+    /// Awaits a plain (non-cancellable) activity and propagates its outcome with
+    /// `?`. When the workflow is cancelled while the activity is in flight, the
+    /// root scope cancels the activity; its future resolves cancelled and the `?`
+    /// propagates the cancelled error, so the workflow closes as cancelled.
+    #[derive(Clone)]
+    struct AwaitActivityWorkflow;
+
+    impl Workflow for AwaitActivityWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let out = ctx
+                    .execute_activity(
+                        "slow_activity",
+                        None,
+                        crabdance_core::ActivityOptions::default(),
+                    )
+                    .await?;
+                Ok(out)
+            })
+        }
+    }
+
+    /// ADR 0004: `WorkflowExecutionCancelRequested` cancels the root scope at its
+    /// history-ordered position. An in-flight activity receives a
+    /// `RequestCancelActivityTask`, and because the workflow propagates the
+    /// resulting cancelled error, the run closes with `CancelWorkflowExecution`
+    /// (not `FailWorkflowExecution`).
+    #[tokio::test]
+    async fn test_workflow_cancel_cancels_inflight_activity_and_closes_cancelled() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("AwaitActivity", Box::new(AwaitActivityWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Task 1 scheduled the activity (id "0") and it started; the workflow was
+        // then cancelled (evt7). Task 2 delivers the cancellation.
+        let events = vec![
+            history_started("AwaitActivity", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            cancel_requested(7, t2),
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("wf-cancel-act", "r1", "AwaitActivity", events, 3, 9);
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            has_request_cancel_activity(&decisions, "0"),
+            "the in-flight activity must receive a RequestCancelActivityTask: {decisions:?}"
+        );
+        assert!(
+            has_cancel_workflow(&decisions),
+            "a cancelled root must close with CancelWorkflowExecution: {decisions:?}"
+        );
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "a cancelled root must not close with FailWorkflowExecution: {decisions:?}"
+        );
+    }
+
+    /// Awaits a plain activity but swallows the outcome and returns `Ok`. A
+    /// workflow that ignores the cancellation completes normally (ADR 0004: the
+    /// close decision follows the *error type* — `Ok` completes even after a
+    /// cancel request).
+    #[derive(Clone)]
+    struct SwallowCancelWorkflow;
+
+    impl Workflow for SwallowCancelWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let _ = ctx
+                    .execute_activity(
+                        "slow_activity",
+                        None,
+                        crabdance_core::ActivityOptions::default(),
+                    )
+                    .await;
+                Ok(vec![42])
+            })
+        }
+    }
+
+    /// ADR 0004: a workflow that returns `Ok` after the cancel event completes
+    /// normally (`CompleteWorkflowExecution`), never `CancelWorkflowExecution`.
+    #[tokio::test]
+    async fn test_workflow_swallows_cancel_completes_normally() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("SwallowCancel", Box::new(SwallowCancelWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        let events = vec![
+            history_started("SwallowCancel", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            cancel_requested(7, t2),
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("wf-swallow-cancel", "r1", "SwallowCancel", events, 3, 9);
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert_eq!(
+            complete_result(&decisions),
+            Some(vec![42]),
+            "a swallowed cancellation completes normally: {decisions:?}"
+        );
+        assert!(
+            !has_cancel_workflow(&decisions),
+            "returning Ok must not emit CancelWorkflowExecution: {decisions:?}"
+        );
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "returning Ok must not emit FailWorkflowExecution: {decisions:?}"
+        );
+    }
+
+    /// Awaits `ctx.cancelled()` and then returns an explicit cancelled error.
+    #[derive(Clone)]
+    struct AwaitCancelledWorkflow;
+
+    impl Workflow for AwaitCancelledWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                ctx.cancelled().await;
+                Err(crate::registry::WorkflowError::cancelled())
+            })
+        }
+    }
+
+    /// ADR 0004: a workflow that observes cancellation via `ctx.cancelled()` and
+    /// returns a cancelled error closes with `CancelWorkflowExecution` and no
+    /// fail decision.
+    #[tokio::test]
+    async fn test_workflow_awaits_cancelled_then_closes_cancelled() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("AwaitCancelled", Box::new(AwaitCancelledWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        let events = vec![
+            history_started("AwaitCancelled", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            cancel_requested(5, t2),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("wf-await-cancelled", "r1", "AwaitCancelled", events, 3, 7);
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            has_cancel_workflow(&decisions),
+            "observing cancellation and returning a cancelled error must close with CancelWorkflowExecution: {decisions:?}"
+        );
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "a cancelled close must not emit FailWorkflowExecution: {decisions:?}"
+        );
+    }
+
+    /// Awaits a registered local activity and propagates its outcome with `?`.
+    /// When the workflow is cancelled while the local activity is in flight, the
+    /// root scope requests its cancellation; it resolves cancelled and the `?`
+    /// propagates, so the workflow closes as cancelled.
+    #[derive(Clone)]
+    struct AwaitLocalActivityWorkflow;
+
+    impl Workflow for AwaitLocalActivityWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let out = ctx
+                    .execute_local_activity(
+                        "slow_la",
+                        None,
+                        crabdance_workflow::LocalActivityOptions {
+                            schedule_to_close_timeout: Duration::from_secs(60),
+                            retry_policy: None,
+                        },
+                    )
+                    .await?;
+                Ok(out)
+            })
+        }
+    }
+
+    /// A cancelled local activity's `CanceledError` marker as it appears in
+    /// recorded history (Go's `localActivityMarkerData` with `errReasonCanceled`),
+    /// encoded through the default converter the executor replays with.
+    fn local_activity_cancelled_marker(event_id: i64, activity_id: &str, ts: i64) -> HistoryEvent {
+        use crabdance_workflow::local_activity::{
+            encode_local_activity_marker, LocalActivityMarkerData, LOCAL_ACTIVITY_MARKER_NAME,
+        };
+        let marker = LocalActivityMarkerData::failure(
+            activity_id.to_string(),
+            "slow_la".to_string(),
+            crabdance_core::ERR_REASON_CANCELED.to_string(),
+            None,
+            chrono::DateTime::from_timestamp_nanos(ts),
+            0,
+            None,
+        );
+        let details = encode_local_activity_marker(&crabdance_core::JsonDataConverter, &marker)
+            .expect("encode cancelled local activity marker");
+        HistoryEvent {
+            event_id,
+            event_type: EventType::MarkerRecorded,
+            attributes: Some(EventAttributes::MarkerRecordedEventAttributes(Box::new(
+                crabdance_proto::shared::MarkerRecordedEventAttributes {
+                    marker_name: LOCAL_ACTIVITY_MARKER_NAME.to_string(),
+                    details: Some(details),
+                    decision_task_completed_event_id: event_id - 1,
+                    ..Default::default()
+                },
+            ))),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    /// The `errReason` of the first recorded `LocalActivity` marker decision, if
+    /// any — used to assert a cancelled local activity recorded a `CanceledError`.
+    fn local_activity_marker_reason(decisions: &[Decision]) -> Option<String> {
+        use crabdance_workflow::local_activity::{
+            decode_local_activity_marker, LOCAL_ACTIVITY_MARKER_NAME,
+        };
+        decisions.iter().find_map(|d| match &d.attributes {
+            Some(crabdance_proto::shared::DecisionAttributes::RecordMarkerDecisionAttributes(
+                a,
+            )) if a.marker_name == LOCAL_ACTIVITY_MARKER_NAME => {
+                let details = a.details.clone().unwrap_or_default();
+                decode_local_activity_marker(&details)
+                    .ok()
+                    .and_then(|m| m.err_reason)
+            }
+            _ => None,
+        })
+    }
+
+    /// ADR 0004 / Go `RequestCancelLocalActivity`: a `WorkflowExecutionCancelRequested`
+    /// cancels the root scope, which cancels an in-flight local activity. The
+    /// cancelled attempt is recorded as a `CanceledError` local-activity marker
+    /// (through the normal completion path, so replay stays deterministic) and,
+    /// because the workflow propagates the cancelled error, the run closes with
+    /// `CancelWorkflowExecution`.
+    #[tokio::test]
+    async fn test_workflow_cancel_cancels_inflight_local_activity_records_cancelled_marker() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("AwaitLocalActivity", Box::new(AwaitLocalActivityWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // The workflow scheduled a local activity (id "0"); before it completed the
+        // workflow was cancelled (evt5). Task 2 delivers the cancellation.
+        let events = vec![
+            history_started("AwaitLocalActivity", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            cancel_requested(5, t2),
+            decision_scheduled(6, t2),
+            decision_started(7, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("wf-cancel-la", "r1", "AwaitLocalActivity", events, 3, 7);
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert_eq!(
+            local_activity_marker_reason(&decisions).as_deref(),
+            Some(crabdance_core::ERR_REASON_CANCELED),
+            "a cancelled local activity must record a CanceledError marker: {decisions:?}"
+        );
+        assert!(
+            has_cancel_workflow(&decisions),
+            "a cancelled root must close with CancelWorkflowExecution: {decisions:?}"
+        );
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "a cancelled root must not close with FailWorkflowExecution: {decisions:?}"
+        );
+    }
+
+    /// Replaying a history whose local activity completed as cancelled (a
+    /// `CanceledError` marker) must reconstruct the cancelled error deterministically
+    /// and close with `CancelWorkflowExecution`, with no non-determinism / fail
+    /// decision — the record→replay round trip for the live test above.
+    #[tokio::test]
+    async fn test_replay_cancelled_local_activity_marker_closes_cancelled() {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("AwaitLocalActivity", Box::new(AwaitLocalActivityWorkflow));
+
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        let events = vec![
+            history_started("AwaitLocalActivity", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            // The local activity (id "0") completed as cancelled on task 1.
+            local_activity_cancelled_marker(5, "0", t1),
+            cancel_requested(6, t2),
+            decision_scheduled(7, t2),
+            decision_started(8, t2),
+        ];
+
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("wf-replay-la", "r1", "AwaitLocalActivity", events, 3, 8);
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            has_cancel_workflow(&decisions),
+            "a replayed cancelled local-activity marker must close with CancelWorkflowExecution: {decisions:?}"
+        );
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "replay must not diverge into FailWorkflowExecution: {decisions:?}"
+        );
+    }
+
+    /// Awaits two plain activities in flight simultaneously, created in a known
+    /// order (id "0" then id "1"). When the workflow is cancelled the root scope
+    /// cancels both in creation order; both futures resolve cancelled and the
+    /// propagated cancelled error closes the workflow as cancelled.
+    #[derive(Clone)]
+    struct AwaitTwoActivitiesWorkflow;
+
+    impl Workflow for AwaitTwoActivitiesWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                let first = ctx.execute_activity(
+                    "slow_activity",
+                    None,
+                    crabdance_core::ActivityOptions::default(),
+                );
+                let second = ctx.execute_activity(
+                    "slow_activity",
+                    None,
+                    crabdance_core::ActivityOptions::default(),
+                );
+                // Both futures are in flight (both schedule decisions submitted) by
+                // the time `join` has polled each once, so a cancel finds two live
+                // operations.
+                let (r0, r1) = futures::future::join(first, second).await;
+                r0?;
+                r1?;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// The ordered position of a `RequestCancelActivityTask` for `activity_id`.
+    fn request_cancel_activity_pos(decisions: &[Decision], activity_id: &str) -> Option<usize> {
+        decisions.iter().position(|d| match &d.attributes {
+            Some(
+                crabdance_proto::shared::DecisionAttributes::RequestCancelActivityTaskDecisionAttributes(
+                    a,
+                ),
+            ) => a.activity_id == activity_id,
+            _ => false,
+        })
+    }
+
+    /// An `ActivityTaskCanceled` event with explicit scheduled/started ids (the
+    /// `activity_canceled` helper assumes `started == scheduled + 1`, which does
+    /// not hold when two activities are scheduled back to back).
+    fn activity_canceled_ids(
+        event_id: i64,
+        scheduled_event_id: i64,
+        started_event_id: i64,
+        ts: i64,
+    ) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            event_type: EventType::ActivityTaskCanceled,
+            attributes: Some(EventAttributes::ActivityTaskCanceledEventAttributes(
+                Box::new(
+                    crabdance_proto::shared::ActivityTaskCanceledEventAttributes {
+                        latest_cancel_requested_event_id: event_id - 1,
+                        scheduled_event_id,
+                        started_event_id,
+                        ..Default::default()
+                    },
+                ),
+            )),
+            timestamp: ts,
+            version: 0,
+            task_id: 0,
+        }
+    }
+
+    /// ADR 0004 (replay determinism for the creation-order cascade): a workflow
+    /// with two activities in flight, cancelled by `WorkflowExecutionCancelRequested`,
+    /// emits the two `RequestCancelActivityTask` decisions in creation order
+    /// followed by `CancelWorkflowExecution` — and re-executing the completed
+    /// history (replay path) diverges nowhere and re-emits no recorded cancel.
+    #[tokio::test]
+    async fn test_workflow_cancel_cascades_activities_in_creation_order() {
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Phase 1 — live cancel. Task 1 scheduled both activities (ids "0" then
+        // "1", creation order) and both started; the workflow was then cancelled
+        // (evt9). Task 2 delivers the cancellation.
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("AwaitTwoActivities", Box::new(AwaitTwoActivitiesWorkflow));
+        let live_events = vec![
+            history_started("AwaitTwoActivities", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_scheduled(6, "1", "slow_activity", t1),
+            activity_started(7, 5, t1),
+            activity_started(8, 6, t1),
+            cancel_requested(9, t2),
+            decision_scheduled(10, t2),
+            decision_started(11, t2),
+        ];
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("wf-cascade", "r1", "AwaitTwoActivities", live_events, 3, 11);
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        let pos0 = request_cancel_activity_pos(&decisions, "0")
+            .expect("activity 0 must receive a RequestCancelActivityTask");
+        let pos1 = request_cancel_activity_pos(&decisions, "1")
+            .expect("activity 1 must receive a RequestCancelActivityTask");
+        assert!(
+            pos0 < pos1,
+            "cancel decisions must be emitted in creation order (0 before 1): {decisions:?}"
+        );
+        let close_pos = decisions
+            .iter()
+            .position(|d| {
+                matches!(
+                    &d.attributes,
+                    Some(crabdance_proto::shared::DecisionAttributes::CancelWorkflowExecutionDecisionAttributes(_))
+                )
+            })
+            .expect("a cancelled root must close with CancelWorkflowExecution");
+        assert!(
+            pos1 < close_pos,
+            "both cancel decisions must precede CancelWorkflowExecution: {decisions:?}"
+        );
+        assert!(
+            fail_reason(&decisions).is_none(),
+            "a cancelled root must not close with FailWorkflowExecution: {decisions:?}"
+        );
+
+        // Phase 2 — replay determinism. Extend the history with the recorded
+        // outcome of task 2 (the two cancel requests + both activities canceled)
+        // and close it as WorkflowExecutionCanceled, then re-execute the final
+        // decision task from scratch. The re-execution must diverge nowhere and
+        // must not re-emit any cancel already in history.
+        let t3 = 4_000_000_000_000i64;
+        let registry2 = Arc::new(WorkflowRegistry::new());
+        registry2.register_workflow("AwaitTwoActivities", Box::new(AwaitTwoActivitiesWorkflow));
+        let replay_events = vec![
+            history_started("AwaitTwoActivities", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_scheduled(6, "1", "slow_activity", t1),
+            activity_started(7, 5, t1),
+            activity_started(8, 6, t1),
+            cancel_requested(9, t2),
+            decision_scheduled(10, t2),
+            decision_started(11, t2),
+            decision_completed(12, t2),
+            activity_cancel_requested(13, "0", t2),
+            activity_cancel_requested(14, "1", t2),
+            activity_canceled_ids(15, 5, 7, t2),
+            activity_canceled_ids(16, 6, 8, t2),
+            decision_scheduled(17, t3),
+            decision_started(18, t3),
+        ];
+        let executor2 = make_executor(registry2, WorkerOptions::default());
+        let replay_task = decision_task(
+            "wf-cascade",
+            "r2",
+            "AwaitTwoActivities",
+            replay_events,
+            11,
+            18,
+        );
+        let (replay_decisions, _, _) = executor2.execute_decision_task(replay_task).await.unwrap();
+
+        assert!(
+            fail_reason(&replay_decisions).is_none(),
+            "replaying the completed cancel history must not diverge/fail: {replay_decisions:?}"
+        );
+        assert!(
+            request_cancel_activity_pos(&replay_decisions, "0").is_none(),
+            "cancel for activity 0 is already recorded and must not be re-emitted: {replay_decisions:?}"
+        );
+        assert!(
+            request_cancel_activity_pos(&replay_decisions, "1").is_none(),
+            "cancel for activity 1 is already recorded and must not be re-emitted: {replay_decisions:?}"
+        );
+        assert!(
+            !has_schedule_activity(&replay_decisions, "0")
+                && !has_schedule_activity(&replay_decisions, "1"),
+            "already-scheduled activities must not be re-scheduled on replay: {replay_decisions:?}"
+        );
+        assert!(
+            has_cancel_workflow(&replay_decisions),
+            "the replayed cancelled root must close with CancelWorkflowExecution: {replay_decisions:?}"
+        );
+    }
+
+    /// Awaits a single activity scheduled with `wait_for_cancellation: true`:
+    /// after a cancel request its future must stay pending until the activity's
+    /// terminal event arrives.
+    #[derive(Clone)]
+    struct AwaitWaitForCancellationActivityWorkflow;
+
+    impl Workflow for AwaitWaitForCancellationActivityWorkflow {
+        fn execute(
+            &self,
+            ctx: WorkflowContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, crate::registry::WorkflowError>> + Send>>
+        {
+            Box::pin(async move {
+                ctx.execute_activity(
+                    "slow_activity",
+                    None,
+                    crabdance_core::ActivityOptions {
+                        wait_for_cancellation: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// ADR 0004, `wait_for_cancellation: true` across decision tasks: the cancel
+    /// task emits the cancel request but does NOT close the workflow (the await
+    /// holds for the terminal event); the follow-up task carrying the recorded
+    /// `ActivityTaskCanceled` resolves the await and closes as cancelled.
+    /// Regression test for the delivery-released result being deadlocked behind
+    /// the replay clock's boundary gate.
+    #[tokio::test]
+    async fn test_wait_for_cancellation_activity_resolves_on_terminal_event_task() {
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+
+        // Phase 1 — the cancel task: the cancel request is emitted, but the
+        // workflow must not close (it waits for the activity's terminal event).
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "AwaitWaitCancel",
+            Box::new(AwaitWaitForCancellationActivityWorkflow),
+        );
+        let live_events = vec![
+            history_started("AwaitWaitCancel", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            cancel_requested(7, t2),
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+        ];
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("wf-wait-cancel", "r1", "AwaitWaitCancel", live_events, 3, 9);
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            request_cancel_activity_pos(&decisions, "0").is_some(),
+            "the in-flight activity must receive a RequestCancelActivityTask: {decisions:?}"
+        );
+        assert!(
+            !has_cancel_workflow(&decisions) && fail_reason(&decisions).is_none(),
+            "wait_for_cancellation must hold the workflow open until the terminal \
+             event — no close decision yet: {decisions:?}"
+        );
+
+        // Phase 2 — the terminal-event task: the recorded ActivityTaskCanceled
+        // resolves the await (released by cancellation delivery, past the
+        // boundary gate) and the propagated cancelled error closes the workflow.
+        let t3 = 4_000_000_000_000i64;
+        let registry2 = Arc::new(WorkflowRegistry::new());
+        registry2.register_workflow(
+            "AwaitWaitCancel",
+            Box::new(AwaitWaitForCancellationActivityWorkflow),
+        );
+        let terminal_events = vec![
+            history_started("AwaitWaitCancel", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            cancel_requested(7, t2),
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+            decision_completed(10, t2),
+            activity_cancel_requested(11, "0", t2),
+            activity_canceled_ids(12, 5, 6, t2),
+            decision_scheduled(13, t3),
+            decision_started(14, t3),
+        ];
+        let executor2 = make_executor(registry2, WorkerOptions::default());
+        let terminal_task = decision_task(
+            "wf-wait-cancel",
+            "r2",
+            "AwaitWaitCancel",
+            terminal_events,
+            9,
+            14,
+        );
+        let (terminal_decisions, _, _) = executor2
+            .execute_decision_task(terminal_task)
+            .await
+            .unwrap();
+
+        assert!(
+            request_cancel_activity_pos(&terminal_decisions, "0").is_none(),
+            "the recorded cancel request must not be re-emitted: {terminal_decisions:?}"
+        );
+        assert!(
+            has_cancel_workflow(&terminal_decisions),
+            "the resolved cancelled await must close the workflow as cancelled: {terminal_decisions:?}"
+        );
+        assert!(
+            fail_reason(&terminal_decisions).is_none(),
+            "no FailWorkflowExecution on the cancelled close: {terminal_decisions:?}"
+        );
+    }
+
+    /// ADR 0004, duplicate-cancel guard: a decision task arriving *between* the
+    /// recorded cancel request (`ActivityTaskCancelRequested`) and the activity's
+    /// terminal event must not re-emit `RequestCancelActivityTask` — the folded
+    /// cancel-requested event drives the machine to `CancellationDecisionSent`,
+    /// so the re-execution's cancel is a no-op.
+    #[tokio::test]
+    async fn test_recorded_cancel_request_is_not_reemitted_before_terminal_event() {
+        let t1 = 2_000_000_000_000i64;
+        let t2 = 3_000_000_000_000i64;
+        let t3 = 4_000_000_000_000i64;
+
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow(
+            "AwaitWaitCancel",
+            Box::new(AwaitWaitForCancellationActivityWorkflow),
+        );
+        let events = vec![
+            history_started("AwaitWaitCancel", t1),
+            decision_scheduled(2, t1),
+            decision_started(3, t1),
+            decision_completed(4, t1),
+            activity_scheduled(5, "0", "slow_activity", t1),
+            activity_started(6, 5, t1),
+            cancel_requested(7, t2),
+            decision_scheduled(8, t2),
+            decision_started(9, t2),
+            decision_completed(10, t2),
+            activity_cancel_requested(11, "0", t2),
+            // No terminal event for the activity yet; a fresh decision task
+            // arrives regardless (full re-execution, cache miss).
+            decision_scheduled(12, t3),
+            decision_started(13, t3),
+        ];
+        let executor = make_executor(registry, WorkerOptions::default());
+        let task = decision_task("wf-mid-cancel", "r1", "AwaitWaitCancel", events, 9, 13);
+        let (decisions, _, _) = executor.execute_decision_task(task).await.unwrap();
+
+        assert!(
+            request_cancel_activity_pos(&decisions, "0").is_none(),
+            "the cancel request already in history must not be re-emitted: {decisions:?}"
+        );
+        assert!(
+            !has_schedule_activity(&decisions, "0"),
+            "the activity must not be re-scheduled: {decisions:?}"
+        );
+        assert!(
+            !has_cancel_workflow(&decisions) && fail_reason(&decisions).is_none(),
+            "still waiting on the terminal event — no close decision: {decisions:?}"
         );
     }
 

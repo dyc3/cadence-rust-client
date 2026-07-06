@@ -201,6 +201,15 @@ impl ActivityContext {
         self.worker_stop_channel = Some(channel);
     }
 
+    /// Attach an [`ActivityRuntime`] to a context built for a local activity, so
+    /// [`is_cancelled`](Self::is_cancelled) reflects a worker-requested
+    /// cancellation (Go's local-activity context cancellation). Regular
+    /// server-dispatched activities receive their runtime at construction; this
+    /// exists for the local-activity path, whose constructor leaves it unset.
+    pub fn set_runtime(&mut self, runtime: std::sync::Arc<dyn ActivityRuntime>) {
+        self.runtime = Some(runtime);
+    }
+
     /// The immutable [`ActivityInfo`] for this task — IDs, type, attempt number,
     /// timestamps, timeouts, and any heartbeat details carried over from a
     /// previous attempt.

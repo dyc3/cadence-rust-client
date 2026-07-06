@@ -3,8 +3,9 @@
 use crabdance_core::TransportError;
 use crabdance_proto::workflow_service::*;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 
 /// Heartbeat manager for activities
 pub struct HeartbeatManager {
@@ -48,7 +49,7 @@ impl HeartbeatManager {
                     _ = interval_timer.tick() => {
                         // Get latest details
                         let current_details = {
-                            let guard = details.lock().await;
+                            let guard = details.lock().unwrap();
                             guard.clone()
                         };
 

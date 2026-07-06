@@ -11,6 +11,7 @@ use crabdance_workflow::side_effect_serialization::{
     decode_mutable_side_effect_details, decode_side_effect_details, decode_version_details,
 };
 use crabdance_workflow::state_machine::{DecisionId, DecisionsHelper, StateMachineDecisionType};
+use crabdance_workflow::CancelGate;
 use tracing::{debug, warn};
 
 use crate::registry::ActivityError;
@@ -57,7 +58,12 @@ pub struct ReplayEngine {
     /// Per-name signal payloads, each tagged with the history event id it was
     /// recorded at (so consumption can advance the replay clock).
     pub signals: HashMap<String, Vec<(i64, Vec<u8>)>>,
-    pub cancel_requested: bool,
+    /// The workflow-cancel gate for this execution: records the history event id
+    /// of `WorkflowExecutionCancelRequested` (position-gated visibility) and,
+    /// once the workflow quiesces, gates delivery of the cancellation. Shared
+    /// (via `Arc`) with the `WorkflowContext`'s root scope. `CancelGate::none()`
+    /// until a cancel request is folded.
+    pub cancel_gate: Arc<CancelGate>,
     pub last_processed_event_id: i64,
     // Side effect result caches for replay
     pub side_effect_results: HashMap<u64, Vec<u8>>,
@@ -256,9 +262,16 @@ impl ReplayEngine {
             mutable_side_effects: self.mutable_side_effects.clone(),
             change_versions: self.change_versions.clone(),
             local_activity_results: self.local_activity_results.clone(),
-            cancel_requested: self.cancel_requested,
+            cancel_gate: self.cancel_gate.clone(),
             clock: self.clock.clone(),
         }
+    }
+
+    /// The workflow-cancel gate shared with the `WorkflowContext`'s root scope,
+    /// used by the executor to drive history-ordered cancellation delivery and
+    /// hold back post-cancel results.
+    pub fn cancel_gate(&self) -> Arc<CancelGate> {
+        self.cancel_gate.clone()
     }
 
     pub fn replay_history(&mut self, events: &[HistoryEvent]) -> CadenceResult<()> {
@@ -667,7 +680,11 @@ impl ReplayEngine {
                 }
             }
             EventType::WorkflowExecutionCancelRequested => {
-                self.cancel_requested = true;
+                // Record the request's history position. Visibility to workflow
+                // code is position-gated (the root scope only observes it once the
+                // deterministic clock reaches this boundary) and delivery happens
+                // at the quiesce point; see `CancelGate`.
+                self.cancel_gate.set_requested_at(event.event_id);
             }
             EventType::SignalExternalWorkflowExecutionInitiated => {
                 if let Some(
@@ -747,6 +764,32 @@ impl ReplayEngine {
                         .insert(decision_id.clone(), event.clone());
                     self.scheduled_event_id_to_decision_id
                         .insert(event.event_id, decision_id);
+
+                    // A child-only request-cancel is durable through the child
+                    // workflow's own machine too (Go emits it *from* the child
+                    // machine's CanceledAfterStarted state). Route it there so a
+                    // machine already in a cancel state (sticky replay after the
+                    // decider emitted the request-cancel) advances to
+                    // CancellationDecisionSent and does not re-emit the decision on
+                    // replay. On a full cache-miss replay the child sits in
+                    // `Started` here, so this is a tolerant no-op; the child's
+                    // terminal `ChildWorkflowExecutionCanceled` is what ultimately
+                    // drives that machine done.
+                    if attrs.child_workflow_only {
+                        if let Some(child_id) = attrs
+                            .workflow_execution
+                            .as_ref()
+                            .map(|we| we.workflow_id.clone())
+                        {
+                            let child_decision_id =
+                                DecisionId::new(StateMachineDecisionType::ChildWorkflow, child_id);
+                            if let Some(child) =
+                                self.decisions_helper.get_decision(&child_decision_id)
+                            {
+                                child.handle_cancel_initiated_event();
+                            }
+                        }
+                    }
                 }
             }
             EventType::ExternalWorkflowExecutionCancelRequested => {
@@ -910,6 +953,15 @@ impl ReplayEngine {
         id: &str,
     ) -> Option<EventResult> {
         let (key_id, result) = self.find_result(decision_type, id)?;
+        // Hold back a result that post-dates an undelivered cancel request: a
+        // re-execution must observe the cancellation (delivered at the quiesce
+        // point) before consuming any outcome recorded after it, or it would
+        // diverge from the original interleaving (see `CancelGate::blocks_result`).
+        if let Some(&completion_id) = self.result_event_ids.get(&key_id) {
+            if self.cancel_gate.blocks_result(completion_id) {
+                return None;
+            }
+        }
         let result = result.clone();
         self.advance_clock_past_result(key_id);
         Some(result)
@@ -930,7 +982,25 @@ impl ReplayEngine {
     pub fn consume_activity_result_if_reached(&self, activity_id: &str) -> Option<EventResult> {
         let (key_id, _) = self.find_result(StateMachineDecisionType::Activity, activity_id)?;
         let completion_id = *self.result_event_ids.get(&key_id)?;
-        if !self.clock.reached(completion_id) {
+        // A post-cancel result released by cancellation delivery is served
+        // regardless of the boundary gate: delivery (at the quiesce point) *is*
+        // its deterministic observation point — every re-execution delivers at
+        // its own quiesce and then serves released results in the same order.
+        // The boundary gate would otherwise deadlock a `wait_for_cancellation`
+        // await: its terminal `ActivityTaskCanceled` sits in the current batch,
+        // whose boundary is only reached by consuming a result — this result.
+        let released_by_delivery = self.cancel_gate.is_delivered()
+            && self
+                .cancel_gate
+                .requested_at_event_id()
+                .is_some_and(|requested_at| completion_id > requested_at);
+        if !released_by_delivery && !self.clock.reached(completion_id) {
+            return None;
+        }
+        // Hold back a post-cancel result until the cancellation is delivered (see
+        // `consume_result`); the blocked-activity poll path re-checks this every
+        // poll, so it resolves once delivery + rearm re-drives it.
+        if self.cancel_gate.blocks_result(completion_id) {
             return None;
         }
         self.consume_activity_result(activity_id)
@@ -1332,12 +1402,19 @@ mod tests {
     #[test]
     fn test_cancel_requested() {
         let mut engine = ReplayEngine::new();
-        assert!(!engine.cancel_requested);
+        assert!(!engine.cancel_gate.is_requested());
+        assert!(!engine.cancel_gate.pending_delivery());
 
         let event = create_simple_event(50, EventType::WorkflowExecutionCancelRequested);
         engine.replay_history(&[event]).unwrap();
 
-        assert!(engine.cancel_requested);
+        // The gate now records the request at its history position and is awaiting
+        // delivery (the worker delivers it at the quiesce point).
+        assert!(engine.cancel_gate.is_requested());
+        assert!(engine.cancel_gate.pending_delivery());
+        // A result recorded after the cancel event is held back until delivery.
+        assert!(engine.cancel_gate.blocks_result(51));
+        assert!(!engine.cancel_gate.blocks_result(49));
     }
 
     #[test]

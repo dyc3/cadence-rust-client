@@ -27,7 +27,11 @@
 //! `SetHeader`): the start header is extracted into the workflow's propagation
 //! context before it runs, and every outbound activity/child invocation's injected
 //! header is observable via
-//! [`activity_outbound_header`](TestRunResult::activity_outbound_header).
+//! [`activity_outbound_header`](TestRunResult::activity_outbound_header). A
+//! [`cancel_workflow`](WorkflowTestEnv::cancel_workflow) /
+//! [`cancel_workflow_after`](WorkflowTestEnv::cancel_workflow_after) trigger
+//! simulates the server's `WorkflowExecutionCancelRequested` (Go's
+//! `env.CancelWorkflow()`), delivered to the workflow's root cancellation scope.
 //!
 //! Child-workflow mocks are keyed by workflow **type**, matching Go's `OnWorkflow`
 //! (see [`on_child_workflow_call`](WorkflowTestEnv::on_child_workflow_call)); a call
@@ -617,6 +621,49 @@ impl WorkflowTestEnv {
             .unwrap()
             .push((delay, Box::new(callback)));
         self
+    }
+
+    /// Request workflow cancellation as early as possible — the testsuite analogue of
+    /// Go's `env.CancelWorkflow()` called before the workflow observes anything else.
+    /// Shorthand for `cancel_workflow_after(Duration::ZERO)`.
+    ///
+    /// Delivered to the workflow's root cancellation scope
+    /// (`WorkflowContext::deliver_cancellation`) at the workflow's first blocking
+    /// point, exactly like any other delayed callback (see
+    /// [`cancel_workflow_after`](Self::cancel_workflow_after) for the mechanics and
+    /// its "must block at least once" caveat) — for a workflow that immediately
+    /// awaits something (a signal, `ctx.cancelled()`, a timer, an activity, ...) this
+    /// is indistinguishable from cancelling before the workflow ever runs, since
+    /// nothing else can have happened yet. A workflow that returns `Ok` after
+    /// observing the cancellation still completes normally — cancellation is
+    /// advisory to the workflow's own control flow, not a forced failure.
+    pub fn cancel_workflow(&mut self) -> &mut Self {
+        self.cancel_workflow_after(Duration::ZERO)
+    }
+
+    /// Request workflow cancellation after `delay` of workflow (mock-clock) time,
+    /// interleaved with timers and other delayed callbacks/completions — the
+    /// testsuite analogue of Go's `env.CancelWorkflow()` invoked from
+    /// `env.RegisterDelayedCallback(...)`, folded into one call.
+    ///
+    /// Delivers a workflow-level cancellation to the root cancellation scope
+    /// (`WorkflowContext::deliver_cancellation`, the engine seam `deliver_cancellation`
+    /// wires up for a real `WorkflowExecutionCancelRequested`): this synchronously
+    /// emits cancel decisions for every in-flight operation in the scope tree, in
+    /// creation order, and wakes any `ctx.cancelled()` / `ctx.is_cancelled()`
+    /// observers. A workflow that returns `Ok` after observing the cancellation still
+    /// completes normally (only an `Err` whose `is_cancelled()` is true surfaces as a
+    /// cancelled run).
+    ///
+    /// Like [`register_delayed_callback`](Self::register_delayed_callback), this
+    /// piggybacks on the workflow *blocking* at least once: a workflow that runs to
+    /// completion without ever awaiting anything finishes before any pending
+    /// callback (including a `Duration::ZERO` one) is drained, so the cancellation
+    /// would never be observed. Give the workflow something to block on (a signal,
+    /// `ctx.cancelled()`, a timer, an activity, ...) if you need the cancellation to
+    /// actually land.
+    pub fn cancel_workflow_after(&mut self, delay: Duration) -> &mut Self {
+        self.register_delayed_callback(delay, |ctx| ctx.deliver_cancellation())
     }
 
     /// Register a callback addressed to a **real child** run (identified by its
@@ -3383,5 +3430,109 @@ mod tests {
             Some(&b"00-late-ctx-01"[..]),
             "the second invocation carries the injected context"
         );
+    }
+
+    // -------------------------------------------------------------------------------
+    // ADR 0004 (issue #64): the `cancel_workflow`/`cancel_workflow_after` testsuite
+    // trigger, the Rust analogue of Go's `env.CancelWorkflow()`.
+    // -------------------------------------------------------------------------------
+
+    #[test]
+    fn cancel_workflow_after_unblocks_cancelled_future_and_completes_normally() {
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.cancel_workflow_after(Duration::from_secs(5));
+
+        let run = env.execute(|ctx| async move {
+            ctx.cancelled().await;
+            // An Ok-returning workflow still completes normally after observing a
+            // cancellation (ADR 0004): the terminal decision follows the error type,
+            // not the advisory cancel request.
+            Ok(ctx.now().timestamp().to_string().into_bytes())
+        });
+
+        assert!(
+            run.is_ok(),
+            "an Ok-returning workflow completes normally after a cancel request"
+        );
+        let secs: i64 = String::from_utf8(run.unwrap_output())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            secs, 5,
+            "ctx.cancelled() must resolve exactly at the delivered cancel deadline"
+        );
+    }
+
+    #[test]
+    fn cancel_workflow_after_resolves_inflight_timer_early_and_is_observed() {
+        // A workflow looping on 10s timers; cancelling mid-timer at t=15s must
+        // resolve the in-flight (t=20s-deadline) timer early rather than waiting out
+        // its full duration, with the workflow observing `is_cancelled() == true`.
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.cancel_workflow_after(Duration::from_secs(15));
+
+        let run = env.execute(|ctx| async move {
+            let mut ticks = 0u32;
+            loop {
+                ctx.sleep(Duration::from_secs(10)).await;
+                ticks += 1;
+                if ctx.is_cancelled() {
+                    break;
+                }
+            }
+            Ok(format!("{ticks}:{}", ctx.now().timestamp()).into_bytes())
+        });
+
+        assert!(run.is_ok());
+        let out = String::from_utf8(run.unwrap_output()).unwrap();
+        assert_eq!(
+            out, "2:15",
+            "the second sleep must resolve early at the t=15s cancel deadline (not \
+             wait out its t=20s natural deadline), with is_cancelled() observed true"
+        );
+    }
+
+    #[test]
+    fn cancel_workflow_after_resolves_blocked_activity_await_as_cancelled() {
+        // An activity mocked to never deliver on its own (a huge `.after` delay);
+        // only the cancellation resolves the plain `.await`, with a cancelled error
+        // (default `wait_for_cancellation: false` resolves immediately rather than
+        // waiting out the activity).
+        let mut env = WorkflowTestEnv::new();
+        env.set_start_time_nanos(0);
+        env.on_activity_call("block_forever")
+            .returns(Vec::new())
+            .after(Duration::from_secs(3600 * 24 * 365));
+        env.cancel_workflow_after(Duration::from_secs(5));
+
+        let run = env.execute(|ctx| async move {
+            ctx.execute_activity("block_forever", None, Default::default())
+                .await
+        });
+
+        match run.output_result() {
+            Some(Err(e)) => assert!(e.is_cancelled(), "expected a cancelled error, got: {e}"),
+            other => panic!("expected a cancelled failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancel_workflow_delivers_at_the_workflows_first_blocking_point() {
+        // `cancel_workflow()` (no delay) delivers as soon as the workflow blocks on
+        // anything; a workflow that blocks immediately (here, on its own
+        // `ctx.cancelled()`) sees it before doing anything else.
+        let mut env = WorkflowTestEnv::new();
+        env.cancel_workflow();
+
+        let run = env.execute(|ctx| async move {
+            ctx.cancelled().await;
+            Ok(vec![ctx.is_cancelled() as u8])
+        });
+
+        assert!(run.is_ok());
+        assert_eq!(run.unwrap_output(), vec![1]);
     }
 }

@@ -4,14 +4,15 @@
 //! to ensure deterministic workflow execution and proper event handling.
 
 use crabdance_proto::shared::{
-    CancelTimerDecisionAttributes, CompleteWorkflowExecutionDecisionAttributes,
-    ContinueAsNewWorkflowExecutionDecisionAttributes, Decision as ProtoDecision,
-    DecisionAttributes, DecisionType as ProtoDecisionType, FailWorkflowExecutionDecisionAttributes,
-    RecordMarkerDecisionAttributes, RequestCancelActivityTaskDecisionAttributes,
+    CancelTimerDecisionAttributes, CancelWorkflowExecutionDecisionAttributes,
+    CompleteWorkflowExecutionDecisionAttributes, ContinueAsNewWorkflowExecutionDecisionAttributes,
+    Decision as ProtoDecision, DecisionAttributes, DecisionType as ProtoDecisionType,
+    FailWorkflowExecutionDecisionAttributes, RecordMarkerDecisionAttributes,
+    RequestCancelActivityTaskDecisionAttributes,
     RequestCancelExternalWorkflowExecutionDecisionAttributes,
     ScheduleActivityTaskDecisionAttributes, SignalExternalWorkflowExecutionDecisionAttributes,
     StartChildWorkflowExecutionDecisionAttributes, StartTimerDecisionAttributes,
-    UpsertWorkflowSearchAttributesDecisionAttributes,
+    UpsertWorkflowSearchAttributesDecisionAttributes, WorkflowExecution,
 };
 use std::collections::HashMap;
 
@@ -52,6 +53,7 @@ pub enum StateMachineDecisionType {
     UpsertSearchAttributes,
     CompleteWorkflow,
     FailWorkflow,
+    CancelWorkflow,
     ContinueAsNewWorkflow,
 }
 
@@ -227,10 +229,28 @@ impl DecisionStateMachine for ActivityDecisionStateMachine {
     }
 
     fn handle_cancel_initiated_event(&mut self) {
-        // Mirrors Go's base `handleCancelInitiatedEvent`: valid only from
-        // `CancellationDecisionSent`, where it performs no state change. Tolerant no-op
-        // otherwise (the crate's pre-seed replay model may observe this out of the strict
-        // order Go's interleaved decider would).
+        // Go's base `handleCancelInitiatedEvent` is valid only from
+        // `CancellationDecisionSent`, where it performs no state change — in Go's
+        // incremental model the machine already sits there when the event arrives.
+        //
+        // Extended for this crate's pre-seed replay model: a cache-miss replay of a
+        // history whose cancel was *requested* in a prior task (an
+        // `ActivityTaskCancelRequested` event with no terminal event yet) folds
+        // before workflow code re-runs, so the machine still sits in `Initiated`
+        // (or a cancel hold state, if fold order interleaves oddly). Advancing to
+        // `CancellationDecisionSent` records the fact the event proves — the cancel
+        // decision was already sent — so the re-executing workflow's `cancel()` is
+        // a no-op and the `RequestCancelActivityTask` in history is not re-emitted
+        // as a duplicate decision.
+        if matches!(
+            self.base.state,
+            DecisionState::Initiated
+                | DecisionState::CanceledAfterInitiated
+                | DecisionState::CanceledBeforeInitiated
+        ) {
+            self.base
+                .transition_to(DecisionState::CancellationDecisionSent);
+        }
     }
 
     fn handle_canceled_event(&mut self) {
@@ -556,15 +576,22 @@ impl DecisionStateMachine for ChildWorkflowDecisionStateMachine {
     }
 
     fn is_done(&self) -> bool {
+        // Mirrors Go's base `isDone`: only the terminal completion states. The
+        // in-flight cancel states (CanceledBeforeInitiated / CanceledAfterInitiated
+        // / CanceledAfterStarted) are *not* done — a cancelled child still owes a
+        // RequestCancelExternalWorkflowExecution decision and its terminal event.
         matches!(
             self.base.state,
-            DecisionState::Completed
-                | DecisionState::CanceledBeforeInitiated
-                | DecisionState::CanceledAfterInitiated
+            DecisionState::Completed | DecisionState::CompletedAfterCancellationDecisionSent
         )
     }
 
     fn get_decision(&self) -> Option<ProtoDecision> {
+        // Mirrors Go's `childWorkflowDecisionStateMachine.getDecision`:
+        //   Created              -> StartChildWorkflowExecution
+        //   CanceledAfterStarted -> child-only RequestCancelExternalWorkflowExecution
+        // (built from the stored start attributes; run id left empty so the server
+        // targets the child by workflow id, ChildWorkflowOnly=true).
         match self.base.state {
             DecisionState::Created => Some(ProtoDecision {
                 decision_type: ProtoDecisionType::StartChildWorkflowExecution,
@@ -574,34 +601,88 @@ impl DecisionStateMachine for ChildWorkflowDecisionStateMachine {
                     )),
                 ),
             }),
+            DecisionState::CanceledAfterStarted => Some(ProtoDecision {
+                decision_type: ProtoDecisionType::RequestCancelExternalWorkflowExecution,
+                attributes: Some(
+                    DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
+                        Box::new(RequestCancelExternalWorkflowExecutionDecisionAttributes {
+                            domain: self.attributes.domain.clone(),
+                            workflow_execution: Some(WorkflowExecution {
+                                workflow_id: self.attributes.workflow_id.clone(),
+                                run_id: String::new(),
+                            }),
+                            control: None,
+                            child_workflow_only: true,
+                        }),
+                    ),
+                ),
+            }),
             _ => None,
         }
     }
 
     fn cancel(&mut self) {
+        // Mirrors Go's `childWorkflowDecisionStateMachine.cancel` (the Started
+        // override plus the base transitions):
+        //   Created      -> Completed               (start decision never emitted; drop it)
+        //   DecisionSent -> CanceledBeforeInitiated (await StartChildWorkflowExecutionInitiated)
+        //   Initiated    -> CanceledAfterInitiated  (hold; forwarded once the child starts)
+        //   Started      -> CanceledAfterStarted    (emits RequestCancelExternalWorkflowExecution)
+        //   otherwise    -> no-op (repeat/late cancel is legal)
         match self.base.state {
             DecisionState::Created => {
+                self.base.transition_to(DecisionState::Completed);
+            }
+            DecisionState::DecisionSent => {
                 self.base
                     .transition_to(DecisionState::CanceledBeforeInitiated);
             }
-            DecisionState::Initiated | DecisionState::Started => {
+            DecisionState::Initiated => {
                 self.base
                     .transition_to(DecisionState::CanceledAfterInitiated);
+            }
+            DecisionState::Started => {
+                self.base.transition_to(DecisionState::CanceledAfterStarted);
             }
             _ => {}
         }
     }
 
     fn handle_started_event(&mut self) {
-        if self.base.state == DecisionState::Initiated {
-            self.base.transition_to(DecisionState::Started);
+        // Mirrors Go's `childWorkflowDecisionStateMachine.handleStartedEvent`:
+        //   Initiated              -> Started
+        //   CanceledAfterInitiated -> CanceledAfterStarted (v0.18.4 hold-and-forward:
+        //     a cancel that landed before the started event is forwarded once the
+        //     child starts, emitting the request-cancel decision from Started).
+        match self.base.state {
+            DecisionState::Initiated => {
+                self.base.transition_to(DecisionState::Started);
+            }
+            DecisionState::CanceledAfterInitiated => {
+                self.base.transition_to(DecisionState::CanceledAfterStarted);
+            }
+            _ => {}
         }
     }
 
     fn handle_cancel_initiated_event(&mut self) {
+        // The server accepted the child-only RequestCancelExternalWorkflowExecution.
+        // Go reaches CancellationDecisionSent via handleDecisionSent from
+        // CanceledAfterStarted; this crate's pre-seed replay model drives it from the
+        // folded RequestCancelExternalWorkflowExecutionInitiated event instead, so
+        // accept CanceledAfterStarted (and tolerate CanceledAfterInitiated).
+        //
+        // `Started` is also accepted: a cache-miss replay of a history whose cancel
+        // was requested in a *prior* task folds this event while the machine still
+        // sits in `Started` (the fold runs before the re-executing workflow's
+        // cancel()). The event proves the cancel decision was already sent, so
+        // recording CancellationDecisionSent here keeps the re-execution's cancel()
+        // a no-op instead of re-emitting the request-cancel decision.
         if matches!(
             self.base.state,
-            DecisionState::CanceledAfterInitiated | DecisionState::CanceledAfterStarted
+            DecisionState::Started
+                | DecisionState::CanceledAfterInitiated
+                | DecisionState::CanceledAfterStarted
         ) {
             self.base
                 .transition_to(DecisionState::CancellationDecisionSent);
@@ -609,18 +690,43 @@ impl DecisionStateMachine for ChildWorkflowDecisionStateMachine {
     }
 
     fn handle_canceled_event(&mut self) {
-        if self.base.state == DecisionState::CancellationDecisionSent {
+        // Go's `childWorkflowDecisionStateMachine.handleCanceledEvent`:
+        //   Started -> Completed; else base (CancellationDecisionSent -> Completed).
+        //
+        // Extended for this crate's pre-seed replay model (mirrors the activity/timer
+        // machines): a full (cache-miss) replay reconstructs the child only up to
+        // Initiated from StartChildWorkflowExecutionInitiated, so a recorded
+        // ChildWorkflowExecutionCanceled must drive whatever in-flight cancel state
+        // the machine is in to a terminal, no-decision state. Without this, the
+        // re-executing workflow's cancel() would resurrect a
+        // RequestCancelExternalWorkflowExecution decision already in history.
+        if matches!(
+            self.base.state,
+            DecisionState::CancellationDecisionSent
+                | DecisionState::Initiated
+                | DecisionState::Started
+                | DecisionState::CanceledAfterInitiated
+                | DecisionState::CanceledAfterStarted
+                | DecisionState::CanceledBeforeInitiated
+        ) {
             self.base.transition_to(DecisionState::Completed);
         }
     }
 
-    fn handle_cancel_failed_event(&mut self) {}
+    fn handle_cancel_failed_event(&mut self) {
+        // Mirrors Go's `childWorkflowDecisionStateMachine.handleCancelFailedEvent`:
+        //   CancellationDecisionSent -> Started (the cancel didn't take; child lives on).
+        if self.base.state == DecisionState::CancellationDecisionSent {
+            self.base.transition_to(DecisionState::Started);
+        }
+    }
 
     fn handle_completion_event(&mut self) {
         if matches!(
             self.base.state,
             DecisionState::Initiated
                 | DecisionState::Started
+                | DecisionState::CanceledAfterStarted
                 | DecisionState::CancellationDecisionSent
         ) {
             self.base.transition_to(DecisionState::Completed);
@@ -644,14 +750,38 @@ impl DecisionStateMachine for ChildWorkflowDecisionStateMachine {
     }
 
     fn handle_initiated_event(&mut self) {
-        if self.base.state == DecisionState::DecisionSent {
-            self.base.transition_to(DecisionState::Initiated);
+        // Mirrors Go's base `handleInitiatedEvent`:
+        //   DecisionSent            -> Initiated
+        //   CanceledBeforeInitiated -> CanceledAfterInitiated (a child cancelled while
+        //                              StartChildWorkflowExecution was in flight)
+        match self.base.state {
+            DecisionState::DecisionSent => {
+                self.base.transition_to(DecisionState::Initiated);
+            }
+            DecisionState::CanceledBeforeInitiated => {
+                self.base
+                    .transition_to(DecisionState::CanceledAfterInitiated);
+            }
+            _ => {}
         }
     }
 
     fn handle_decision_sent(&mut self) {
-        if self.base.state == DecisionState::Created {
-            self.base.transition_to(DecisionState::DecisionSent);
+        // Mirrors Go's `childWorkflowDecisionStateMachine.handleDecisionSent`:
+        //   CanceledAfterStarted -> CancellationDecisionSent (request-cancel was sent)
+        //   Created              -> DecisionSent (StartChildWorkflowExecution was sent)
+        // The CanceledAfterStarted arm is what stops a request-cancel emitted on one
+        // task from being re-emitted on the next (it is no longer in a get_decision
+        // state), mirroring the activity/timer overrides.
+        match self.base.state {
+            DecisionState::CanceledAfterStarted => {
+                self.base
+                    .transition_to(DecisionState::CancellationDecisionSent);
+            }
+            DecisionState::Created => {
+                self.base.transition_to(DecisionState::DecisionSent);
+            }
+            _ => {}
         }
     }
 }
@@ -752,6 +882,71 @@ impl DecisionStateMachine for FailWorkflowDecisionStateMachine {
                 attributes: Some(DecisionAttributes::FailWorkflowExecutionDecisionAttributes(
                     Box::new(self.attributes.clone()),
                 )),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn cancel(&mut self) {}
+    fn handle_started_event(&mut self) {}
+    fn handle_cancel_initiated_event(&mut self) {}
+    fn handle_canceled_event(&mut self) {}
+    fn handle_cancel_failed_event(&mut self) {}
+    fn handle_completion_event(&mut self) {}
+    fn handle_initiation_failed_event(&mut self) {}
+    fn handle_initiated_event(&mut self) {}
+
+    fn handle_decision_sent(&mut self) {
+        if self.base.state == DecisionState::Created {
+            self.base.transition_to(DecisionState::DecisionSent);
+        }
+    }
+}
+
+/// Cancel workflow decision state machine.
+///
+/// Mirrors [`FailWorkflowDecisionStateMachine`]: a synchronous close decision
+/// emitting `CancelWorkflowExecution` from `Created`. Selected (instead of the
+/// fail machine) when the workflow's terminal error `is_cancelled()`, matching
+/// Go's close-decision selection in `completeWorkflow`.
+pub struct CancelWorkflowDecisionStateMachine {
+    base: DecisionStateMachineBase,
+    attributes: CancelWorkflowExecutionDecisionAttributes,
+}
+
+impl CancelWorkflowDecisionStateMachine {
+    pub fn new(attributes: CancelWorkflowExecutionDecisionAttributes) -> Self {
+        Self {
+            base: DecisionStateMachineBase::new(DecisionId::new(
+                StateMachineDecisionType::CancelWorkflow,
+                "cancel",
+            )),
+            attributes,
+        }
+    }
+}
+
+impl DecisionStateMachine for CancelWorkflowDecisionStateMachine {
+    fn state(&self) -> DecisionState {
+        self.base.state
+    }
+    fn id(&self) -> &DecisionId {
+        &self.base.id
+    }
+    fn is_done(&self) -> bool {
+        self.base.state == DecisionState::Completed
+    }
+
+    fn get_decision(&self) -> Option<ProtoDecision> {
+        if self.base.state == DecisionState::Created {
+            Some(ProtoDecision {
+                decision_type: ProtoDecisionType::CancelWorkflowExecution,
+                attributes: Some(
+                    DecisionAttributes::CancelWorkflowExecutionDecisionAttributes(Box::new(
+                        self.attributes.clone(),
+                    )),
+                ),
             })
         } else {
             None
@@ -1250,7 +1445,18 @@ impl DecisionsHelper {
     pub fn mark_decisions_sent(&mut self) {
         for id in &self.ordered_decisions {
             if let Some(decision) = self.decisions.get_mut(id) {
-                if decision.state() == DecisionState::Created {
+                // `Created` machines just sent their schedule/start decision;
+                // `CanceledAfterInitiated`/`CanceledAfterStarted` machines just
+                // sent their cancel decision (`RequestCancelActivityTask`,
+                // `CancelTimer`, child request-cancel) and must advance to
+                // `CancellationDecisionSent` so a later decision task does not
+                // re-emit the same cancel (Go marks each emitted decision sent).
+                if matches!(
+                    decision.state(),
+                    DecisionState::Created
+                        | DecisionState::CanceledAfterInitiated
+                        | DecisionState::CanceledAfterStarted
+                ) {
                     decision.handle_decision_sent();
                 }
             }
@@ -1390,6 +1596,15 @@ impl DecisionsHelper {
             details: Some(details),
         };
         let decision = Box::new(FailWorkflowDecisionStateMachine::new(attrs));
+        self.add_decision(decision);
+    }
+
+    /// Emit a `CancelWorkflowExecution` close decision. Selected when the
+    /// workflow's terminal error `is_cancelled()` (Go's close-decision
+    /// selection), carrying the cancellation details.
+    pub fn cancel_workflow_execution(&mut self, details: Option<Vec<u8>>) {
+        let attrs = CancelWorkflowExecutionDecisionAttributes { details };
+        let decision = Box::new(CancelWorkflowDecisionStateMachine::new(attrs));
         self.add_decision(decision);
     }
 
@@ -2101,5 +2316,171 @@ mod activity_state_machine_tests {
         let sm = helper.get_decision(&id).unwrap();
         sm.cancel();
         assert_eq!(sm.state(), DecisionState::CanceledAfterInitiated);
+    }
+}
+
+#[cfg(test)]
+mod child_workflow_state_machine_tests {
+    //! Mirrors Go's `childWorkflowDecisionStateMachine` cancel transition table
+    //! (`internal_decision_state_machine.go`), including the v0.18.4 pre-start
+    //! race fix (no start decision if cancelled in `Created`; hold-and-forward if
+    //! cancelled between the start decision and the started event).
+    use super::*;
+
+    fn new_child() -> ChildWorkflowDecisionStateMachine {
+        ChildWorkflowDecisionStateMachine::new(
+            "child-1".to_string(),
+            StartChildWorkflowExecutionDecisionAttributes {
+                domain: "test-domain".to_string(),
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn decision_type(sm: &ChildWorkflowDecisionStateMachine) -> Option<ProtoDecisionType> {
+        sm.get_decision().map(|d| d.decision_type)
+    }
+
+    /// A freshly created child offers the `StartChildWorkflowExecution` decision.
+    #[test]
+    fn test_created_offers_start_child() {
+        let sm = new_child();
+        assert_eq!(sm.state(), DecisionState::Created);
+        assert_eq!(
+            decision_type(&sm),
+            Some(ProtoDecisionType::StartChildWorkflowExecution)
+        );
+        assert!(!sm.is_done());
+    }
+
+    /// Cancelling in `Created` (start decision never emitted) drops the machine
+    /// straight to `Completed` and emits *no* decisions at all — Go's base
+    /// `Created -> Completed`, net zero, matching the workflow side's fail-fast.
+    #[test]
+    fn test_cancel_in_created_yields_no_decisions() {
+        let mut sm = new_child();
+        sm.cancel();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert_eq!(decision_type(&sm), None);
+        assert!(sm.is_done());
+    }
+
+    /// Pre-start race (hold-and-forward): a cancel in `DecisionSent` (the
+    /// StartChildWorkflowExecution was sent but the child is not yet initiated)
+    /// emits no decision; it advances to `CanceledAfterInitiated` on the
+    /// initiated event, still emits nothing, then to `CanceledAfterStarted` on
+    /// the started event, and only *then* emits the child-only
+    /// `RequestCancelExternalWorkflowExecution`.
+    #[test]
+    fn test_cancel_in_decision_sent_holds_then_forwards_on_started() {
+        let mut sm = new_child();
+        sm.handle_decision_sent(); // Created -> DecisionSent
+        sm.cancel(); // DecisionSent -> CanceledBeforeInitiated
+        assert_eq!(sm.state(), DecisionState::CanceledBeforeInitiated);
+        assert_eq!(decision_type(&sm), None);
+
+        sm.handle_initiated_event(); // -> CanceledAfterInitiated (still no decision)
+        assert_eq!(sm.state(), DecisionState::CanceledAfterInitiated);
+        assert_eq!(decision_type(&sm), None);
+
+        sm.handle_started_event(); // -> CanceledAfterStarted (now forwards the cancel)
+        assert_eq!(sm.state(), DecisionState::CanceledAfterStarted);
+        match sm.get_decision() {
+            Some(d) => {
+                assert_eq!(
+                    d.decision_type,
+                    ProtoDecisionType::RequestCancelExternalWorkflowExecution
+                );
+                match d.attributes {
+                    Some(
+                        DecisionAttributes::RequestCancelExternalWorkflowExecutionDecisionAttributes(
+                            a,
+                        ),
+                    ) => {
+                        assert_eq!(a.domain, "test-domain");
+                        assert!(a.child_workflow_only);
+                        assert_eq!(
+                            a.workflow_execution.map(|we| we.workflow_id),
+                            Some("child-1".to_string())
+                        );
+                    }
+                    other => panic!("unexpected attributes: {other:?}"),
+                }
+            }
+            None => panic!("expected a request-cancel decision from CanceledAfterStarted"),
+        }
+    }
+
+    /// Cancelling a running (Started) child emits the child-only request-cancel
+    /// immediately; once that decision is sent it moves to
+    /// `CancellationDecisionSent`, and the `ChildWorkflowExecutionCanceled`
+    /// history event completes it.
+    #[test]
+    fn test_cancel_after_started_emits_request_cancel() {
+        let mut sm = new_child();
+        sm.handle_decision_sent(); // Created -> DecisionSent
+        sm.handle_initiated_event(); // -> Initiated
+        sm.handle_started_event(); // -> Started
+        assert_eq!(sm.state(), DecisionState::Started);
+        assert_eq!(decision_type(&sm), None);
+
+        sm.cancel(); // Started -> CanceledAfterStarted
+        assert_eq!(sm.state(), DecisionState::CanceledAfterStarted);
+        assert_eq!(
+            decision_type(&sm),
+            Some(ProtoDecisionType::RequestCancelExternalWorkflowExecution)
+        );
+
+        sm.handle_decision_sent(); // -> CancellationDecisionSent
+        assert_eq!(sm.state(), DecisionState::CancellationDecisionSent);
+        assert_eq!(decision_type(&sm), None);
+
+        sm.handle_canceled_event(); // ChildWorkflowExecutionCanceled -> Completed
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert!(sm.is_done());
+    }
+
+    /// Mirrors Go's `handleCancelFailedEvent`: a failed cancel from
+    /// `CancellationDecisionSent` reverts the child to `Started` (it lives on).
+    #[test]
+    fn test_cancel_failed_reverts_to_started() {
+        let mut sm = new_child();
+        sm.handle_decision_sent();
+        sm.handle_initiated_event();
+        sm.handle_started_event();
+        sm.cancel(); // -> CanceledAfterStarted
+        sm.handle_decision_sent(); // -> CancellationDecisionSent
+        sm.handle_cancel_failed_event(); // -> Started
+        assert_eq!(sm.state(), DecisionState::Started);
+    }
+
+    /// Full-replay seeding: `add_initiated_child_workflow` reconstructs the
+    /// machine to `Initiated`; a recorded `ChildWorkflowExecutionCanceled`
+    /// (`handle_child_workflow_closed` -> completion, terminal) drives it done so
+    /// a re-executing `cancel()` cannot re-emit a request-cancel already in
+    /// history.
+    #[test]
+    fn test_replay_seeded_child_canceled_is_terminal() {
+        let mut helper = DecisionsHelper::new();
+        helper.add_initiated_child_workflow("child-1".to_string());
+        let id = DecisionId::new(StateMachineDecisionType::ChildWorkflow, "child-1");
+        assert_eq!(
+            helper.get_decision(&id).unwrap().state(),
+            DecisionState::Initiated
+        );
+
+        // Drive Initiated -> Started, then the canceled event to terminal.
+        helper.handle_child_workflow_started("child-1");
+        helper.handle_child_workflow_closed("child-1");
+        let sm = helper.get_decision(&id).unwrap();
+        assert_eq!(sm.state(), DecisionState::Completed);
+        assert!(sm.is_done());
+        assert!(sm.get_decision().is_none());
+
+        // A re-executing workflow's cancel() on the seeded machine is a no-op.
+        sm.cancel();
+        assert!(sm.get_decision().is_none());
+        assert!(helper.get_pending_decisions().is_empty());
     }
 }
