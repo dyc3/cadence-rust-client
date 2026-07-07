@@ -14,11 +14,12 @@ use std::sync::Arc;
 
 use crabdance_proto::shared::{
     ActivityTaskCancelRequestedEventAttributes, ActivityTaskCanceledEventAttributes,
-    ActivityTaskScheduledEventAttributes, ActivityTaskStartedEventAttributes, ActivityType,
-    DecisionTaskCompletedEventAttributes, DecisionTaskScheduledEventAttributes,
-    DecisionTaskStartedEventAttributes, EventAttributes, EventType, HistoryEvent, TaskList,
-    TaskListKind, WorkflowExecutionCanceledEventAttributes,
-    WorkflowExecutionStartedEventAttributes, WorkflowType,
+    ActivityTaskCompletedEventAttributes, ActivityTaskScheduledEventAttributes,
+    ActivityTaskStartedEventAttributes, ActivityType, DecisionTaskCompletedEventAttributes,
+    DecisionTaskScheduledEventAttributes, DecisionTaskStartedEventAttributes, EventAttributes,
+    EventType, HistoryEvent, TaskList, TaskListKind, WorkflowExecutionCanceledEventAttributes,
+    WorkflowExecutionCompletedEventAttributes, WorkflowExecutionStartedEventAttributes,
+    WorkflowType,
 };
 use crabdance_worker::registry::{Registry, Workflow, WorkflowError, WorkflowRegistry};
 use crabdance_worker::replayer::WorkflowReplayer;
@@ -291,6 +292,239 @@ async fn test_cancelled_workflow_history_replays_clean() {
         report.is_deterministic(),
         "a history closing in WorkflowExecutionCanceled must replay clean \
          (CancelWorkflowExecution round-trips): {:?}",
+        report.outcome
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Post-cancel completed-result replay (issue #181).
+//
+// A slow activity *completes* (with a payload) at an event id after the
+// `WorkflowExecutionCancelRequested`. The workflow swallows the cancel — it runs
+// the activity in a disconnected scope, which has no inbound cancel edge from the
+// root, so the workflow-level cancellation never reaches it — and returns the
+// activity's result, closing with `CompleteWorkflowExecution`.
+//
+// This exercises `CancelGate::blocks_result` end-to-end: the recorded completion
+// post-dates the cancel request, so it is *held back* until the cancellation is
+// delivered at the quiesce point, then *released* and consumed. A re-execution
+// can therefore never observe the post-cancel result before observing the
+// cancellation itself, and — crucially — no `RequestCancelActivity` decision is
+// emitted (the activity is disconnected), so the history replays clean.
+// ---------------------------------------------------------------------------
+
+const SWALLOW_WORKFLOW_TYPE: &str = "SwallowedCancelActivityWorkflow";
+
+/// The activity result recorded in history and returned by the workflow.
+const SWALLOW_RESULT: &[u8] = b"done";
+
+/// Runs the activity in a disconnected scope so the workflow-level cancellation
+/// does not cascade into it, then returns its (post-cancel) result unchanged —
+/// swallowing the cancel and completing normally.
+#[derive(Clone)]
+struct SwallowedCancelActivityWorkflow;
+
+impl Workflow for SwallowedCancelActivityWorkflow {
+    fn execute(
+        &self,
+        ctx: crabdance_workflow::context::WorkflowContext,
+        _input: Option<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, WorkflowError>> + Send>> {
+        Box::pin(async move {
+            let cleanup = ctx.new_disconnected_scope();
+            let out = cleanup
+                .execute_activity(
+                    "slow_activity",
+                    None,
+                    crabdance_core::ActivityOptions::default(),
+                )
+                .await?;
+            Ok(out)
+        })
+    }
+}
+
+/// A full recorded history where the activity completes *after* the cancel
+/// request: task 1 schedules and starts the activity; a cancel request lands
+/// (event 7); the activity then completes with a payload (event 8, post-cancel);
+/// task 2 closes the workflow with `WorkflowExecutionCompleted` carrying that
+/// payload.
+fn swallowed_cancel_history() -> Vec<HistoryEvent> {
+    let t1 = 2_000_000_000_000i64;
+    let t2 = 3_000_000_000_000i64;
+
+    vec![
+        event(
+            1,
+            EventType::WorkflowExecutionStarted,
+            t1,
+            Some(EventAttributes::WorkflowExecutionStartedEventAttributes(
+                Box::new(WorkflowExecutionStartedEventAttributes {
+                    workflow_type: Some(WorkflowType {
+                        name: SWALLOW_WORKFLOW_TYPE.to_string(),
+                    }),
+                    task_list: Some(task_list()),
+                    execution_start_to_close_timeout_seconds: 10,
+                    task_start_to_close_timeout_seconds: 10,
+                    identity: "test-identity".to_string(),
+                    ..Default::default()
+                }),
+            )),
+        ),
+        event(
+            2,
+            EventType::DecisionTaskScheduled,
+            t1,
+            Some(EventAttributes::DecisionTaskScheduledEventAttributes(
+                Box::new(DecisionTaskScheduledEventAttributes {
+                    task_list: Some(task_list()),
+                    start_to_close_timeout_seconds: 10,
+                    ..Default::default()
+                }),
+            )),
+        ),
+        event(
+            3,
+            EventType::DecisionTaskStarted,
+            t1,
+            Some(EventAttributes::DecisionTaskStartedEventAttributes(
+                Box::new(DecisionTaskStartedEventAttributes {
+                    scheduled_event_id: 2,
+                    ..Default::default()
+                }),
+            )),
+        ),
+        event(
+            4,
+            EventType::DecisionTaskCompleted,
+            t1,
+            Some(EventAttributes::DecisionTaskCompletedEventAttributes(
+                Box::new(DecisionTaskCompletedEventAttributes {
+                    scheduled_event_id: 2,
+                    started_event_id: 3,
+                    binary_checksum: "checksum".to_string(),
+                    ..Default::default()
+                }),
+            )),
+        ),
+        event(
+            5,
+            EventType::ActivityTaskScheduled,
+            t1,
+            Some(EventAttributes::ActivityTaskScheduledEventAttributes(
+                Box::new(ActivityTaskScheduledEventAttributes {
+                    activity_id: "0".to_string(),
+                    activity_type: Some(ActivityType {
+                        name: "slow_activity".to_string(),
+                    }),
+                    task_list: Some(task_list()),
+                    decision_task_completed_event_id: 4,
+                    ..Default::default()
+                }),
+            )),
+        ),
+        event(
+            6,
+            EventType::ActivityTaskStarted,
+            t1,
+            Some(EventAttributes::ActivityTaskStartedEventAttributes(
+                Box::new(ActivityTaskStartedEventAttributes {
+                    scheduled_event_id: 5,
+                    ..Default::default()
+                }),
+            )),
+        ),
+        // The cancel request lands while the activity is still in flight...
+        event(7, EventType::WorkflowExecutionCancelRequested, t2, None),
+        // ...then the activity completes with a payload — a result recorded
+        // *after* the cancel request (event 8 > event 7).
+        event(
+            8,
+            EventType::ActivityTaskCompleted,
+            t2,
+            Some(EventAttributes::ActivityTaskCompletedEventAttributes(
+                Box::new(ActivityTaskCompletedEventAttributes {
+                    result: Some(SWALLOW_RESULT.to_vec()),
+                    scheduled_event_id: 5,
+                    started_event_id: 6,
+                    identity: "test-identity".to_string(),
+                }),
+            )),
+        ),
+        event(
+            9,
+            EventType::DecisionTaskScheduled,
+            t2,
+            Some(EventAttributes::DecisionTaskScheduledEventAttributes(
+                Box::new(DecisionTaskScheduledEventAttributes {
+                    task_list: Some(task_list()),
+                    start_to_close_timeout_seconds: 10,
+                    ..Default::default()
+                }),
+            )),
+        ),
+        event(
+            10,
+            EventType::DecisionTaskStarted,
+            t2,
+            Some(EventAttributes::DecisionTaskStartedEventAttributes(
+                Box::new(DecisionTaskStartedEventAttributes {
+                    scheduled_event_id: 9,
+                    ..Default::default()
+                }),
+            )),
+        ),
+        event(
+            11,
+            EventType::DecisionTaskCompleted,
+            t2,
+            Some(EventAttributes::DecisionTaskCompletedEventAttributes(
+                Box::new(DecisionTaskCompletedEventAttributes {
+                    scheduled_event_id: 9,
+                    started_event_id: 10,
+                    binary_checksum: "checksum".to_string(),
+                    ..Default::default()
+                }),
+            )),
+        ),
+        // The workflow swallowed the cancel and returned the activity's result.
+        event(
+            12,
+            EventType::WorkflowExecutionCompleted,
+            t2,
+            Some(EventAttributes::WorkflowExecutionCompletedEventAttributes(
+                Box::new(WorkflowExecutionCompletedEventAttributes {
+                    result: Some(SWALLOW_RESULT.to_vec()),
+                    decision_task_completed_event_id: 11,
+                }),
+            )),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn test_post_cancel_completed_result_replays_clean() {
+    let registry = Arc::new(WorkflowRegistry::new());
+    registry.register_workflow(
+        SWALLOW_WORKFLOW_TYPE,
+        Box::new(SwallowedCancelActivityWorkflow),
+    );
+    let replayer = WorkflowReplayer::new(registry);
+
+    let report = replayer
+        .replay_history("wf-swallow", "run-1", swallowed_cancel_history())
+        .await;
+
+    assert_eq!(report.workflow_type, SWALLOW_WORKFLOW_TYPE);
+    // The activity completion post-dates the cancel request, so it is held back
+    // until the cancellation is delivered at the quiesce point and then released.
+    // If the gate served it early (before observing the cancel) or the cascade
+    // emitted a spurious RequestCancelActivity, the decision stream would diverge
+    // from this history and the replay would be flagged non-deterministic.
+    assert!(
+        report.is_deterministic(),
+        "a post-cancel activity completion, swallowed and returned, must replay clean \
+         (held back then released): {:?}",
         report.outcome
     );
 }
