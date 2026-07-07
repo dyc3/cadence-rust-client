@@ -66,3 +66,19 @@ for report in reports.iter().filter(|r| !r.is_deterministic()) {
 
 Run this in CI against a sampling query before promoting a workflow change, and
 fail the build if any report is non-deterministic.
+
+## In-process replay harness (unit tests)
+
+For a lightweight, offline determinism gate that does not need a `HistorySource`
+or a real Cadence history, use `crabdance_testsuite::replay_workflow`. It drives a
+workflow against a `RecordedHistory` (recorded results + the expected schedulable
+command sequence + optional terminal outcome) and returns a `ReplayError` on any
+command-sequence or terminal-outcome divergence. This is the in-crate entry point
+for gating workflow-code determinism in CI unit tests.
+
+> **Removed (issue #173):** `crabdance_testsuite::suite` previously exported no-op
+> `WorkflowReplayer` / `WorkflowShadower` / `WorkflowHistory` stubs whose replay
+> methods returned `Ok(())` without doing any work — a divergent history replayed
+> through them gave a false green pass. They were deleted. Use
+> `crabdance_testsuite::replay_workflow` for in-process replay, or the worker's
+> `WorkflowReplayer` / `WorkflowShadower` (above) for history-driven replay.
