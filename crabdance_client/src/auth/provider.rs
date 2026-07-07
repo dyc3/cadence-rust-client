@@ -45,3 +45,41 @@ pub trait AuthProvider: Send + Sync {
 
 /// Type alias for boxed auth provider
 pub type BoxedAuthProvider = Arc<dyn AuthProvider>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Current unix time in seconds, matching `is_expired`'s internal clock.
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn test_is_expired_not_yet_expired_returns_false() {
+        // Expires well beyond now + buffer: not expired.
+        let token = AuthToken::new("t".to_string(), now_secs() + 1_000);
+        assert!(!token.is_expired(60));
+    }
+
+    #[test]
+    fn test_is_expired_exactly_at_buffer_boundary_returns_true() {
+        // expires_at - buffer == now, so the `<=` boundary counts as expired.
+        // Using now + buffer keeps this robust even if the wall clock advances
+        // a tick between capture and the check (now' >= now only strengthens
+        // the `<=`).
+        let buffer = 60;
+        let token = AuthToken::new("t".to_string(), now_secs() + buffer);
+        assert!(token.is_expired(buffer));
+    }
+
+    #[test]
+    fn test_is_expired_past_expiry_returns_true() {
+        // Already expired even with a zero buffer.
+        let token = AuthToken::new("t".to_string(), now_secs() - 100);
+        assert!(token.is_expired(0));
+    }
+}
