@@ -36,3 +36,7 @@ chrono = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 rsa = { workspace = true, features = ["pem"] }
 rand = { workspace = true }
+# `test-util` enables tokio's paused-clock test runtime (`start_paused`), used to
+# assert retry-loop backoff pacing deterministically without real sleeps. Kept a
+# dev-dependency so the feature does not leak to downstream library consumers.
+tokio = { workspace = true, features = ["full", "test-util"] }
