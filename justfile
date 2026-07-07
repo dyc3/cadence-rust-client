@@ -46,6 +46,10 @@ test-search-attributes-memo:
 test-smaller-scenarios:
     cargo test -p crabdance --features integration --test smaller_scenarios_integration -- --test-threads=1 --nocapture
 
+# Run the live through-the-worker resources test (#202)
+test-resources-sqlite:
+    cargo test -p crabdance --features integration --test resources_deadpool_sqlite_integration -- --test-threads=1 --nocapture
+
 # Run all integration tests (alias for `integration`)
 test-all-integration: integration
 
