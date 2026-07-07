@@ -54,6 +54,10 @@ test-resources-sqlite:
 test-graceful-stop:
     cargo test -p crabdance --features integration --test graceful_stop_integration -- --test-threads=1 --nocapture
 
+# Run sticky-cache eviction recovery regression test (#204)
+test-sticky-cache-eviction:
+    cargo test -p crabdance --features integration --test sticky_cache_eviction_integration -- --test-threads=1 --nocapture
+
 # Run all integration tests (alias for `integration`)
 test-all-integration: integration
 
