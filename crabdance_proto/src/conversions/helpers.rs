@@ -28,11 +28,19 @@ pub(super) fn timestamp_to_nanos(ts: prost_types::Timestamp) -> Option<i64> {
     Some(ts.seconds * 1_000_000_000 + ts.nanos as i64)
 }
 
-/// Convert nanoseconds to protobuf Timestamp
+/// Convert nanoseconds to protobuf Timestamp.
+///
+/// The protobuf `Timestamp` contract requires `nanos` to be in `0..=999_999_999`
+/// even when `seconds` is negative (google/protobuf/timestamp.proto). Truncating
+/// division (`/` and `%`) rounds toward zero, so a pre-epoch input like
+/// `-500_000_000` would yield `{seconds: 0, nanos: -500_000_000}` — a malformed
+/// wire value the server rejects. Euclidean division floors toward negative
+/// infinity, keeping the remainder non-negative: `-500_000_000` correctly becomes
+/// `{seconds: -1, nanos: 500_000_000}`, which round-trips back to the original.
 pub(super) fn nanos_to_timestamp(nanos: i64) -> Option<prost_types::Timestamp> {
     Some(prost_types::Timestamp {
-        seconds: nanos / 1_000_000_000,
-        nanos: (nanos % 1_000_000_000) as i32,
+        seconds: nanos.div_euclid(1_000_000_000),
+        nanos: nanos.rem_euclid(1_000_000_000) as i32,
     })
 }
 
@@ -677,6 +685,231 @@ mod enum_roundtrip_tests {
         assert_eq!(
             decision_task_failed_cause_from_pb(pb::DecisionTaskFailedCause::BadBinary as i32),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod scalar_helper_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    // ------------------------------------------------------------------
+    // Timestamp <-> nanos (issue #170)
+    // ------------------------------------------------------------------
+
+    /// Every returned `Timestamp` must satisfy the protobuf contract: `nanos` in
+    /// `0..=999_999_999`, regardless of the sign of `seconds`.
+    #[test]
+    fn test_nanos_to_timestamp_normalizes_nanos_into_valid_range() {
+        let cases = [
+            0_i64,
+            1,
+            999_999_999,
+            1_000_000_000,
+            1_500_000_000,
+            -1,
+            -500_000_000,
+            -999_999_999,
+            -1_000_000_000,
+            -1_500_000_000,
+            i64::MAX,
+            i64::MIN,
+        ];
+        for nanos in cases {
+            let ts = nanos_to_timestamp(nanos).unwrap();
+            assert!(
+                (0..=999_999_999).contains(&ts.nanos),
+                "nanos_to_timestamp({nanos}) produced out-of-range nanos {}",
+                ts.nanos,
+            );
+        }
+    }
+
+    /// The pre-epoch case from issue #170: `-500_000_000` must become
+    /// `{seconds: -1, nanos: 500_000_000}`, not the malformed
+    /// `{seconds: 0, nanos: -500_000_000}`.
+    #[test]
+    fn test_nanos_to_timestamp_pre_epoch_is_spec_compliant() {
+        let ts = nanos_to_timestamp(-500_000_000).unwrap();
+        assert_eq!(ts.seconds, -1);
+        assert_eq!(ts.nanos, 500_000_000);
+    }
+
+    #[test]
+    fn test_nanos_to_timestamp_zero_and_positive_boundaries() {
+        assert_eq!(
+            nanos_to_timestamp(0).unwrap(),
+            prost_types::Timestamp {
+                seconds: 0,
+                nanos: 0
+            }
+        );
+        // Just under one second stays in the zeroth second.
+        assert_eq!(
+            nanos_to_timestamp(999_999_999).unwrap(),
+            prost_types::Timestamp {
+                seconds: 0,
+                nanos: 999_999_999
+            }
+        );
+        // Exactly one second rolls into seconds=1, nanos=0.
+        assert_eq!(
+            nanos_to_timestamp(1_000_000_000).unwrap(),
+            prost_types::Timestamp {
+                seconds: 1,
+                nanos: 0
+            }
+        );
+    }
+
+    /// Round-trip `nanos -> Timestamp -> nanos` for pre- and post-epoch values.
+    #[test]
+    fn test_nanos_timestamp_roundtrip() {
+        for nanos in [
+            0_i64,
+            1,
+            999_999_999,
+            1_000_000_000,
+            1_600_000_000_123_456_789,
+            -1,
+            -500_000_000,
+            -999_999_999,
+            -1_000_000_000,
+            -1_600_000_000_123_456_789,
+        ] {
+            let ts = nanos_to_timestamp(nanos).unwrap();
+            assert_eq!(
+                timestamp_to_nanos(ts),
+                Some(nanos),
+                "nanos {nanos} must survive the Timestamp round-trip",
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // seconds <-> Duration truncation (issue #190)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_seconds_to_duration_none_and_some() {
+        assert_eq!(seconds_to_duration(None), None);
+        assert_eq!(
+            seconds_to_duration(Some(42)),
+            Some(prost_types::Duration {
+                seconds: 42,
+                nanos: 0
+            })
+        );
+    }
+
+    /// `duration_to_seconds` narrows the wire `i64` seconds to `i32`; the cast
+    /// truncates (wraps) rather than saturating. Pin that behaviour so a future
+    /// change to saturating/clamping is a conscious decision, not a silent one.
+    #[test]
+    fn test_duration_to_seconds_i64_to_i32_truncation() {
+        assert_eq!(duration_to_seconds(None), None);
+        // In range: passes through unchanged.
+        assert_eq!(
+            duration_to_seconds(Some(prost_types::Duration {
+                seconds: 100,
+                nanos: 0
+            })),
+            Some(100)
+        );
+        // Out of i32 range: `i32::MAX as i64 + 1` wraps to `i32::MIN`.
+        assert_eq!(
+            duration_to_seconds(Some(prost_types::Duration {
+                seconds: i32::MAX as i64 + 1,
+                nanos: 0
+            })),
+            Some(i32::MIN)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Payload nil-vs-empty (issue #190)
+    // ------------------------------------------------------------------
+
+    /// `bytes_to_payload(None)` must stay `None` (nil on the wire) while
+    /// `Some(vec![])` becomes an empty-but-present `Payload`. The Go server
+    /// distinguishes nil from empty, so this distinction must not collapse.
+    #[test]
+    fn test_bytes_to_payload_nil_vs_empty() {
+        assert_eq!(bytes_to_payload(None), None);
+        assert_eq!(
+            bytes_to_payload(Some(vec![])),
+            Some(pb::Payload { data: vec![] })
+        );
+        assert_eq!(
+            bytes_to_payload(Some(b"data".to_vec())),
+            Some(pb::Payload {
+                data: b"data".to_vec()
+            })
+        );
+    }
+
+    #[test]
+    fn test_payload_to_bytes_nil_vs_empty() {
+        assert_eq!(payload_to_bytes(None), None);
+        assert_eq!(
+            payload_to_bytes(Some(pb::Payload { data: vec![] })),
+            Some(vec![])
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Memo / Header / SearchAttributes converters (issue #190)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_memo_roundtrip() {
+        let memo = api_types::Memo {
+            fields: HashMap::from([("k".to_string(), b"v".to_vec())]),
+        };
+        let back = pb_memo_to_api(api_memo_to_pb(memo.clone()));
+        assert_eq!(back, memo);
+    }
+
+    #[test]
+    fn test_header_roundtrip() {
+        let header = api_types::Header {
+            fields: HashMap::from([("traceparent".to_string(), b"00-abc".to_vec())]),
+        };
+        let back = pb_header_to_api(api_header_to_pb(header.clone()));
+        assert_eq!(back, header);
+    }
+
+    #[test]
+    fn test_search_attributes_roundtrip() {
+        let sa = api_types::SearchAttributes {
+            indexed_fields: HashMap::from([("CustomKey".to_string(), b"\"val\"".to_vec())]),
+        };
+        let back = pb_search_attributes_to_api(api_search_attributes_to_pb(sa.clone()));
+        assert_eq!(back, sa);
+    }
+
+    // ------------------------------------------------------------------
+    // failure_to_details (nil-vs-empty details)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_failure_to_details_empty_is_none() {
+        assert_eq!(failure_to_details(None), None);
+        assert_eq!(
+            failure_to_details(Some(pb::Failure {
+                reason: "boom".to_string(),
+                details: vec![],
+            })),
+            None
+        );
+        assert_eq!(
+            failure_to_details(Some(pb::Failure {
+                reason: "boom".to_string(),
+                details: b"stack".to_vec(),
+            })),
+            Some(b"stack".to_vec())
         );
     }
 }
