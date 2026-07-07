@@ -250,3 +250,53 @@ impl From<pb::RecordActivityTaskHeartbeatByIdResponse>
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #190: `RecordActivityTaskHeartbeat` maps its fields and preserves the
+    /// nil-vs-empty distinction on `details` — `None` stays nil on the wire,
+    /// `Some(vec![])` becomes an empty-but-present payload.
+    #[test]
+    fn test_record_heartbeat_request_field_mapping() {
+        let with_details = api::RecordActivityTaskHeartbeatRequest {
+            task_token: b"token".to_vec(),
+            details: Some(b"progress".to_vec()),
+            identity: "worker-1".to_string(),
+        };
+        let pb: pb::RecordActivityTaskHeartbeatRequest = with_details.into();
+        assert_eq!(pb.task_token, b"token");
+        assert_eq!(pb.details.unwrap().data, b"progress");
+        assert_eq!(pb.identity, "worker-1");
+
+        // None details -> nil payload.
+        let no_details = api::RecordActivityTaskHeartbeatRequest {
+            task_token: b"token".to_vec(),
+            details: None,
+            identity: String::new(),
+        };
+        let pb: pb::RecordActivityTaskHeartbeatRequest = no_details.into();
+        assert_eq!(pb.details, None);
+
+        // Some(empty) details -> present-but-empty payload.
+        let empty_details = api::RecordActivityTaskHeartbeatRequest {
+            task_token: b"token".to_vec(),
+            details: Some(vec![]),
+            identity: String::new(),
+        };
+        let pb: pb::RecordActivityTaskHeartbeatRequest = empty_details.into();
+        assert_eq!(pb.details, Some(pb::Payload { data: vec![] }));
+    }
+
+    /// The heartbeat response carries `cancel_requested` back to the caller.
+    #[test]
+    fn test_record_heartbeat_response_mapping() {
+        let api: api::RecordActivityTaskHeartbeatResponse =
+            pb::RecordActivityTaskHeartbeatResponse {
+                cancel_requested: true,
+            }
+            .into();
+        assert!(api.cancel_requested);
+    }
+}

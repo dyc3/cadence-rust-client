@@ -283,3 +283,217 @@ impl From<api::FailoverDomainRequest> for pb::FailoverDomainRequest {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn base_register_request() -> api::RegisterDomainRequest {
+        api::RegisterDomainRequest {
+            name: "d".to_string(),
+            description: None,
+            owner_email: "o@example.com".to_string(),
+            workflow_execution_retention_period_in_days: 3,
+            emit_metric: None,
+            clusters: Vec::new(),
+            active_cluster_name: "primary".to_string(),
+            data: HashMap::new(),
+            security_token: None,
+            is_global_domain: None,
+            history_archival_status: None,
+            history_archival_uri: None,
+            visibility_archival_status: None,
+            visibility_archival_uri: None,
+        }
+    }
+
+    /// Local domain with no clusters: `active_cluster_name` must be blanked, or
+    /// Cadence's persistence layer rejects the register (the `!is_global &&
+    /// clusters.is_empty()` branch).
+    #[test]
+    fn test_register_local_empty_clusters_blanks_active_cluster() {
+        let req = base_register_request();
+        let pb: pb::RegisterDomainRequest = req.into();
+
+        assert!(!pb.is_global_domain);
+        assert_eq!(pb.active_cluster_name, "");
+        assert_eq!(
+            pb.workflow_execution_retention_period.unwrap().seconds,
+            3 * 86400
+        );
+    }
+
+    /// Global domain: `active_cluster_name` is preserved (the `is_global` branch).
+    #[test]
+    fn test_register_global_preserves_active_cluster() {
+        let req = api::RegisterDomainRequest {
+            is_global_domain: Some(true),
+            ..base_register_request()
+        };
+        let pb: pb::RegisterDomainRequest = req.into();
+
+        assert!(pb.is_global_domain);
+        assert_eq!(pb.active_cluster_name, "primary");
+    }
+
+    /// Local domain WITH clusters: `active_cluster_name` is preserved (the
+    /// `!clusters.is_empty()` branch), and the cluster list carries through.
+    #[test]
+    fn test_register_local_with_clusters_preserves_active_cluster() {
+        let req = api::RegisterDomainRequest {
+            is_global_domain: Some(false),
+            clusters: vec![api::ClusterReplicationConfiguration {
+                cluster_name: "primary".to_string(),
+            }],
+            ..base_register_request()
+        };
+        let pb: pb::RegisterDomainRequest = req.into();
+
+        assert!(!pb.is_global_domain);
+        assert_eq!(pb.active_cluster_name, "primary");
+        assert_eq!(pb.clusters.len(), 1);
+        assert_eq!(pb.clusters[0].cluster_name, "primary");
+    }
+
+    fn empty_update_request() -> api::UpdateDomainRequest {
+        api::UpdateDomainRequest {
+            name: Some("d".to_string()),
+            uuid: None,
+            updated_info: None,
+            configuration: None,
+            replication_configuration: None,
+            security_token: None,
+            delete_bad_binary: None,
+        }
+    }
+
+    /// An update touching no section produces no `update_mask` — the server must
+    /// not interpret it as touching every field.
+    #[test]
+    fn test_update_domain_empty_produces_no_mask() {
+        let pb: pb::UpdateDomainRequest = empty_update_request().into();
+        assert_eq!(pb.update_mask, None);
+    }
+
+    #[test]
+    fn test_update_domain_updated_info_mask() {
+        let req = api::UpdateDomainRequest {
+            updated_info: Some(api::UpdateDomainInfo {
+                description: "desc".to_string(),
+                owner_email: "o@example.com".to_string(),
+                data: HashMap::from([("k".to_string(), "v".to_string())]),
+            }),
+            ..empty_update_request()
+        };
+        let pb: pb::UpdateDomainRequest = req.into();
+        assert_eq!(
+            pb.update_mask.unwrap().paths,
+            vec!["description", "owner_email", "data"]
+        );
+    }
+
+    #[test]
+    fn test_update_domain_configuration_mask() {
+        let req = api::UpdateDomainRequest {
+            configuration: Some(api::DomainConfiguration {
+                workflow_execution_retention_period_in_days: 7,
+                emit_metric: false,
+                history_archival_status: Some(api::ArchivalStatus::Enabled),
+                history_archival_uri: "s3://h".to_string(),
+                visibility_archival_status: Some(api::ArchivalStatus::Disabled),
+                visibility_archival_uri: "s3://v".to_string(),
+            }),
+            ..empty_update_request()
+        };
+        let pb: pb::UpdateDomainRequest = req.into();
+        assert_eq!(
+            pb.update_mask.unwrap().paths,
+            vec![
+                "workflow_execution_retention_period",
+                "history_archival_status",
+                "history_archival_uri",
+                "visibility_archival_status",
+                "visibility_archival_uri",
+            ]
+        );
+        assert_eq!(
+            pb.workflow_execution_retention_period.unwrap().seconds,
+            7 * 86400
+        );
+    }
+
+    #[test]
+    fn test_update_domain_replication_mask() {
+        let req = api::UpdateDomainRequest {
+            replication_configuration: Some(api::DomainReplicationConfiguration {
+                active_cluster_name: "primary".to_string(),
+                clusters: vec![api::ClusterReplicationConfiguration {
+                    cluster_name: "primary".to_string(),
+                }],
+            }),
+            ..empty_update_request()
+        };
+        let pb: pb::UpdateDomainRequest = req.into();
+        assert_eq!(
+            pb.update_mask.unwrap().paths,
+            vec!["active_cluster_name", "clusters"]
+        );
+    }
+
+    #[test]
+    fn test_update_domain_delete_bad_binary_mask() {
+        let req = api::UpdateDomainRequest {
+            delete_bad_binary: Some("checksum-1".to_string()),
+            ..empty_update_request()
+        };
+        let pb: pb::UpdateDomainRequest = req.into();
+        assert_eq!(pb.update_mask.unwrap().paths, vec!["delete_bad_binary"]);
+        assert_eq!(pb.delete_bad_binary, "checksum-1");
+    }
+
+    /// All sections populated: the mask concatenates each section's paths in
+    /// order.
+    #[test]
+    fn test_update_domain_all_sections_mask() {
+        let req = api::UpdateDomainRequest {
+            updated_info: Some(api::UpdateDomainInfo {
+                description: "desc".to_string(),
+                owner_email: "o@example.com".to_string(),
+                data: HashMap::new(),
+            }),
+            configuration: Some(api::DomainConfiguration {
+                workflow_execution_retention_period_in_days: 7,
+                emit_metric: false,
+                history_archival_status: None,
+                history_archival_uri: String::new(),
+                visibility_archival_status: None,
+                visibility_archival_uri: String::new(),
+            }),
+            replication_configuration: Some(api::DomainReplicationConfiguration {
+                active_cluster_name: "primary".to_string(),
+                clusters: Vec::new(),
+            }),
+            delete_bad_binary: Some("checksum-1".to_string()),
+            ..empty_update_request()
+        };
+        let pb: pb::UpdateDomainRequest = req.into();
+        assert_eq!(
+            pb.update_mask.unwrap().paths,
+            vec![
+                "description",
+                "owner_email",
+                "data",
+                "workflow_execution_retention_period",
+                "history_archival_status",
+                "history_archival_uri",
+                "visibility_archival_status",
+                "visibility_archival_uri",
+                "active_cluster_name",
+                "clusters",
+                "delete_bad_binary",
+            ]
+        );
+    }
+}

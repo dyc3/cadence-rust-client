@@ -409,6 +409,20 @@ impl From<pb::WorkflowExecutionTimedOutEventAttributes>
     }
 }
 
+/// Narrowing is intentional (issue #171). The wire
+/// `WorkflowExecutionContinuedAsNewEventAttributes` carries ~15 fields
+/// (workflow_type, task_list, input, the timeouts, failure,
+/// last_completion_result, header, memo, search_attributes, ...), but the only
+/// consumer of a ContinuedAsNew *close* event is the workflow-result resolver,
+/// which reads `new_execution_run_id` to follow the continue-as-new / cron /
+/// retry chain to its terminal run and fetch that run's result. This mirrors the
+/// Go client, whose `GetWorkflowResult` path reads solely
+/// `GetNewExecutionRunId()` for this event
+/// (`internal/internal_workflow_client.go`); the other fields describe the *new*
+/// run's configuration and are instead read off the new run's
+/// `WorkflowExecutionStarted` event. Carrying them here would be dead weight, so
+/// they are dropped. The `test_continued_as_new_drops_new_run_config_fields`
+/// test pins exactly which field survives so the drop stays explicit.
 impl From<pb::WorkflowExecutionContinuedAsNewEventAttributes>
     for api_types::WorkflowExecutionContinuedAsNewEventAttributes
 {
@@ -1506,5 +1520,401 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Issue #171: the ContinuedAsNew *close* event intentionally narrows to just
+    /// `new_execution_run_id`. Construct a fully-populated wire event and assert
+    /// that the single surviving field carries through — the other ~14 fields are
+    /// dropped by design (see the doc comment on the `From` impl). If a field is
+    /// ever added to the domain struct, this test must be updated deliberately.
+    #[test]
+    fn test_continued_as_new_drops_new_run_config_fields() {
+        let pb = pb::WorkflowExecutionContinuedAsNewEventAttributes {
+            new_execution_run_id: "next-run".to_string(),
+            workflow_type: Some(pb::WorkflowType {
+                name: "wf".to_string(),
+            }),
+            task_list: Some(pb::TaskList {
+                name: "tl".to_string(),
+                kind: 0,
+            }),
+            input: Some(pb::Payload {
+                data: b"input".to_vec(),
+            }),
+            execution_start_to_close_timeout: Some(prost_types::Duration {
+                seconds: 100,
+                nanos: 0,
+            }),
+            task_start_to_close_timeout: Some(prost_types::Duration {
+                seconds: 10,
+                nanos: 0,
+            }),
+            decision_task_completed_event_id: 42,
+            backoff_start_interval: Some(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            }),
+            initiator: pb::ContinueAsNewInitiator::CronSchedule as i32,
+            failure: Some(pb::Failure {
+                reason: "boom".to_string(),
+                details: b"stack".to_vec(),
+            }),
+            last_completion_result: Some(pb::Payload {
+                data: b"last".to_vec(),
+            }),
+            header: Some(pb::Header {
+                fields: HashMap::from([(
+                    "traceparent".to_string(),
+                    pb::Payload {
+                        data: b"00-abc".to_vec(),
+                    },
+                )]),
+            }),
+            memo: Some(pb::Memo {
+                fields: HashMap::from([(
+                    "memo-key".to_string(),
+                    pb::Payload {
+                        data: b"memo-val".to_vec(),
+                    },
+                )]),
+            }),
+            search_attributes: Some(pb::SearchAttributes {
+                indexed_fields: HashMap::from([(
+                    "sa-key".to_string(),
+                    pb::Payload {
+                        data: b"sa-val".to_vec(),
+                    },
+                )]),
+            }),
+            ..Default::default()
+        };
+
+        let api: api_types::WorkflowExecutionContinuedAsNewEventAttributes = pb.into();
+
+        // The single field the resolver needs, to follow the chain, survives.
+        assert_eq!(api.new_execution_run_id, "next-run");
+        // The domain struct has exactly one field; this equality pins that the
+        // conversion carries nothing else. Adding a field forces revisiting this.
+        assert_eq!(
+            api,
+            api_types::WorkflowExecutionContinuedAsNewEventAttributes {
+                new_execution_run_id: "next-run".to_string(),
+            }
+        );
+    }
+
+    /// Issue #188: exhaustive `(Attributes, EventType)` table. Every history-event
+    /// attribute variant maps to its own `EventType`; a transposed arm (e.g.
+    /// swapping `ChildWorkflowExecutionFailed`/`TimedOut`) would compile clean
+    /// under the function's wildcard but is caught here.
+    ///
+    /// Cross-check with `tests/event_type_discriminants.rs`: both this table and
+    /// that test cover the full contiguous Thrift discriminant range `0..=41`
+    /// (42 event types). The `_assert_attributes_exhaustive` guard below is
+    /// compiler-enforced (no wildcard), so adding a wire attribute variant fails
+    /// to compile until this table gains its row — and adding the paired
+    /// `EventType` variant breaks the discriminants test's own exhaustiveness
+    /// guard. The two therefore cannot drift apart.
+    #[test]
+    fn test_pb_attributes_to_event_type_full_table() {
+        use api_types::EventType as E;
+        use pb::history_event::Attributes as A;
+
+        // (attributes variant with default payload, expected EventType)
+        let table: Vec<(A, E)> = vec![
+            (
+                A::WorkflowExecutionStartedEventAttributes(Default::default()),
+                E::WorkflowExecutionStarted,
+            ),
+            (
+                A::WorkflowExecutionCompletedEventAttributes(Default::default()),
+                E::WorkflowExecutionCompleted,
+            ),
+            (
+                A::WorkflowExecutionFailedEventAttributes(Default::default()),
+                E::WorkflowExecutionFailed,
+            ),
+            (
+                A::WorkflowExecutionTimedOutEventAttributes(Default::default()),
+                E::WorkflowExecutionTimedOut,
+            ),
+            (
+                A::DecisionTaskScheduledEventAttributes(Default::default()),
+                E::DecisionTaskScheduled,
+            ),
+            (
+                A::DecisionTaskStartedEventAttributes(Default::default()),
+                E::DecisionTaskStarted,
+            ),
+            (
+                A::DecisionTaskCompletedEventAttributes(Default::default()),
+                E::DecisionTaskCompleted,
+            ),
+            (
+                A::DecisionTaskTimedOutEventAttributes(Default::default()),
+                E::DecisionTaskTimedOut,
+            ),
+            (
+                A::DecisionTaskFailedEventAttributes(Default::default()),
+                E::DecisionTaskFailed,
+            ),
+            (
+                A::ActivityTaskScheduledEventAttributes(Default::default()),
+                E::ActivityTaskScheduled,
+            ),
+            (
+                A::ActivityTaskStartedEventAttributes(Default::default()),
+                E::ActivityTaskStarted,
+            ),
+            (
+                A::ActivityTaskCompletedEventAttributes(Default::default()),
+                E::ActivityTaskCompleted,
+            ),
+            (
+                A::ActivityTaskFailedEventAttributes(Default::default()),
+                E::ActivityTaskFailed,
+            ),
+            (
+                A::ActivityTaskTimedOutEventAttributes(Default::default()),
+                E::ActivityTaskTimedOut,
+            ),
+            (
+                A::TimerStartedEventAttributes(Default::default()),
+                E::TimerStarted,
+            ),
+            (
+                A::TimerFiredEventAttributes(Default::default()),
+                E::TimerFired,
+            ),
+            (
+                A::ActivityTaskCancelRequestedEventAttributes(Default::default()),
+                E::ActivityTaskCancelRequested,
+            ),
+            (
+                A::RequestCancelActivityTaskFailedEventAttributes(Default::default()),
+                E::RequestCancelActivityTaskFailed,
+            ),
+            (
+                A::ActivityTaskCanceledEventAttributes(Default::default()),
+                E::ActivityTaskCanceled,
+            ),
+            (
+                A::TimerCanceledEventAttributes(Default::default()),
+                E::TimerCanceled,
+            ),
+            (
+                A::CancelTimerFailedEventAttributes(Default::default()),
+                E::CancelTimerFailed,
+            ),
+            (
+                A::MarkerRecordedEventAttributes(Default::default()),
+                E::MarkerRecorded,
+            ),
+            (
+                A::WorkflowExecutionSignaledEventAttributes(Default::default()),
+                E::WorkflowExecutionSignaled,
+            ),
+            (
+                A::WorkflowExecutionTerminatedEventAttributes(Default::default()),
+                E::WorkflowExecutionTerminated,
+            ),
+            (
+                A::WorkflowExecutionCancelRequestedEventAttributes(Default::default()),
+                E::WorkflowExecutionCancelRequested,
+            ),
+            (
+                A::WorkflowExecutionCanceledEventAttributes(Default::default()),
+                E::WorkflowExecutionCanceled,
+            ),
+            (
+                A::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
+                    Default::default(),
+                ),
+                E::RequestCancelExternalWorkflowExecutionInitiated,
+            ),
+            (
+                A::RequestCancelExternalWorkflowExecutionFailedEventAttributes(Default::default()),
+                E::RequestCancelExternalWorkflowExecutionFailed,
+            ),
+            (
+                A::ExternalWorkflowExecutionCancelRequestedEventAttributes(Default::default()),
+                E::ExternalWorkflowExecutionCancelRequested,
+            ),
+            (
+                A::WorkflowExecutionContinuedAsNewEventAttributes(Default::default()),
+                E::WorkflowExecutionContinuedAsNew,
+            ),
+            (
+                A::StartChildWorkflowExecutionInitiatedEventAttributes(Default::default()),
+                E::StartChildWorkflowExecutionInitiated,
+            ),
+            (
+                A::StartChildWorkflowExecutionFailedEventAttributes(Default::default()),
+                E::StartChildWorkflowExecutionFailed,
+            ),
+            (
+                A::ChildWorkflowExecutionStartedEventAttributes(Default::default()),
+                E::ChildWorkflowExecutionStarted,
+            ),
+            (
+                A::ChildWorkflowExecutionCompletedEventAttributes(Default::default()),
+                E::ChildWorkflowExecutionCompleted,
+            ),
+            (
+                A::ChildWorkflowExecutionFailedEventAttributes(Default::default()),
+                E::ChildWorkflowExecutionFailed,
+            ),
+            (
+                A::ChildWorkflowExecutionCanceledEventAttributes(Default::default()),
+                E::ChildWorkflowExecutionCanceled,
+            ),
+            (
+                A::ChildWorkflowExecutionTimedOutEventAttributes(Default::default()),
+                E::ChildWorkflowExecutionTimedOut,
+            ),
+            (
+                A::ChildWorkflowExecutionTerminatedEventAttributes(Default::default()),
+                E::ChildWorkflowExecutionTerminated,
+            ),
+            (
+                A::SignalExternalWorkflowExecutionInitiatedEventAttributes(Default::default()),
+                E::SignalExternalWorkflowExecutionInitiated,
+            ),
+            (
+                A::SignalExternalWorkflowExecutionFailedEventAttributes(Default::default()),
+                E::SignalExternalWorkflowExecutionFailed,
+            ),
+            (
+                A::ExternalWorkflowExecutionSignaledEventAttributes(Default::default()),
+                E::ExternalWorkflowExecutionSignaled,
+            ),
+            (
+                A::UpsertWorkflowSearchAttributesEventAttributes(Default::default()),
+                E::UpsertWorkflowSearchAttributes,
+            ),
+        ];
+
+        for (attr, expected) in &table {
+            assert_eq!(
+                pb_attributes_to_event_type(&Some(attr.clone())),
+                *expected,
+                "attribute {attr:?} must map to {expected:?}",
+            );
+        }
+
+        // The table must cover every Thrift discriminant 0..=41 exactly once: no
+        // gaps (a missing event type), no duplicates (a transposed/copy-pasted
+        // arm). This pins the table to the same range the discriminants test pins
+        // to Thrift, so the two stay in lock-step.
+        let mut covered: Vec<i32> = table.iter().map(|(_, e)| *e as i32).collect();
+        covered.sort_unstable();
+        let expected_range: Vec<i32> = (0..=41).collect();
+        assert_eq!(
+            covered, expected_range,
+            "table must cover Thrift EventType discriminants 0..=41 exactly once",
+        );
+    }
+
+    /// Compiler-enforced exhaustiveness guard for issue #188: adding a wire
+    /// attribute variant fails to compile here (no wildcard arm), forcing the
+    /// table above — and the paired `EventType` — to be updated in the same
+    /// change. Never referenced at runtime; it exists purely for the type check.
+    #[allow(dead_code)]
+    fn _assert_attributes_exhaustive(a: &pb::history_event::Attributes) {
+        use pb::history_event::Attributes as A;
+        match a {
+            A::WorkflowExecutionStartedEventAttributes(_)
+            | A::WorkflowExecutionCompletedEventAttributes(_)
+            | A::WorkflowExecutionFailedEventAttributes(_)
+            | A::WorkflowExecutionTimedOutEventAttributes(_)
+            | A::DecisionTaskScheduledEventAttributes(_)
+            | A::DecisionTaskStartedEventAttributes(_)
+            | A::DecisionTaskCompletedEventAttributes(_)
+            | A::DecisionTaskTimedOutEventAttributes(_)
+            | A::DecisionTaskFailedEventAttributes(_)
+            | A::ActivityTaskScheduledEventAttributes(_)
+            | A::ActivityTaskStartedEventAttributes(_)
+            | A::ActivityTaskCompletedEventAttributes(_)
+            | A::ActivityTaskFailedEventAttributes(_)
+            | A::ActivityTaskTimedOutEventAttributes(_)
+            | A::TimerStartedEventAttributes(_)
+            | A::TimerFiredEventAttributes(_)
+            | A::ActivityTaskCancelRequestedEventAttributes(_)
+            | A::RequestCancelActivityTaskFailedEventAttributes(_)
+            | A::ActivityTaskCanceledEventAttributes(_)
+            | A::TimerCanceledEventAttributes(_)
+            | A::CancelTimerFailedEventAttributes(_)
+            | A::MarkerRecordedEventAttributes(_)
+            | A::WorkflowExecutionSignaledEventAttributes(_)
+            | A::WorkflowExecutionTerminatedEventAttributes(_)
+            | A::WorkflowExecutionCancelRequestedEventAttributes(_)
+            | A::WorkflowExecutionCanceledEventAttributes(_)
+            | A::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_)
+            | A::RequestCancelExternalWorkflowExecutionFailedEventAttributes(_)
+            | A::ExternalWorkflowExecutionCancelRequestedEventAttributes(_)
+            | A::WorkflowExecutionContinuedAsNewEventAttributes(_)
+            | A::StartChildWorkflowExecutionInitiatedEventAttributes(_)
+            | A::StartChildWorkflowExecutionFailedEventAttributes(_)
+            | A::ChildWorkflowExecutionStartedEventAttributes(_)
+            | A::ChildWorkflowExecutionCompletedEventAttributes(_)
+            | A::ChildWorkflowExecutionFailedEventAttributes(_)
+            | A::ChildWorkflowExecutionCanceledEventAttributes(_)
+            | A::ChildWorkflowExecutionTimedOutEventAttributes(_)
+            | A::ChildWorkflowExecutionTerminatedEventAttributes(_)
+            | A::SignalExternalWorkflowExecutionInitiatedEventAttributes(_)
+            | A::SignalExternalWorkflowExecutionFailedEventAttributes(_)
+            | A::ExternalWorkflowExecutionSignaledEventAttributes(_)
+            | A::UpsertWorkflowSearchAttributesEventAttributes(_) => {}
+        }
+    }
+
+    /// Issue #190: an unknown wire `cause` on `SignalExternalWorkflowExecutionFailed`
+    /// falls back to the `Invalid` sentinel string rather than panicking, mirroring
+    /// the `DecisionTaskFailedCause` fallback pattern.
+    #[test]
+    fn test_signal_external_failed_unknown_cause_defaults_to_invalid() {
+        let pb = pb::SignalExternalWorkflowExecutionFailedEventAttributes {
+            cause: 9999, // no such wire variant
+            initiated_event_id: 3,
+            decision_task_completed_event_id: 2,
+            ..Default::default()
+        };
+        let api: api_types::SignalExternalWorkflowExecutionFailedEventAttributes = pb.into();
+        assert_eq!(
+            api.cause.as_deref(),
+            Some(pb::SignalExternalWorkflowExecutionFailedCause::Invalid.as_str_name())
+        );
+
+        // A known wire cause still maps to its own name.
+        let pb = pb::SignalExternalWorkflowExecutionFailedEventAttributes {
+            cause: pb::SignalExternalWorkflowExecutionFailedCause::UnknownExternalWorkflowExecution
+                as i32,
+            ..Default::default()
+        };
+        let api: api_types::SignalExternalWorkflowExecutionFailedEventAttributes = pb.into();
+        assert_eq!(
+            api.cause.as_deref(),
+            Some(
+                pb::SignalExternalWorkflowExecutionFailedCause::UnknownExternalWorkflowExecution
+                    .as_str_name()
+            )
+        );
+    }
+
+    /// Issue #190: unknown wire `cause` on `RequestCancelExternalWorkflowExecutionFailed`
+    /// falls back to the `Invalid` sentinel string.
+    #[test]
+    fn test_cancel_external_failed_unknown_cause_defaults_to_invalid() {
+        let pb = pb::RequestCancelExternalWorkflowExecutionFailedEventAttributes {
+            cause: 9999, // no such wire variant
+            initiated_event_id: 3,
+            decision_task_completed_event_id: 2,
+            ..Default::default()
+        };
+        let api: api_types::RequestCancelExternalWorkflowExecutionFailedEventAttributes = pb.into();
+        assert_eq!(
+            api.cause.as_deref(),
+            Some(pb::CancelExternalWorkflowExecutionFailedCause::Invalid.as_str_name())
+        );
     }
 }
