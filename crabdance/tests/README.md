@@ -1,14 +1,49 @@
-# Integration Tests
+# `crabdance` Crate Tests
 
-This directory contains integration tests for both the Thrift and gRPC Cadence client implementations.
+This directory holds the `crabdance` facade crate's `tests/` (integration-test)
+target: compile-checks for the macro-based public API, and end-to-end tests that
+exercise the gRPC client, worker, and workflow SDK against a live Cadence server
+(and, for one test, a live Postgres). The client is gRPC-only — there is no
+Thrift transport in this codebase.
 
-## Prerequisites
+## Gating: `integration` feature, not `#[ignore]`
 
-To run these tests, you need a running Cadence server instance. The easiest way to set this up is using Docker Compose.
+Tests that require a live external service are **not** marked `#[ignore]`.
+Instead, each such file starts with:
 
-## Running the Tests
+```rust
+#![cfg(feature = "integration")]
+```
 
-### 1. Start Cadence Server
+so the whole file is compiled only when the crate's `integration` Cargo
+feature is enabled (see `crabdance/Cargo.toml`). A plain `cargo test` skips
+these files entirely; `cargo clippy --all-features --all-targets` still
+compile-checks them.
+
+Files without that gate compile and run under a plain `cargo test` — they
+either need no external service, or (like `resources_deadpool_sqlite_integration.rs`)
+only an in-process resource (an in-memory SQLite pool).
+
+## Test files
+
+| File | Gating | Purpose |
+|------|--------|---------|
+| `grpc_integration.rs` | `integration` (live Cadence, gRPC port 7833) | Core gRPC client surface: connect, register/describe domain, start workflow, signal, query, list open workflows, fetch history. |
+| `cancellation_scope_integration.rs` | `integration` (live Cadence) | End-to-end cancellation (ADR 0004, #64): client-initiated cancel propagates to an in-flight activity via heartbeat, a disconnected cleanup scope still runs, and the execution closes `Canceled`. |
+| `channels_spawn_integration.rs` | `integration` (live Cadence) | Workflow channels and `spawn`: a split/merge workflow using channels, and a parallel workflow using spawned child futures. |
+| `ecommerce_saga_integration.rs` | `integration` (live Cadence) | A saga-style order workflow (local activity for totals, reserve inventory, process payment, compensating release-inventory on failure, notification) — success and compensation-on-failure paths. |
+| `onboarding_reminder_integration.rs` | `integration` (live Cadence) | Verifies `ctx.sleep()` via a welcome-email → wait → reminder-email workflow. |
+| `payment_confirmation_integration.rs` | `integration` (live Cadence) | Signal handling: a workflow waits on a webhook-style signal confirming payment status, success and failure paths. |
+| `session_integration.rs` | `integration` (live Cadence) | Worker sessions: a workflow creates a session and runs an activity pinned to the session worker's task list. |
+| `session_worker_death_integration.rs` | `integration` (live Cadence) | Session worker-death detection (#150 item 5): killing the session worker mid-activity fails the session, and a replacement session worker can take over. |
+| `resources_sqlx_pgpool_integration.rs` | `integration` (live Cadence + Postgres) | `FromResources` seam backed by a real `sqlx::PgPool`, exercised from both an activity and a workflow. |
+| `resources_deadpool_sqlite_integration.rs` | none (plain `cargo test`) | Same `FromResources` seam, backed by an in-memory `deadpool_sqlite` pool — no live services required. |
+| `data_converter_seam.rs` | none (plain `cargo test`) | Proves the `DataConverter` seam is honoured by the `#[workflow]` macro/runtime path (not just defined in `crabdance_core`), using a custom framing converter. |
+| `readme_macro_worker.rs` | none (plain `cargo test`) | Compile-check for the macro-based worker example shown in the top-level README's "Macro-based Workflows and Activities" section; keep in sync with that doc. |
+
+## Prerequisites for live-server tests
+
+Start Cadence via Docker Compose:
 
 ```bash
 docker compose up -d
@@ -17,197 +52,95 @@ docker compose up -d
 Wait for the services to be fully ready (this can take 2-3 minutes):
 
 ```bash
-# Check if services are running
 docker compose ps
-
-# Check Cadence logs
 docker compose logs -f cadence
 ```
 
-### 2. Run Integration Tests
+The gRPC endpoint is `http://localhost:7833`.
 
-The tests are marked with `#[ignore]` by default to prevent failures in CI environments where Cadence might not be available.
+`resources_sqlx_pgpool_integration.rs` additionally needs a reachable Postgres
+instance; see that file for the expected connection configuration.
 
-#### gRPC Integration Tests
+## Running the tests
 
-Run all gRPC integration tests (sequentially to avoid domain cache issues):
-
-```bash
-cargo test --test grpc_integration -- --ignored --test-threads=1
-```
-
-Run a specific gRPC test:
+Run everything that requires live services (all `integration`-gated tests,
+across every crate) via the `just` recipe from the repo root:
 
 ```bash
-cargo test --test grpc_integration test_grpc_connection -- --ignored --nocapture
+just integration
 ```
 
-**Important:** The gRPC tests must be run with `--test-threads=1` to avoid overwhelming the Cadence domain cache. Each test registers a unique domain and waits 1500ms for cache propagation before starting workflows.
-
-#### Run All Integration Tests
+Run just this crate's live-server tests:
 
 ```bash
-cargo test --tests -- --ignored
+cargo test -p crabdance --features integration --tests -- --test-threads=1 --nocapture
 ```
 
-### 3. Stop Cadence Server
+Run a single integration test file, e.g. the gRPC suite:
 
 ```bash
-docker-compose down
+just test-grpc-integration
+# equivalent to:
+cargo test -p crabdance --features integration --test grpc_integration -- --test-threads=1 --nocapture
 ```
 
-## Test Coverage
+Other single-file `just` recipes exist for the same reason (see `justfile`):
+`just test-ecommerce-saga`, `just test-channels-spawn`,
+`just test-onboarding-reminder`, `just test-payment-confirmation`.
 
-### Thrift Integration Tests
+Run a single test function within a file:
 
-The Thrift integration tests cover:
+```bash
+cargo test -p crabdance --features integration --test grpc_integration test_grpc_connection -- --nocapture
+```
 
-- **Connection Testing**: Verify TCP connection to Cadence server on port 7933
-- **Domain Management**: Register, describe, and update domains
-- **Workflow Execution**: Start workflows, signal workflows, query workflows
-- **Decision Tasks**: Poll for decision tasks
-- **Activity Tasks**: Poll for activity tasks, record heartbeats
-- **Workflow History**: Retrieve execution history
-- **Listing Operations**: List open and closed workflow executions
+**Important:** live-server tests must run with `--test-threads=1` — each test
+registers its own Cadence domain (or shares session/worker state) and can hit
+domain-cache or resource contention issues if run concurrently.
 
-### gRPC Integration Tests
+The non-gated files (`data_converter_seam.rs`, `readme_macro_worker.rs`,
+`resources_deadpool_sqlite_integration.rs`) run as part of the normal, default
+suite:
 
-The gRPC integration tests (`grpc_integration.rs`) cover:
+```bash
+cargo test -p crabdance
+```
 
-- **Connection Testing**: Verify gRPC connection to Cadence server on port 7833
-- **Domain Management**: Register and describe domains via gRPC
-- **Workflow Execution**: Start workflows via gRPC
-- **Workflow History**: Retrieve execution history via gRPC
-- **Workflow Signals**: Send signals to running workflows
-- **Workflow Queries**: Query workflow state (expects error without worker)
-- **Listing Operations**: List open workflow executions with time filters
+Stop Cadence when done:
 
-**All 7 gRPC tests are currently passing ✅**
+```bash
+docker compose down
+```
 
-#### Implementation Details
+## Environment variables
 
-The gRPC tests verify the critical fix for Cadence's YARPC gRPC adapter:
-- Uses standard `grpc-timeout` header (e.g., "60S") instead of custom `context-ttl-ms`
-- Includes proper Cadence client identification headers
-- Each test uses UUID-based unique domain/workflow names to avoid collisions
-- 1500ms delay after domain registration allows for distributed cache propagation
-
-### Port Differences
-
-- **Thrift**: Uses port **7933** (TChannel protocol)
-- **gRPC**: Uses port **7833** (gRPC protocol)
-
-## Troubleshooting
-
-### Connection Errors
-
-If you see "Transport error: not open" or "missing TTL" errors:
-1. Ensure Cadence server is fully started (check logs)
-2. Wait longer for initialization (Cassandra + Cadence can take 3-5 minutes)
-3. Verify ports are accessible:
-   - gRPC: `telnet localhost 7833`
-   - Thrift: `telnet localhost 7933`
-
-### Domain Cache Errors
-
-If you see "DefaultDomainCache encounter case where domain exists but cannot be loaded":
-1. Run tests sequentially with `--test-threads=1`
-2. The tests already include a 1500ms delay after domain registration
-3. If issues persist, you may need to increase the delay in `register_domain_and_wait()` helper
-
-### CQL Version Mismatch
-
-If Cadence logs show CQL version errors with Cassandra:
-- This is a known issue with certain Cassandra/Cadence version combinations
-- Try using Cassandra 3.11.4 or adjusting the CQL version in the Cadence startup script
-
-### Timeout Issues
-
-If tests timeout:
-- Increase the timeout in `ClientConfig` (default is 30 seconds)
-- Check network connectivity
-- Verify Cadence is not under heavy load
-
-## Environment Variables
-
-You can customize the test configuration using environment variables:
+Some tests allow overriding the Cadence endpoint:
 
 - `CADENCE_HOST`: Cadence server hostname (default: `localhost`)
 - `CADENCE_PORT`: Cadence server port (default: `7833`)
 
-Example:
+## Troubleshooting
 
-```bash
-CADENCE_HOST=my-cadence-server CADENCE_PORT=7833 cargo test --test grpc_integration -- --ignored
-```
+### Connection errors
 
-## Test Results
+If you see "Transport error: not open" or "missing TTL" errors:
+1. Ensure Cadence server is fully started (check logs).
+2. Wait longer for initialization (Cassandra + Cadence can take 3-5 minutes).
+3. Verify the gRPC port is accessible: `telnet localhost 7833`.
 
-### Successful Tests
+### Domain cache errors
 
-✅ `test_thrift_connection` - Verifies basic TCP connection to Cadence server
+If you see "DefaultDomainCache encounter case where domain exists but cannot
+be loaded":
+1. Run tests sequentially with `--test-threads=1` (the default for the
+   commands above).
+2. Tests already include a short delay after domain registration for cache
+   propagation; if issues persist, the delay may need to be increased in the
+   relevant test's domain-registration helper.
 
-### Tests Requiring Running Cadence Server
+### Timeout issues
 
-The following tests require a fully initialized Cadence server:
-
-**Thrift Tests:**
-- `test_register_domain`
-- `test_describe_domain`
-- `test_start_workflow_execution`
-- `test_signal_workflow_execution`
-- `test_query_workflow`
-- `test_poll_for_decision_task_timeout`
-- `test_list_open_workflow_executions`
-- `test_list_closed_workflow_executions`
-- `test_get_workflow_execution_history`
-
-**gRPC Tests (all passing ✅):**
-- `test_grpc_connection`
-- `test_register_and_describe_domain`
-- `test_start_workflow_execution`
-- `test_get_workflow_execution_history`
-- `test_signal_workflow_execution`
-- `test_query_workflow`
-- `test_list_open_workflow_executions`
-
-## CI/CD Integration
-
-For CI/CD pipelines, you can:
-
-1. Use a pre-existing Cadence instance
-2. Start Cadence in the pipeline with health checks
-3. Skip integration tests by not passing the `--ignored` flag
-
-Example GitHub Actions workflow:
-
-```yaml
-- name: Start Cadence
-  run: docker-compose up -d
-
-- name: Wait for Cadence
-  run: sleep 60
-
-- name: Run Integration Tests
-  run: cargo test --test grpc_integration -- --ignored --test-threads=1
-```
-
-## Key Accomplishments
-
-### gRPC Client Implementation ✅
-
-The gRPC client now successfully communicates with Cadence server using the correct headers:
-
-1. **Fixed gRPC Timeout Header**: Changed from custom `context-ttl-ms` to standard `grpc-timeout` header with proper format (e.g., "60S")
-2. **Added Cadence Client Headers**: Includes `uber_cadence_client-name`, `uber_cadence_client-library-version`, `uber_cadence_client-feature-version`, and `cadence-caller-type`
-3. **Added YARPC Headers**: Includes `rpc-service`, `rpc-caller`, and `rpc-encoding` for compatibility with Cadence's YARPC gRPC adapter
-
-### All 7 gRPC Tests Passing ✅
-
-- Basic connection and domain operations
-- Workflow lifecycle (start, signal, query)
-- History retrieval with proper event parsing
-- Listing open workflows with time filters
-- Proper error handling for expected failures (queries without workers)
-
-The test suite uses UUID-based domain names and includes proper cache propagation delays to ensure reliability.
+If tests time out:
+- Increase the timeout in the test's `ClientConfig` (default is 30 seconds).
+- Check network connectivity.
+- Verify Cadence is not under heavy load.
