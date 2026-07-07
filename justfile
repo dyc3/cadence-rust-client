@@ -42,6 +42,10 @@ test-payment-confirmation:
 test-search-attributes-memo:
     cargo test -p crabdance --features integration --test search_attributes_memo_integration -- --test-threads=1 --nocapture
 
+# Run smaller live scenarios: query rejection, cron, side_effect replay, get_version (#201)
+test-smaller-scenarios:
+    cargo test -p crabdance --features integration --test smaller_scenarios_integration -- --test-threads=1 --nocapture
+
 # Run all integration tests (alias for `integration`)
 test-all-integration: integration
 
