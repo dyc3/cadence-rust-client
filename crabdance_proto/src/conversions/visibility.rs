@@ -83,3 +83,39 @@ impl From<pb::GetSearchAttributesResponse> for api::GetSearchAttributesResponse 
         api::GetSearchAttributesResponse { keys }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// Issue #190: a known wire `IndexedValueType` maps to its domain counterpart,
+    /// while an unknown/`Invalid` wire value falls back to `String` rather than
+    /// being dropped.
+    #[test]
+    fn test_get_search_attributes_unknown_type_defaults_to_string() {
+        let resp = pb::GetSearchAttributesResponse {
+            keys: HashMap::from([
+                ("KnownInt".to_string(), pb::IndexedValueType::Int as i32),
+                ("UnknownType".to_string(), 9999), // no such wire variant
+                (
+                    "InvalidType".to_string(),
+                    pb::IndexedValueType::Invalid as i32,
+                ),
+            ]),
+        };
+
+        let api: api::GetSearchAttributesResponse = resp.into();
+
+        assert_eq!(api.keys.get("KnownInt"), Some(&api::IndexedValueType::Int));
+        assert_eq!(
+            api.keys.get("UnknownType"),
+            Some(&api::IndexedValueType::String)
+        );
+        assert_eq!(
+            api.keys.get("InvalidType"),
+            Some(&api::IndexedValueType::String)
+        );
+    }
+}

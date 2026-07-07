@@ -420,4 +420,56 @@ mod tests {
             pb::ContinueAsNewInitiator::CronSchedule as i32
         );
     }
+
+    /// Issue #190: `ScheduleActivityTask` maps its fields through and pins the two
+    /// intentional wire defaults the domain type does not model —
+    /// `request_local_dispatch: false` (the client never opts into local
+    /// dispatch) and an empty `domain` (activities always schedule in the
+    /// workflow's own domain).
+    #[test]
+    fn test_schedule_activity_task_maps_fields_and_pins_defaults() {
+        let decision = api_types::Decision {
+            decision_type: api_types::DecisionType::ScheduleActivityTask,
+            attributes: Some(
+                api_types::DecisionAttributes::ScheduleActivityTaskDecisionAttributes(Box::new(
+                    api_types::ScheduleActivityTaskDecisionAttributes {
+                        activity_id: "act-1".to_string(),
+                        activity_type: Some(api_types::ActivityType {
+                            name: "MyActivity".to_string(),
+                        }),
+                        task_list: Some(api_types::TaskList {
+                            name: "tl".to_string(),
+                            kind: api_types::TaskListKind::Normal,
+                        }),
+                        input: Some(b"input".to_vec()),
+                        schedule_to_close_timeout_seconds: Some(100),
+                        schedule_to_start_timeout_seconds: Some(20),
+                        start_to_close_timeout_seconds: Some(80),
+                        heartbeat_timeout_seconds: Some(10),
+                        retry_policy: None,
+                        header: None,
+                    },
+                )),
+            ),
+        };
+
+        let pb_decision = api_decision_to_pb(decision);
+        let attrs = match pb_decision.attributes {
+            Some(pb::decision::Attributes::ScheduleActivityTaskDecisionAttributes(a)) => a,
+            other => panic!("unexpected attributes: {other:?}"),
+        };
+
+        assert_eq!(attrs.activity_id, "act-1");
+        assert_eq!(attrs.activity_type.unwrap().name, "MyActivity");
+        assert_eq!(attrs.task_list.unwrap().name, "tl");
+        assert_eq!(attrs.input.unwrap().data, b"input");
+        assert_eq!(attrs.schedule_to_close_timeout.unwrap().seconds, 100);
+        assert_eq!(attrs.schedule_to_start_timeout.unwrap().seconds, 20);
+        assert_eq!(attrs.start_to_close_timeout.unwrap().seconds, 80);
+        assert_eq!(attrs.heartbeat_timeout.unwrap().seconds, 10);
+
+        // The pinned intentional defaults.
+        assert!(!attrs.request_local_dispatch);
+        assert_eq!(attrs.domain, "");
+    }
 }
