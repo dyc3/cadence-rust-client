@@ -171,14 +171,21 @@ impl WorkflowServiceStub for QueryRecordingService {
     }
 }
 
-fn build_handler(service: Arc<Stubbed<QueryRecordingService>>) -> DecisionTaskHandler {
+/// Build the query handler along with the sticky [`WorkflowCache`] it uses, so a
+/// test can assert the cache stays empty after answering a direct query (Go's
+/// `TestRegression_QueriesDoNotLeakGoroutines`: query tasks must not populate the
+/// sticky cache).
+fn build_handler_with_cache(
+    service: Arc<Stubbed<QueryRecordingService>>,
+) -> (DecisionTaskHandler, Arc<WorkflowCache>) {
     let registry = WorkflowRegistry::new();
     registry.register_workflow("QueryWorkflow", Box::new(QueryWorkflow));
     let registry = Arc::new(registry);
 
+    let cache = Arc::new(WorkflowCache::new(10));
     let executor = Arc::new(WorkflowExecutor::new(
         registry,
-        Arc::new(WorkflowCache::new(10)),
+        cache.clone(),
         WorkerOptions::default(),
         "test-task-list".to_string(),
         LocalActivityQueue::new(),
@@ -186,7 +193,7 @@ fn build_handler(service: Arc<Stubbed<QueryRecordingService>>) -> DecisionTaskHa
     ));
 
     // Enable sticky to prove query tasks bypass the sticky/decision path entirely.
-    DecisionTaskHandler::new(
+    let handler = DecisionTaskHandler::new(
         service,
         executor,
         "test-identity".to_string(),
@@ -195,18 +202,31 @@ fn build_handler(service: Arc<Stubbed<QueryRecordingService>>) -> DecisionTaskHa
     .with_sticky(StickyConfig {
         task_list: "test-task-list-sticky".to_string(),
         schedule_to_start_timeout: std::time::Duration::from_secs(5),
-    })
+    });
+    (handler, cache)
+}
+
+fn build_handler(service: Arc<Stubbed<QueryRecordingService>>) -> DecisionTaskHandler {
+    build_handler_with_cache(service).0
 }
 
 #[tokio::test]
 async fn test_direct_query_task_answered_via_query_rpc() {
     let service = Arc::new(Stubbed(QueryRecordingService::new()));
-    let handler = build_handler(service.clone());
+    let (handler, cache) = build_handler_with_cache(service.clone());
 
     handler
         .handle(query_task("echo", Some(b"hello".to_vec())))
         .await
         .expect("handle should succeed");
+
+    // Answering a direct query must NOT populate the sticky cache (Go's
+    // TestRegression_QueriesDoNotLeakGoroutines): query tasks rebuild transient
+    // state and never leave a cached execution behind.
+    assert!(
+        cache.is_empty(),
+        "a direct query must leave the sticky workflow cache empty"
+    );
 
     // The query was answered through RespondQueryTaskCompleted, not the decision
     // completion RPC.
