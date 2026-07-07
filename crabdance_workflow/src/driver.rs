@@ -2166,6 +2166,119 @@ mod tests {
         );
     }
 
+    /// AC (#182): the cascade recurses in creation order through a scope tree
+    /// deeper than two levels. A depth-3 tree with ops interleaved at each level
+    /// emits its cancel decisions in strict creation order, descending into each
+    /// nested scope where it was created.
+    #[test]
+    fn nested_scope_cancel_cascades_creation_order_depth_three() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let _ = driver.run(async move {
+            // Tree (creation order, activity ids drawn at call time):
+            //   scope: a(0), l1{ b(1), l2{ c(2) }, d(3) }, e(4)
+            let scope = ctx.new_scope();
+            let a = scope.execute_activity("a", None, Default::default()); // id 0
+            let l1 = scope.new_scope();
+            let b = l1.execute_activity("b", None, Default::default()); // id 1
+            let l2 = l1.new_scope();
+            let c = l2.execute_activity("c", None, Default::default()); // id 2
+            let d = l1.execute_activity("d", None, Default::default()); // id 3
+            let e = scope.execute_activity("e", None, Default::default()); // id 4
+
+            let ja = ctx.spawn(a);
+            let jb = ctx.spawn(b);
+            let jc = ctx.spawn(c);
+            let jd = ctx.spawn(d);
+            let je = ctx.spawn(e);
+            // Let every spawned task poll (and schedule) its activity.
+            ctx.sleep(Duration::from_secs(1)).await;
+
+            scope.cancel();
+            assert!(l1.is_cancelled(), "depth-2 scope cancelled with its parent");
+            assert!(
+                l2.is_cancelled(),
+                "depth-3 scope cancelled with its ancestor"
+            );
+
+            let _ = (
+                ja.join().await,
+                jb.join().await,
+                jc.join().await,
+                jd.join().await,
+                je.join().await,
+            );
+            Ok(Vec::new())
+        });
+
+        // Depth-first, creation order: a(0), then l1's subtree [b(1), l2's c(2),
+        // d(3)], then e(4).
+        assert_eq!(
+            cancelled_activity_ids(&driver.recorded_commands()),
+            vec!["0", "1", "2", "3", "4"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            "a depth-3 scope tree cancels in creation order, recursing into each nested scope"
+        );
+    }
+
+    /// AC (#182): a disconnected scope's own `.cancel()` cascades to its subtree
+    /// (in creation order) while the root scope stays live — the path sessions
+    /// rely on to tear down their in-flight work without cancelling the workflow.
+    #[test]
+    fn disconnected_scope_self_cancel_cascades_while_root_stays_live() {
+        let driver = WorkflowDriver::new(test_workflow_info(), blocking_resolver());
+        let ctx = driver.context();
+
+        let _ = driver.run(async move {
+            let disc = ctx.new_disconnected_scope();
+            let act = disc.execute_activity("cleanup", None, Default::default()); // id 0
+            let timer = disc.new_timer(Duration::from_secs(3600)); // id 1
+
+            let ja = ctx.spawn(act);
+            let jt = ctx.spawn(async move {
+                let _ = timer.await;
+            });
+            // Let both spawned tasks poll (and schedule) their operations.
+            ctx.sleep(Duration::from_secs(1)).await;
+
+            disc.cancel();
+            assert!(disc.is_cancelled());
+            assert!(
+                !ctx.is_cancelled(),
+                "the root scope stays live when a disconnected scope self-cancels"
+            );
+
+            let _ = (ja.join().await, jt.join().await);
+            Ok(Vec::new())
+        });
+
+        let commands = driver.recorded_commands();
+        // Exactly the disconnected activity (id 0) is request-cancelled.
+        assert_eq!(
+            cancelled_activity_ids(&commands),
+            vec!["0".to_string()],
+            "the disconnected scope's activity is cancelled"
+        );
+        // Creation order across kinds: the activity's RequestCancelActivity
+        // precedes the timer's CancelTimer.
+        let cancel_kinds: Vec<&str> = commands
+            .iter()
+            .filter_map(|c| match c {
+                CommandRecord::RequestCancelActivity { .. } => Some("cancel-activity"),
+                CommandRecord::CancelTimer { .. } => Some("cancel-timer"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancel_kinds,
+            vec!["cancel-activity", "cancel-timer"],
+            "disconnected self-cancel emits subtree cancels in creation order"
+        );
+    }
+
     /// AC: a disconnected scope survives workflow-level cancellation — its
     /// operations still schedule and complete, while root-scope operations fail
     /// fast.

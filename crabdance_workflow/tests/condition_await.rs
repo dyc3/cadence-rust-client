@@ -431,3 +431,68 @@ fn test_condition_with_timeout_cancelled_scope() {
         "scope cancel must cancel the in-flight internal timer: {commands:?}"
     );
 }
+
+/// AC (#182): condition/timeout tie. When the predicate becomes true at the very
+/// instant the timeout would fire, the predicate wins deterministically and
+/// reproducibly — Go checks `condition()` before the timeout channel, and
+/// `await_condition_with_timeout` polls the condition before the timer. The
+/// driver fires the flag-setting callback ahead of the timer at the shared
+/// deadline (callbacks win ties), so the condition resolves `Ok(true)` and the
+/// timer is cancelled rather than fired.
+#[test]
+fn test_condition_with_timeout_tie_resolves_to_condition() {
+    let run = || {
+        let info = test_workflow_info();
+        let start_nanos = info.start_time.timestamp_nanos_opt().unwrap();
+        let driver = WorkflowDriver::new(info, echo_resolver());
+        let ctx = driver.context();
+
+        let approved = Arc::new(AtomicBool::new(false));
+
+        let wf_ctx = ctx.clone();
+        let flag = approved.clone();
+        let root = async move {
+            let pred_flag = flag.clone();
+            let met = wf_ctx
+                .await_condition_with_timeout(Duration::from_secs(30), move || {
+                    pred_flag.load(Ordering::SeqCst)
+                })
+                .await?;
+            assert!(met, "the predicate must win the tie, not the timeout");
+            Ok(Vec::new())
+        };
+
+        // Flip the flag at exactly the timeout instant (t + 30s), the same
+        // deadline as the internal timer.
+        let cb_flag = approved.clone();
+        let callbacks: Vec<DelayedCallback> = vec![(
+            start_nanos + 30 * 1_000_000_000,
+            Box::new(move |_ctx| cb_flag.store(true, Ordering::SeqCst)),
+        )];
+
+        let outcome = driver.run_with_callbacks(root, callbacks);
+        outcome
+            .into_completed()
+            .expect("should complete")
+            .expect("condition wins the tie -> Ok(true)");
+
+        let commands = driver.recorded_commands();
+        // Condition won: the timer was cancelled (no stray TimerFired accrues).
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, CommandRecord::CancelTimer { .. })),
+            "a condition win at the tie must cancel the timer: {commands:?}"
+        );
+        commands
+    };
+
+    let first = run();
+    for _ in 0..8 {
+        assert_eq!(
+            first,
+            run(),
+            "the condition/timeout tie must resolve identically on every run"
+        );
+    }
+}
