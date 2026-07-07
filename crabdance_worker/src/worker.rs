@@ -625,3 +625,163 @@ pub fn set_sticky_workflow_cache_size(cache_size: usize) {
 pub fn set_binary_checksum(checksum: &str) {
     crate::config::set_binary_checksum(checksum);
 }
+
+#[cfg(test)]
+mod tests {
+    use crabdance_proto::workflow_service::{
+        PollForActivityTaskRequest, PollForActivityTaskResponse, PollForDecisionTaskRequest,
+        PollForDecisionTaskResponse,
+    };
+
+    use crate::registry::WorkflowRegistry;
+    use crate::test_support::{Stubbed, WorkflowServiceStub};
+
+    use super::*;
+
+    /// A service whose polls always report "no work", so a started worker's poll
+    /// loops spin quietly (no `unimplemented!` panics) while a test inspects it.
+    #[derive(Default)]
+    struct QuietService;
+
+    #[async_trait]
+    impl WorkflowServiceStub for QuietService {
+        async fn poll_for_decision_task(
+            &self,
+            _request: PollForDecisionTaskRequest,
+        ) -> Result<PollForDecisionTaskResponse, TransportError> {
+            // Empty task token => the poller treats it as no work.
+            Ok(PollForDecisionTaskResponse {
+                task_token: Vec::new(),
+                workflow_execution: None,
+                workflow_type: None,
+                history: None,
+                previous_started_event_id: 0,
+                started_event_id: 0,
+                attempt: 0,
+                backlog_count_hint: 0,
+                queries: None,
+                next_page_token: Some(Vec::new()),
+                query: None,
+                workflow_execution_task_list: None,
+                scheduled_timestamp: None,
+                started_timestamp: None,
+                next_event_id: 0,
+                total_history_bytes: 0,
+            })
+        }
+
+        async fn poll_for_activity_task(
+            &self,
+            _request: PollForActivityTaskRequest,
+        ) -> Result<PollForActivityTaskResponse, TransportError> {
+            Ok(PollForActivityTaskResponse {
+                task_token: Vec::new(),
+                workflow_execution: None,
+                activity_id: String::new(),
+                activity_type: None,
+                input: None,
+                scheduled_timestamp: None,
+                started_timestamp: None,
+                schedule_to_close_timeout_seconds: None,
+                start_to_close_timeout_seconds: None,
+                heartbeat_timeout_seconds: None,
+                attempt: 0,
+                scheduled_timestamp_of_this_attempt: None,
+                heartbeat_details: None,
+                workflow_type: None,
+                workflow_domain: None,
+                header: None,
+            })
+        }
+    }
+
+    fn worker(options: WorkerOptions) -> CadenceWorker {
+        CadenceWorker::new(
+            "test-domain",
+            "test-task-list",
+            options,
+            Arc::new(WorkflowRegistry::new()),
+            Arc::new(Stubbed(QuietService)),
+        )
+    }
+
+    /// The `(decision, activity)` poller counts a started worker registered.
+    fn started_poller_counts(worker: &CadenceWorker) -> (usize, usize) {
+        let guard = worker.poller_manager.lock().unwrap();
+        guard
+            .as_ref()
+            .expect("worker must be started")
+            .poller_counts()
+    }
+
+    #[tokio::test]
+    async fn test_double_start_yields_already_started() {
+        let worker = worker(WorkerOptions::default());
+        worker.start().expect("first start succeeds");
+        assert!(
+            matches!(worker.start(), Err(WorkerError::AlreadyStarted)),
+            "a second start must be rejected as AlreadyStarted"
+        );
+        worker.stop();
+    }
+
+    #[tokio::test]
+    async fn test_disable_workflow_worker_skips_decision_pollers() {
+        let options = WorkerOptions {
+            disable_workflow_worker: true,
+            ..Default::default()
+        };
+        let expected_activity = options.max_concurrent_activity_task_pollers;
+        let worker = worker(options);
+        worker.start().expect("start");
+
+        let (decision, activity) = started_poller_counts(&worker);
+        assert_eq!(
+            decision, 0,
+            "no decision pollers when the workflow worker is disabled"
+        );
+        assert_eq!(
+            activity, expected_activity,
+            "activity pollers are still created"
+        );
+        worker.stop();
+    }
+
+    #[tokio::test]
+    async fn test_disable_activity_worker_skips_activity_pollers() {
+        let options = WorkerOptions {
+            disable_activity_worker: true,
+            ..Default::default()
+        };
+        let expected_decision = options.max_concurrent_decision_task_pollers;
+        let worker = worker(options);
+        worker.start().expect("start");
+
+        let (decision, activity) = started_poller_counts(&worker);
+        assert_eq!(
+            activity, 0,
+            "no activity pollers when the activity worker is disabled"
+        );
+        assert_eq!(
+            decision, expected_decision,
+            "decision pollers are still created"
+        );
+        worker.stop();
+    }
+
+    #[tokio::test]
+    async fn test_both_workers_enabled_creates_both_poller_sets() {
+        let options = WorkerOptions::default();
+        let (exp_decision, exp_activity) = (
+            options.max_concurrent_decision_task_pollers,
+            options.max_concurrent_activity_task_pollers,
+        );
+        let worker = worker(options);
+        worker.start().expect("start");
+
+        let (decision, activity) = started_poller_counts(&worker);
+        assert_eq!(decision, exp_decision);
+        assert_eq!(activity, exp_activity);
+        worker.stop();
+    }
+}

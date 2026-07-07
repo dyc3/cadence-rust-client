@@ -1306,6 +1306,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reports_non_empty_history_without_started_event() {
+        // A non-empty history that carries no WorkflowExecutionStarted event has
+        // no workflow type to resolve, so replay fails cleanly with a typed
+        // error rather than panicking or misreplaying (issue #176: a history
+        // missing WorkflowExecutionStarted must produce a clean typed error).
+        let replayer = replayer_with("Noop");
+        let history = vec![
+            decision_scheduled(2),
+            decision_started(3, 2),
+            decision_completed(4, 2, 3),
+        ];
+        let report = replayer.replay_history("wf", "run", history).await;
+        assert!(
+            matches!(report.outcome, Err(ReplayError::NoWorkflowType)),
+            "outcome: {:?}",
+            report.outcome
+        );
+    }
+
+    #[tokio::test]
     async fn replays_registered_workflow_with_correct_metadata() {
         let replayer = replayer_with("Noop");
         let report = replayer

@@ -1794,4 +1794,92 @@ mod tests {
             "the recorded details are visible to the heartbeat loop"
         );
     }
+
+    /// End-to-end (worker-level) coverage of server-requested cancellation of a
+    /// plain, non-session activity: a long-running heartbeating activity polls
+    /// `ctx.is_cancelled()` and must observe it flip false -> true once the mock
+    /// service returns `cancel_requested: true` on a heartbeat, then report a
+    /// canceled disposition (Go's `TestHeartBeat_*` family). This is the only
+    /// path that turns a heartbeat response into the `is_cancelled` view.
+    #[tokio::test]
+    async fn plain_activity_observes_server_requested_cancellation() {
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Clone)]
+        struct CancelObservingActivity {
+            observed: Arc<AtomicBool>,
+        }
+
+        impl crate::registry::Activity for CancelObservingActivity {
+            fn execute(
+                &self,
+                ctx: &crabdance_activity::ActivityContext,
+                _input: Option<Vec<u8>>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<u8>, crate::registry::ActivityErrorDefault>,
+                        > + Send,
+                >,
+            > {
+                // The context is cheap to clone (Arc-backed) and the clone shares
+                // the same server-cancel latch, so the activity can poll it across
+                // await points (the trait's future is `'static`).
+                let ctx = ctx.clone();
+                let observed = self.observed.clone();
+                Box::pin(async move {
+                    for _ in 0..1000 {
+                        if ctx.is_cancelled() {
+                            observed.store(true, Ordering::SeqCst);
+                            return Err(ActivityError::cancelled());
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Ok(Vec::new())
+                })
+            }
+        }
+
+        // The mock service requests cancellation on every heartbeat.
+        let recording = RecordingService::default();
+        recording.heartbeat_cancel.store(true, Ordering::Relaxed);
+        let service = Arc::new(Stubbed(recording));
+
+        let registry = crate::registry::WorkflowRegistry::new();
+        let observed = Arc::new(AtomicBool::new(false));
+        registry.register_activity(
+            "TestActivity",
+            Box::new(CancelObservingActivity {
+                observed: observed.clone(),
+            }),
+        );
+        let handler = ActivityTaskHandler::new(
+            service.clone(),
+            Arc::new(registry),
+            "test-identity".to_string(),
+            None,
+        );
+
+        // A heartbeat timeout makes the worker heartbeat the activity (first tick
+        // is immediate), delivering the server's cancel request promptly.
+        let mut task = task_with_token(b"tok-cancel-obs");
+        task.heartbeat_timeout_seconds = Some(1);
+
+        let result = handler.handle(task).await;
+
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "the activity must observe ctx.is_cancelled() flip to true"
+        );
+        assert!(
+            matches!(result, Err(CadenceError::Canceled(_))),
+            "a server-cancelled activity surfaces as a CanceledError"
+        );
+        assert_eq!(
+            service.recorded(),
+            Some(RecordedResponse::Canceled { details: None }),
+            "the worker must report the cancellation to the server"
+        );
+        assert!(service.heartbeats() >= 1, "at least one heartbeat was sent");
+    }
 }

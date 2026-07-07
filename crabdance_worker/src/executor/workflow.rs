@@ -1331,6 +1331,65 @@ fn is_full_history(events: &[crabdance_proto::shared::HistoryEvent]) -> bool {
     )
 }
 
+/// Verify a decision task's history is well-formed before it is replayed,
+/// mirroring the sanity checks in Go's `history` event handler
+/// (`internal_task_handlers.go`):
+///
+/// * **Gap** — Cadence assigns gapless `event_id`s, so adjacent events must be
+///   consecutive. A skip is Go's `missing history events`.
+/// * **Missing started event** — a full (re)build from scratch (`require_started`)
+///   must begin at `WorkflowExecutionStarted`; a sticky incremental slice
+///   resuming a cached engine legitimately starts mid-history, so the check is
+///   skipped there.
+/// * **Truncation** — the stream must reach the decision task's
+///   `started_event_id` target; ending early is Go's `premature end of stream`.
+///   The caller passes `started_event_id <= 0` to disable this (query tasks, and
+///   full-history refetches whose ids no longer relate to the task target).
+///
+/// An empty history has nothing to validate (a sticky query answered from cached
+/// state), so it passes.
+fn validate_history_integrity(
+    events: &[crabdance_proto::shared::HistoryEvent],
+    require_started: bool,
+    started_event_id: i64,
+) -> Result<(), crabdance_core::HistoryIntegrityError> {
+    use crabdance_core::HistoryIntegrityError;
+    use crabdance_proto::shared::EventType;
+
+    let Some(first) = events.first() else {
+        return Ok(());
+    };
+
+    if require_started && first.event_type != EventType::WorkflowExecutionStarted {
+        return Err(HistoryIntegrityError::MissingStartedEvent);
+    }
+
+    // Events must be strictly consecutive by id (Go's per-event `nextEventID`
+    // increment; a mismatch is a gap).
+    let mut expected = first.event_id;
+    for event in events {
+        if event.event_id != expected {
+            return Err(HistoryIntegrityError::MissingEvents {
+                expected,
+                received: event.event_id,
+            });
+        }
+        expected += 1;
+    }
+
+    // `expected` is now one past the last processed id (Go's post-loop
+    // `nextEventID`). A stream that never reached the started-event target was
+    // truncated (Go's `verifyAllEventsProcessed`).
+    if started_event_id > 0 && expected <= started_event_id {
+        return Err(HistoryIntegrityError::Truncated {
+            expected_last: started_event_id,
+            last_seen: expected - 1,
+        });
+    }
+
+    Ok(())
+}
+
 fn is_terminal_workflow_decision(decision: &Decision) -> bool {
     use crabdance_proto::shared::DecisionType;
     matches!(
@@ -1877,6 +1936,11 @@ impl WorkflowExecutor {
             Option<Vec<u8>>,
             crabdance_core::PropagationContext,
         )> = None;
+        // Whether we replaced the task's delivered history with a full-history
+        // fetch (stale-cache rebuild / sticky miss). The truncation check applies
+        // only to the *delivered* stream, not to a server-authoritative refetch,
+        // whose event ids no longer relate to this task's `started_event_id`.
+        let mut refetched = false;
         let (engine_arc, from_cache) = match self.cache.get(&key) {
             Some(cached) => {
                 // A cached engine can only fold an incremental slice, and only when
@@ -1911,6 +1975,7 @@ impl WorkflowExecutor {
                     self.live_local_activities.remove(&key);
                     if !full_history {
                         events = self.fetch_full_history(&workflow_id, &run_id).await?;
+                        refetched = true;
                     }
                     (self.new_engine(), false)
                 }
@@ -1926,6 +1991,7 @@ impl WorkflowExecutor {
                         "sticky cache miss on incremental history; fetching full history to rebuild"
                     );
                     events = self.fetch_full_history(&workflow_id, &run_id).await?;
+                    refetched = true;
                 }
                 (self.new_engine(), false)
             }
@@ -1936,6 +2002,42 @@ impl WorkflowExecutor {
             last_processed_event_id = engine_arc.lock().unwrap().last_processed_event_id,
             "engine state"
         );
+
+        // Fail the decision task cleanly if the history is malformed, rather than
+        // feeding a gapped/truncated stream into the replayer (Go's `history`
+        // event-handler sanity checks). A fresh (re)build must begin at
+        // `WorkflowExecutionStarted`; a sticky incremental slice legitimately
+        // starts mid-history, so the started-event check is skipped when resuming
+        // a cached engine. Match Go's sticky-cache asymmetry: a gap or missing
+        // started event evicts the cached workflow (its state is now suspect),
+        // while a premature end of stream keeps it (the state built so far is
+        // valid, the stream was merely truncated).
+        // Truncation is meaningful only for the stream the server delivered in
+        // this task; a full-history refetch is authoritative and complete, and
+        // its event ids no longer relate to this task's `started_event_id`.
+        let truncation_target = if is_query || refetched {
+            0
+        } else {
+            task.started_event_id
+        };
+        if let Err(integrity) = validate_history_integrity(&events, !from_cache, truncation_target)
+        {
+            match integrity {
+                crabdance_core::HistoryIntegrityError::Truncated { .. } => {}
+                crabdance_core::HistoryIntegrityError::MissingEvents { .. }
+                | crabdance_core::HistoryIntegrityError::MissingStartedEvent => {
+                    self.cache.remove(&key);
+                    self.live_local_activities.remove(&key);
+                }
+            }
+            warn!(
+                workflow_id = %workflow_id,
+                run_id = %run_id,
+                error = %integrity,
+                "history integrity check failed; failing the decision task"
+            );
+            return Err(integrity.into());
+        }
 
         {
             let mut engine = engine_arc.lock().unwrap();
@@ -7935,5 +8037,180 @@ mod tests {
             "the sticky follow-up's schedule must reuse the cached propagation seed \
              (the incremental slice has no started event to re-derive it from)"
         );
+    }
+
+    // ---- History-integrity checks (issue #176, go-client parity) ---------------
+
+    use crabdance_core::HistoryIntegrityError;
+
+    /// Run a first decision task for `TestWorkflow` that schedules its activity
+    /// and then blocks awaiting the result, so the engine is left non-terminal
+    /// and cached. Returns the shared executor and cache so a follow-up
+    /// (malformed) task can be fed to it. The cached engine's boundary is the
+    /// first `DecisionTaskStarted` (event id 3).
+    async fn cached_after_first_task() -> (WorkflowExecutor, Arc<WorkflowCache>) {
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+        let cache = Arc::new(WorkflowCache::new(10));
+        let executor = make_executor_with_cache(registry, WorkerOptions::default(), cache.clone());
+
+        let events = vec![
+            history_started("TestWorkflow", 0),
+            decision_scheduled(2, 0),
+            decision_started(3, 0),
+        ];
+        let task = decision_task("wf", "run", "TestWorkflow", events, 0, 3);
+        executor
+            .execute_decision_task(task)
+            .await
+            .expect("first task schedules the activity and blocks");
+        assert_eq!(cache.len(), 1, "a non-terminal workflow must be cached");
+        (executor, cache)
+    }
+
+    #[tokio::test]
+    async fn test_gapped_full_history_fails_with_missing_events_error() {
+        // A fresh full history with a deliberate event-id gap (5 is skipped)
+        // must fail the decision task with a clean typed error, not panic or
+        // replay as if valid (Go's "missing history events").
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_workflow("TestWorkflow", Box::new(TestWorkflow));
+        let executor = make_executor(registry, WorkerOptions::default());
+
+        let events = vec![
+            history_started("TestWorkflow", 0),
+            decision_scheduled(2, 0),
+            decision_started(3, 0),
+            decision_completed(4, 0),
+            // event id 5 is missing — jump straight to 6.
+            decision_scheduled(6, 0),
+        ];
+        let task = decision_task("wf", "run", "TestWorkflow", events, 0, 3);
+        let err = executor
+            .execute_decision_task(task)
+            .await
+            .expect_err("a gapped history must fail the decision task");
+        assert!(
+            matches!(
+                err,
+                CadenceError::HistoryIntegrity(HistoryIntegrityError::MissingEvents {
+                    expected: 5,
+                    received: 6,
+                })
+            ),
+            "expected a MissingEvents integrity error, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_truncated_history_keeps_cached_workflow() {
+        // Go's cache asymmetry: a premature end of stream (the task's
+        // started_event_id target is never reached) fails the decision task but
+        // KEEPS the cached workflow — the state built so far is valid.
+        let (executor, cache) = cached_after_first_task().await;
+
+        // Incremental sticky slice that resumes at the cached boundary (id 4)
+        // but ends at id 7, while the server says the started event is id 9.
+        let slice = vec![
+            decision_completed(4, 0),
+            activity_scheduled(5, "0", "test_activity", 0),
+            activity_started(6, 5, 0),
+            activity_completed(7, 5, 0),
+        ];
+        let task = decision_task("wf", "run", "TestWorkflow", slice, 3, 9);
+        let err = executor
+            .execute_decision_task(task)
+            .await
+            .expect_err("a truncated history must fail the decision task");
+        assert!(
+            matches!(
+                err,
+                CadenceError::HistoryIntegrity(HistoryIntegrityError::Truncated {
+                    expected_last: 9,
+                    last_seen: 7,
+                })
+            ),
+            "expected a Truncated integrity error, got: {err:?}"
+        );
+        assert_eq!(
+            cache.len(),
+            1,
+            "a truncated history must keep the cached workflow (Go parity)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_events_evicts_cached_workflow() {
+        // Go's cache asymmetry: an event-id gap fails the decision task AND
+        // evicts the cached workflow — its folded state is now suspect.
+        let (executor, cache) = cached_after_first_task().await;
+
+        // Incremental slice resuming at id 4 but with a gap (id 6 skipped).
+        let slice = vec![
+            decision_completed(4, 0),
+            activity_scheduled(5, "0", "test_activity", 0),
+            activity_completed(7, 5, 0),
+        ];
+        let task = decision_task("wf", "run", "TestWorkflow", slice, 3, 9);
+        let err = executor
+            .execute_decision_task(task)
+            .await
+            .expect_err("a gapped history must fail the decision task");
+        assert!(
+            matches!(
+                err,
+                CadenceError::HistoryIntegrity(HistoryIntegrityError::MissingEvents {
+                    expected: 6,
+                    received: 7,
+                })
+            ),
+            "expected a MissingEvents integrity error, got: {err:?}"
+        );
+        assert_eq!(
+            cache.len(),
+            0,
+            "missing events must evict the cached workflow (Go parity)"
+        );
+    }
+
+    #[test]
+    fn test_validate_history_integrity_branches() {
+        // Direct coverage of the pre-replay history sanity checks, including the
+        // missing-started-event branch used on a fresh full-history rebuild.
+        let good = vec![
+            history_started("TestWorkflow", 0),
+            decision_scheduled(2, 0),
+            decision_started(3, 0),
+        ];
+        assert!(validate_history_integrity(&good, true, 3).is_ok());
+
+        // Empty history has nothing to validate (sticky query from cached state).
+        assert!(validate_history_integrity(&[], true, 5).is_ok());
+
+        // A fresh rebuild that does not begin at WorkflowExecutionStarted.
+        let no_start = vec![decision_scheduled(2, 0), decision_started(3, 0)];
+        assert_eq!(
+            validate_history_integrity(&no_start, true, 0),
+            Err(HistoryIntegrityError::MissingStartedEvent)
+        );
+        // A sticky slice (require_started = false) legitimately starts mid-stream.
+        assert!(validate_history_integrity(&no_start, false, 3).is_ok());
+
+        // Gap detection.
+        let gapped = vec![
+            history_started("TestWorkflow", 0),
+            decision_scheduled(2, 0),
+            decision_completed(4, 0),
+        ];
+        assert_eq!(
+            validate_history_integrity(&gapped, true, 0),
+            Err(HistoryIntegrityError::MissingEvents {
+                expected: 3,
+                received: 4,
+            })
+        );
+
+        // Truncation is disabled by a non-positive target (query / refetch).
+        assert!(validate_history_integrity(&good, true, 0).is_ok());
     }
 }

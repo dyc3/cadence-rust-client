@@ -501,10 +501,53 @@ pub enum CadenceError {
     #[error("{0}")]
     PotentialDeadlock(String),
 
+    /// The decision task's history failed an integrity check before replay
+    /// (an event-ID gap, a premature end of stream, or a missing
+    /// `WorkflowExecutionStarted`). Mirrors the sanity checks Go's `history`
+    /// event handler runs (`internal_task_handlers.go`): rather than feed a
+    /// corrupt or partially-fetched history into the replayer, the decision
+    /// task is failed with this typed error.
+    #[error(transparent)]
+    HistoryIntegrity(#[from] HistoryIntegrityError),
+
     /// Generic catch-all for other error types
     /// This is used for compatibility and should be avoided in new code
     #[error("Other error: {0}")]
     Other(String),
+}
+
+/// Why a decision task's history failed its pre-replay integrity check.
+///
+/// These mirror the sanity checks in Go's `history` event handler
+/// (`cadence-go-client/internal/internal_task_handlers.go`): a gapped history
+/// (`missing history events`), a truncated stream (`premature end of stream`),
+/// or a history that does not begin with `WorkflowExecutionStarted`. Surfacing
+/// them as a distinct typed error keeps a malformed history from being replayed
+/// as if it were valid (a silent wrong-replay), and lets the executor apply the
+/// cache asymmetry Go does (a gap evicts the sticky entry; a truncation keeps
+/// it).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HistoryIntegrityError {
+    /// Two adjacent events are not consecutive by `event_id`: the stream skipped
+    /// one or more events. Go: `missing history events, expectedNextEventID=%v
+    /// but receivedNextEventID=%v`.
+    #[error("missing history events, expected event id {expected} but received {received}")]
+    MissingEvents { expected: i64, received: i64 },
+
+    /// The history ended before reaching the decision task's `started_event_id`
+    /// target — a partially-fetched (truncated) stream. Go: `history_events:
+    /// premature end of stream, expectedLastEventID=%v but no more events after
+    /// eventID=%v`.
+    #[error(
+        "history_events: premature end of stream, expected last event id {expected_last} \
+         but no more events after event id {last_seen}"
+    )]
+    Truncated { expected_last: i64, last_seen: i64 },
+
+    /// A non-empty history that does not begin with `WorkflowExecutionStarted`
+    /// while a full history was required to (re)build the workflow from scratch.
+    #[error("history is missing the WorkflowExecutionStarted event")]
+    MissingStartedEvent,
 }
 
 impl From<NonDeterministicError> for CadenceError {
