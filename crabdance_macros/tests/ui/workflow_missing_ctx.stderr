@@ -1,0 +1,5 @@
+error: workflow function must accept a context argument
+ --> tests/ui/workflow_missing_ctx.rs:5:1
+  |
+5 | async fn my_workflow() -> Result<(), Err> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
