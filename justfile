@@ -50,6 +50,10 @@ test-smaller-scenarios:
 test-resources-sqlite:
     cargo test -p crabdance --features integration --test resources_deadpool_sqlite_integration -- --test-threads=1 --nocapture
 
+# Run graceful worker.stop() mid-flight integration test (#203)
+test-graceful-stop:
+    cargo test -p crabdance --features integration --test graceful_stop_integration -- --test-threads=1 --nocapture
+
 # Run all integration tests (alias for `integration`)
 test-all-integration: integration
 
