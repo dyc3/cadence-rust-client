@@ -555,4 +555,259 @@ mod tests {
             .expect_err("missing recorded result should block replay");
         assert!(matches!(err, ReplayError::BlockedDuringReplay));
     }
+
+    #[test]
+    fn replays_child_workflow_from_recorded_completion() {
+        // A workflow whose only schedulable command is a child workflow. On replay the
+        // recorded `ChildWorkflowCompleted` resolves the `StartChildWorkflow` command, so
+        // the parent makes progress and reproduces the recorded command sequence.
+        async fn parent(ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
+            let options = crabdance_core::ChildWorkflowOptions {
+                workflow_id: "child-1".to_string(),
+                ..Default::default()
+            };
+            ctx.execute_child_workflow("process_order", None, options)
+                .await
+        }
+
+        let history = RecordedHistory {
+            start_time_nanos: 0,
+            events: vec![RecordedEvent::ChildWorkflowCompleted {
+                workflow_id: "child-1".to_string(),
+                result: b"child-done".to_vec(),
+            }],
+            expected_commands: vec![CommandRecord::StartChildWorkflow {
+                workflow_id: "child-1".to_string(),
+                workflow_type: "process_order".to_string(),
+            }],
+            expected_outcome: Some(RecordedOutcome::Completed(b"child-done".to_vec())),
+        };
+
+        replay_workflow(&history, "parent", parent)
+            .expect("child-workflow completion must replay deterministically");
+    }
+
+    #[test]
+    fn replays_workflow_branching_on_recorded_activity_failure() {
+        // The first activity is recorded as *failed*; the workflow catches that error and
+        // compensates with a second activity. This exercises the resolver's
+        // `Some(Err(reason))` arm — the failure must resolve (not block) and drive the
+        // recorded compensation branch.
+        async fn with_compensation(ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
+            match ctx
+                .execute_activity("charge", None, Default::default())
+                .await
+            {
+                Ok(charged) => Ok(charged),
+                Err(_) => {
+                    ctx.execute_activity("refund", None, Default::default())
+                        .await
+                }
+            }
+        }
+
+        let history = RecordedHistory {
+            start_time_nanos: 0,
+            events: vec![
+                RecordedEvent::ActivityFailed {
+                    activity_id: "0".to_string(),
+                    reason: "card declined".to_string(),
+                },
+                RecordedEvent::ActivityCompleted {
+                    activity_id: "1".to_string(),
+                    result: b"refunded".to_vec(),
+                },
+            ],
+            expected_commands: vec![
+                CommandRecord::ScheduleActivity {
+                    activity_id: "0".to_string(),
+                    activity_type: "charge".to_string(),
+                },
+                CommandRecord::ScheduleActivity {
+                    activity_id: "1".to_string(),
+                    activity_type: "refund".to_string(),
+                },
+            ],
+            expected_outcome: Some(RecordedOutcome::Completed(b"refunded".to_vec())),
+        };
+
+        replay_workflow(&history, "with_compensation", with_compensation)
+            .expect("recorded activity failure must replay through the compensation branch");
+    }
+
+    #[test]
+    fn detects_recorded_failure_now_succeeding() {
+        // History recorded the workflow as `Failed`; the current code returns `Ok`. The
+        // schedulable command sequence is unchanged (empty), so only the terminal-outcome
+        // assertion can catch the flipped decision.
+        async fn now_succeeds(_ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
+            Ok(b"ok".to_vec())
+        }
+
+        let history = RecordedHistory {
+            start_time_nanos: 0,
+            events: vec![],
+            expected_commands: vec![],
+            expected_outcome: Some(RecordedOutcome::Failed),
+        };
+
+        let err = replay_workflow(&history, "now_succeeds", now_succeeds)
+            .expect_err("a recorded failure that now succeeds must be flagged");
+        assert!(matches!(
+            err,
+            ReplayError::OutcomeMismatch {
+                expected: RecordedOutcome::Failed
+            }
+        ));
+    }
+
+    #[test]
+    fn detects_recorded_completion_now_failing() {
+        // The inverse: history recorded a successful completion, the current code now
+        // returns an error. The terminal-outcome assertion must catch it.
+        async fn now_fails(_ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
+            Err(WorkflowError::message("boom"))
+        }
+
+        let history = RecordedHistory {
+            start_time_nanos: 0,
+            events: vec![],
+            expected_commands: vec![],
+            expected_outcome: Some(RecordedOutcome::Completed(b"ok".to_vec())),
+        };
+
+        let err = replay_workflow(&history, "now_fails", now_fails)
+            .expect_err("a recorded completion that now fails must be flagged");
+        assert!(matches!(
+            err,
+            ReplayError::OutcomeMismatch {
+                expected: RecordedOutcome::Completed(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn detects_short_command_prefix_against_completed_recording() {
+        // The workflow completes cleanly after a single activity, but history recorded a
+        // *second* activity. The emitted prefix matches, but the workflow ran out of
+        // commands before the recording did — a divergence flagged at the trailing index
+        // with `actual: None` (not `BlockedDuringReplay`, since the workflow completed).
+        async fn only_one(ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
+            ctx.execute_activity("charge", None, Default::default())
+                .await
+        }
+
+        let history = RecordedHistory {
+            start_time_nanos: 0,
+            events: vec![RecordedEvent::ActivityCompleted {
+                activity_id: "0".to_string(),
+                result: b"charged".to_vec(),
+            }],
+            expected_commands: vec![
+                CommandRecord::ScheduleActivity {
+                    activity_id: "0".to_string(),
+                    activity_type: "charge".to_string(),
+                },
+                CommandRecord::ScheduleActivity {
+                    activity_id: "1".to_string(),
+                    activity_type: "notify".to_string(),
+                },
+            ],
+            expected_outcome: None,
+        };
+
+        let err = replay_workflow(&history, "only_one", only_one)
+            .expect_err("a short command prefix against a longer recording must diverge");
+        match err {
+            ReplayError::NonDeterministic {
+                index,
+                expected,
+                actual,
+            } => {
+                assert_eq!(index, 1, "divergence is at the trailing (missing) command");
+                assert!(matches!(
+                    expected,
+                    Some(CommandRecord::ScheduleActivity { .. })
+                ));
+                assert!(actual.is_none(), "the workflow emitted no command there");
+            }
+            other => panic!("expected NonDeterministic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replays_fire_and_forget_signal_and_cancel_external() {
+        // Signalling and cancelling an external workflow are fire-and-forget: the resolver
+        // acknowledges them immediately. Both commands must be emitted in order and the
+        // workflow completes without blocking.
+        async fn notifier(ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
+            ctx.signal_external_workflow("other-wf", None, "wake_up", None)
+                .await?;
+            ctx.request_cancel_external_workflow("stale-wf", None)
+                .await?;
+            Ok(b"notified".to_vec())
+        }
+
+        let history = RecordedHistory {
+            start_time_nanos: 0,
+            events: vec![],
+            expected_commands: vec![
+                CommandRecord::SignalExternalWorkflow {
+                    workflow_id: "other-wf".to_string(),
+                    signal_name: "wake_up".to_string(),
+                },
+                CommandRecord::RequestCancelExternalWorkflow {
+                    workflow_id: "stale-wf".to_string(),
+                },
+            ],
+            expected_outcome: Some(RecordedOutcome::Completed(b"notified".to_vec())),
+        };
+
+        replay_workflow(&history, "notifier", notifier)
+            .expect("fire-and-forget signal/cancel-external must replay without blocking");
+    }
+
+    #[test]
+    fn replays_recorded_non_zero_start_time() {
+        // A workflow that reads its (deterministic) start time. Replay must serve the
+        // recorded `start_time_nanos`, not wall-clock time, so the returned timestamp is
+        // exactly what history recorded.
+        const START: i64 = 1_600_000_000_000_000_000; // 2020-09-13T12:26:40Z
+        async fn reads_time(ctx: WorkflowContext) -> Result<Vec<u8>, DefaultWorkflowError> {
+            let nanos = ctx
+                .now()
+                .timestamp_nanos_opt()
+                .expect("timestamp within representable range");
+            Ok(nanos.to_le_bytes().to_vec())
+        }
+
+        let history = RecordedHistory {
+            start_time_nanos: START,
+            events: vec![],
+            expected_commands: vec![],
+            expected_outcome: Some(RecordedOutcome::Completed(START.to_le_bytes().to_vec())),
+        };
+
+        replay_workflow(&history, "reads_time", reads_time)
+            .expect("recorded non-zero start time must be served deterministically on replay");
+    }
+
+    #[test]
+    fn replay_error_converts_to_non_deterministic_workflow_error() {
+        // `into_workflow_error` is the bridge from a replay divergence to the normal
+        // workflow-error channel used by the worker's replay/CI gate.
+        let err = ReplayError::NonDeterministic {
+            index: 3,
+            expected: Some(CommandRecord::StartTimer {
+                timer_id: "0".to_string(),
+                duration_millis: 1000,
+            }),
+            actual: None,
+        };
+        let message = err.to_string();
+        match err.into_workflow_error() {
+            WorkflowError::NonDeterministic(m) => assert_eq!(m, message),
+            other => panic!("expected NonDeterministic workflow error, got {other:?}"),
+        }
+    }
 }

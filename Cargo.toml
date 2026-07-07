@@ -78,6 +78,8 @@ sysinfo = "0.31"
 # Binary-checksum default: md5 of the running executable (Go parity), hex-encoded.
 md-5 = "0.10"
 hex = "0.4"
+# Compile-fail UI testing for proc-macro diagnostics (dev-only).
+trybuild = "1.0"
 
 crabdance_proto = { path = "./crabdance_proto", version = "0.3.0" }
 crabdance_core = { path = "./crabdance_core", version = "0.3.0" }

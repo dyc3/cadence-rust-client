@@ -501,10 +501,53 @@ pub enum CadenceError {
     #[error("{0}")]
     PotentialDeadlock(String),
 
+    /// The decision task's history failed an integrity check before replay
+    /// (an event-ID gap, a premature end of stream, or a missing
+    /// `WorkflowExecutionStarted`). Mirrors the sanity checks Go's `history`
+    /// event handler runs (`internal_task_handlers.go`): rather than feed a
+    /// corrupt or partially-fetched history into the replayer, the decision
+    /// task is failed with this typed error.
+    #[error(transparent)]
+    HistoryIntegrity(#[from] HistoryIntegrityError),
+
     /// Generic catch-all for other error types
     /// This is used for compatibility and should be avoided in new code
     #[error("Other error: {0}")]
     Other(String),
+}
+
+/// Why a decision task's history failed its pre-replay integrity check.
+///
+/// These mirror the sanity checks in Go's `history` event handler
+/// (`cadence-go-client/internal/internal_task_handlers.go`): a gapped history
+/// (`missing history events`), a truncated stream (`premature end of stream`),
+/// or a history that does not begin with `WorkflowExecutionStarted`. Surfacing
+/// them as a distinct typed error keeps a malformed history from being replayed
+/// as if it were valid (a silent wrong-replay), and lets the executor apply the
+/// cache asymmetry Go does (a gap evicts the sticky entry; a truncation keeps
+/// it).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HistoryIntegrityError {
+    /// Two adjacent events are not consecutive by `event_id`: the stream skipped
+    /// one or more events. Go: `missing history events, expectedNextEventID=%v
+    /// but receivedNextEventID=%v`.
+    #[error("missing history events, expected event id {expected} but received {received}")]
+    MissingEvents { expected: i64, received: i64 },
+
+    /// The history ended before reaching the decision task's `started_event_id`
+    /// target — a partially-fetched (truncated) stream. Go: `history_events:
+    /// premature end of stream, expectedLastEventID=%v but no more events after
+    /// eventID=%v`.
+    #[error(
+        "history_events: premature end of stream, expected last event id {expected_last} \
+         but no more events after event id {last_seen}"
+    )]
+    Truncated { expected_last: i64, last_seen: i64 },
+
+    /// A non-empty history that does not begin with `WorkflowExecutionStarted`
+    /// while a full history was required to (re)build the workflow from scratch.
+    #[error("history is missing the WorkflowExecutionStarted event")]
+    MissingStartedEvent,
 }
 
 impl From<NonDeterministicError> for CadenceError {
@@ -740,5 +783,167 @@ mod tests {
             message: String::new()
         })
         .is_service_busy());
+    }
+
+    #[test]
+    fn test_grpc_status_classification_matches_go_table_for_every_code() {
+        // Mirrors `isServiceTransientError`'s gRPC-code branch: only these six
+        // codes are retryable, and only ResourceExhausted carries the extra
+        // service-busy retry-after delay. Table-driven over every `tonic::Code`
+        // so a typo in the match arms is caught immediately.
+        let cases = [
+            (Code::Ok, false, false),
+            (Code::Cancelled, false, false),
+            (Code::Unknown, true, false),
+            (Code::InvalidArgument, false, false),
+            (Code::DeadlineExceeded, true, false),
+            (Code::NotFound, false, false),
+            (Code::AlreadyExists, false, false),
+            (Code::PermissionDenied, false, false),
+            (Code::ResourceExhausted, true, true),
+            (Code::FailedPrecondition, false, false),
+            (Code::Aborted, true, false),
+            (Code::OutOfRange, false, false),
+            (Code::Unimplemented, false, false),
+            (Code::Internal, true, false),
+            (Code::Unavailable, true, false),
+            (Code::DataLoss, false, false),
+            (Code::Unauthenticated, false, false),
+        ];
+
+        for (code, expect_retryable, expect_service_busy) in cases {
+            let err = TransportError::GrpcStatus {
+                code,
+                message: "boom".to_string(),
+                details: Vec::new(),
+            };
+            assert_eq!(
+                err.is_retryable(),
+                expect_retryable,
+                "is_retryable({code:?}) expected {expect_retryable}"
+            );
+            assert_eq!(
+                err.is_service_busy(),
+                expect_service_busy,
+                "is_service_busy({code:?}) expected {expect_service_busy}"
+            );
+            assert_eq!(err.grpc_code(), Some(code));
+        }
+    }
+
+    #[test]
+    fn test_grpc_code_is_none_for_non_grpc_variants() {
+        assert_eq!(
+            TransportError::Timeout(Duration::from_secs(1)).grpc_code(),
+            None
+        );
+        assert_eq!(
+            TransportError::Server(ServerError::ServiceBusy {
+                message: String::new()
+            })
+            .grpc_code(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_from_tonic_status_preserves_code_message_and_details() {
+        let status = tonic::Status::new(Code::Unavailable, "server is down");
+        let err: TransportError = status.into();
+        match err {
+            TransportError::GrpcStatus {
+                code,
+                message,
+                details,
+            } => {
+                assert_eq!(code, Code::Unavailable);
+                assert_eq!(message, "server is down");
+                assert_eq!(details, Vec::<u8>::new());
+            }
+            other => panic!("expected GrpcStatus, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_is_predicates_true_only_for_own_variant() {
+        // A wrong-variant typo in any of these `matches!` bodies must fail this
+        // test: each predicate should be true for exactly the `CadenceError`
+        // variant it names, and false for every other variant in this table.
+        let non_deterministic = CadenceError::from(factory::non_deterministic_error(
+            NonDeterminismReason::Mismatch,
+            "wt",
+            "wid",
+            "rid",
+            "tl",
+            "dn",
+            None,
+            None,
+        ));
+
+        type PredicateCase = (&'static str, CadenceError, fn(&CadenceError) -> bool);
+
+        let cases: [PredicateCase; 8] = [
+            (
+                "custom",
+                CadenceError::Custom(CustomError::new("reason", Vec::new())),
+                is_custom_error,
+            ),
+            (
+                "canceled",
+                CadenceError::Canceled(CanceledError::new(Vec::new())),
+                is_canceled_error,
+            ),
+            (
+                "timeout",
+                CadenceError::Timeout(TimeoutError::new(
+                    TimeoutType::StartToClose,
+                    Vec::new(),
+                    Vec::new(),
+                )),
+                is_timeout_error,
+            ),
+            (
+                "terminated",
+                CadenceError::Terminated(TerminatedError::new(Vec::new())),
+                is_terminated_error,
+            ),
+            (
+                "continue_as_new",
+                CadenceError::ContinueAsNew(ContinueAsNewError::new(
+                    "wf_type",
+                    "task_list",
+                    Vec::new(),
+                    1,
+                    1,
+                )),
+                is_continue_as_new_error,
+            ),
+            (
+                "panic",
+                CadenceError::Panic(PanicError::new("message", "stack")),
+                is_panic_error,
+            ),
+            (
+                "generic",
+                CadenceError::Generic(GenericError::new("message")),
+                is_generic_error,
+            ),
+            (
+                "non_deterministic",
+                non_deterministic,
+                is_non_deterministic_error,
+            ),
+        ];
+
+        for (subject_name, subject, _) in &cases {
+            for (predicate_name, _, predicate) in &cases {
+                let result = predicate(subject);
+                let expected = subject_name == predicate_name;
+                assert_eq!(
+                    result, expected,
+                    "expected {predicate_name}({subject_name}) == {expected}, got {result}"
+                );
+            }
+        }
     }
 }

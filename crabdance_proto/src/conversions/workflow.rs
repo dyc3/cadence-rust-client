@@ -614,3 +614,232 @@ impl From<pb::RefreshWorkflowTasksResponse> for api::RefreshWorkflowTasksRespons
         api::RefreshWorkflowTasksResponse {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn base_list_open_request() -> api::ListOpenWorkflowExecutionsRequest {
+        api::ListOpenWorkflowExecutionsRequest {
+            domain: "d".to_string(),
+            maximum_page_size: 10,
+            next_page_token: None,
+            start_time_filter: None,
+            execution_filter: None,
+            type_filter: None,
+            status_filter: None,
+        }
+    }
+
+    /// Issue #190: the `ListOpen` filters oneof selects the execution filter when
+    /// present.
+    #[test]
+    fn test_list_open_execution_filter_branch() {
+        let req = api::ListOpenWorkflowExecutionsRequest {
+            execution_filter: Some(api::WorkflowExecutionFilter {
+                workflow_id: "wf-1".to_string(),
+            }),
+            ..base_list_open_request()
+        };
+        let pb: pb::ListOpenWorkflowExecutionsRequest = req.into();
+        match pb.filters {
+            Some(pb::list_open_workflow_executions_request::Filters::ExecutionFilter(f)) => {
+                assert_eq!(f.workflow_id, "wf-1");
+            }
+            other => panic!("expected ExecutionFilter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_list_open_type_filter_branch() {
+        let req = api::ListOpenWorkflowExecutionsRequest {
+            type_filter: Some(api::WorkflowTypeFilter {
+                name: "MyType".to_string(),
+            }),
+            ..base_list_open_request()
+        };
+        let pb: pb::ListOpenWorkflowExecutionsRequest = req.into();
+        match pb.filters {
+            Some(pb::list_open_workflow_executions_request::Filters::TypeFilter(f)) => {
+                assert_eq!(f.name, "MyType");
+            }
+            other => panic!("expected TypeFilter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_list_open_no_filter_is_none() {
+        let pb: pb::ListOpenWorkflowExecutionsRequest = base_list_open_request().into();
+        assert!(pb.filters.is_none());
+    }
+
+    /// The oneof is mutually exclusive and the conversion checks the execution
+    /// filter first: when both are set, the execution filter wins and the type
+    /// filter is silently dropped. Pin that precedence.
+    #[test]
+    fn test_list_open_both_filters_execution_wins() {
+        let req = api::ListOpenWorkflowExecutionsRequest {
+            execution_filter: Some(api::WorkflowExecutionFilter {
+                workflow_id: "wf-1".to_string(),
+            }),
+            type_filter: Some(api::WorkflowTypeFilter {
+                name: "MyType".to_string(),
+            }),
+            ..base_list_open_request()
+        };
+        let pb: pb::ListOpenWorkflowExecutionsRequest = req.into();
+        assert!(matches!(
+            pb.filters,
+            Some(pb::list_open_workflow_executions_request::Filters::ExecutionFilter(_))
+        ));
+    }
+
+    fn base_list_closed_request() -> api::ListClosedWorkflowExecutionsRequest {
+        api::ListClosedWorkflowExecutionsRequest {
+            domain: "d".to_string(),
+            maximum_page_size: 10,
+            next_page_token: None,
+            start_time_filter: None,
+            execution_filter: None,
+            type_filter: None,
+            status_filter: None,
+        }
+    }
+
+    /// `ListClosed` adds a third `StatusFilter` branch, reached only when neither
+    /// execution nor type filter is set.
+    #[test]
+    fn test_list_closed_status_filter_branch() {
+        let req = api::ListClosedWorkflowExecutionsRequest {
+            status_filter: Some(api::WorkflowExecutionCloseStatus::Completed),
+            ..base_list_closed_request()
+        };
+        let pb: pb::ListClosedWorkflowExecutionsRequest = req.into();
+        match pb.filters {
+            Some(pb::list_closed_workflow_executions_request::Filters::StatusFilter(f)) => {
+                // Completed is wire discriminant 1 (see close_status_to_pb).
+                assert_eq!(f.status, pb::WorkflowExecutionCloseStatus::Completed as i32);
+            }
+            other => panic!("expected StatusFilter, got {other:?}"),
+        }
+    }
+
+    /// With both an execution filter and a status filter set, the execution
+    /// filter wins (checked first) and the status filter is dropped.
+    #[test]
+    fn test_list_closed_execution_beats_status() {
+        let req = api::ListClosedWorkflowExecutionsRequest {
+            execution_filter: Some(api::WorkflowExecutionFilter {
+                workflow_id: "wf-1".to_string(),
+            }),
+            status_filter: Some(api::WorkflowExecutionCloseStatus::Completed),
+            ..base_list_closed_request()
+        };
+        let pb: pb::ListClosedWorkflowExecutionsRequest = req.into();
+        assert!(matches!(
+            pb.filters,
+            Some(pb::list_closed_workflow_executions_request::Filters::ExecutionFilter(_))
+        ));
+    }
+
+    /// Issue #190: a fully-populated `pb::WorkflowExecutionInfo` maps every field
+    /// through `pb_workflow_execution_info_to_api` (only ever exercised live
+    /// otherwise). Note `parent_domain_id` is sourced from the parent's
+    /// `domain_name`, and `parent_execution` from the parent's nested execution.
+    #[test]
+    fn test_pb_workflow_execution_info_full_mapping() {
+        let info = pb::WorkflowExecutionInfo {
+            workflow_execution: Some(pb::WorkflowExecution {
+                workflow_id: "wf-1".to_string(),
+                run_id: "run-1".to_string(),
+            }),
+            r#type: Some(pb::WorkflowType {
+                name: "MyType".to_string(),
+            }),
+            start_time: Some(prost_types::Timestamp {
+                seconds: 100,
+                nanos: 0,
+            }),
+            close_time: Some(prost_types::Timestamp {
+                seconds: 200,
+                nanos: 0,
+            }),
+            close_status: pb::WorkflowExecutionCloseStatus::Completed as i32,
+            history_length: 42,
+            parent_execution_info: Some(pb::ParentExecutionInfo {
+                domain_id: "parent-domain-id".to_string(),
+                domain_name: "parent-domain".to_string(),
+                workflow_execution: Some(pb::WorkflowExecution {
+                    workflow_id: "parent-wf".to_string(),
+                    run_id: "parent-run".to_string(),
+                }),
+                initiated_id: 7,
+            }),
+            execution_time: Some(prost_types::Timestamp {
+                seconds: 150,
+                nanos: 0,
+            }),
+            memo: Some(pb::Memo {
+                fields: HashMap::from([(
+                    "memo-key".to_string(),
+                    pb::Payload {
+                        data: b"memo-val".to_vec(),
+                    },
+                )]),
+            }),
+            search_attributes: Some(pb::SearchAttributes {
+                indexed_fields: HashMap::from([(
+                    "sa-key".to_string(),
+                    pb::Payload {
+                        data: b"sa-val".to_vec(),
+                    },
+                )]),
+            }),
+            auto_reset_points: Some(pb::ResetPoints {
+                points: vec![pb::ResetPointInfo {
+                    binary_checksum: "abc".to_string(),
+                    run_id: "run-1".to_string(),
+                    first_decision_completed_id: 3,
+                    created_time: None,
+                    expiring_time: None,
+                    resettable: true,
+                }],
+            }),
+            task_list: "tl".to_string(),
+            ..Default::default()
+        };
+
+        let api = pb_workflow_execution_info_to_api(info);
+
+        let exec = api.execution.unwrap();
+        assert_eq!(exec.workflow_id, "wf-1");
+        assert_eq!(exec.run_id, "run-1");
+        assert_eq!(api.workflow_type.unwrap().name, "MyType");
+        assert_eq!(api.start_time, Some(100_000_000_000));
+        assert_eq!(api.close_time, Some(200_000_000_000));
+        assert_eq!(
+            api.close_status,
+            Some(api::WorkflowExecutionCloseStatus::Completed)
+        );
+        assert_eq!(api.history_length, 42);
+        assert_eq!(api.parent_domain_id, Some("parent-domain".to_string()));
+        let parent = api.parent_execution.unwrap();
+        assert_eq!(parent.workflow_id, "parent-wf");
+        assert_eq!(parent.run_id, "parent-run");
+        assert_eq!(api.execution_time, Some(150_000_000_000));
+        assert_eq!(
+            api.memo.unwrap().fields.get("memo-key"),
+            Some(&b"memo-val".to_vec())
+        );
+        assert_eq!(
+            api.search_attributes.unwrap().indexed_fields.get("sa-key"),
+            Some(&b"sa-val".to_vec())
+        );
+        let points = api.auto_reset_points.unwrap().points;
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].binary_checksum, "abc");
+        assert_eq!(api.task_list, "tl");
+    }
+}

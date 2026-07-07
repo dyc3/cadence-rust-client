@@ -604,22 +604,62 @@ pub fn get_worker_stop_channel(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
     use super::*;
 
-    fn test_context() -> ActivityContext {
-        let info = ActivityInfo {
+    /// A fake [`ActivityRuntime`] that records heartbeats in-memory and lets
+    /// tests flip cancellation directly, mirroring the worker's real
+    /// `ActivityRuntimeImpl` (`crabdance_worker::handlers::activity`) without
+    /// pulling in the worker crate.
+    #[derive(Default)]
+    struct FakeRuntime {
+        heartbeats: Mutex<Vec<Option<Vec<u8>>>>,
+        cancelled: AtomicBool,
+    }
+
+    impl FakeRuntime {
+        fn recorded_heartbeats(&self) -> Vec<Option<Vec<u8>>> {
+            self.heartbeats.lock().unwrap().clone()
+        }
+
+        fn set_cancelled(&self, cancelled: bool) {
+            self.cancelled.store(cancelled, Ordering::Relaxed);
+        }
+    }
+
+    impl ActivityRuntime for FakeRuntime {
+        fn record_heartbeat(&self, details: Option<Vec<u8>>) {
+            self.heartbeats.lock().unwrap().push(details);
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::Relaxed)
+        }
+    }
+
+    fn activity_info_with(
+        attempt: i32,
+        deadline: Option<Instant>,
+        heartbeat_details: Option<Vec<u8>>,
+    ) -> ActivityInfo {
+        ActivityInfo {
             activity_id: "a".to_string(),
             activity_type: "T".to_string(),
             task_token: Vec::new(),
             workflow_execution: WorkflowExecution::new("wf", "run"),
-            attempt: 1,
+            attempt,
             scheduled_time: chrono::Utc::now(),
             started_time: chrono::Utc::now(),
-            deadline: None,
+            deadline,
             heartbeat_timeout: Duration::from_secs(0),
-            heartbeat_details: None,
-        };
-        ActivityContext::new(info, None)
+            heartbeat_details,
+        }
+    }
+
+    fn test_context() -> ActivityContext {
+        ActivityContext::new(activity_info_with(1, None, None), None)
     }
 
     #[tokio::test]
@@ -651,5 +691,164 @@ mod tests {
                 .is_err(),
             "worker_stopping must not resolve when no channel is wired"
         );
+    }
+
+    #[test]
+    fn record_heartbeat_forwards_details_to_the_runtime() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let ctx = ActivityContext::new(activity_info_with(1, None, None), Some(runtime.clone()));
+
+        ctx.record_heartbeat(Some(b"progress-1"));
+        ctx.record_heartbeat(None);
+
+        assert_eq!(
+            runtime.recorded_heartbeats(),
+            vec![Some(b"progress-1".to_vec()), None],
+            "both the Some(details) and None forwarding branches must reach the runtime verbatim"
+        );
+    }
+
+    #[test]
+    fn record_heartbeat_without_runtime_is_a_silent_no_op() {
+        let ctx = test_context();
+        // No runtime wired (as for local activities / the test suite): this must
+        // not panic, and there is nothing further to observe.
+        ctx.record_heartbeat(Some(b"ignored"));
+        ctx.record_heartbeat(None);
+    }
+
+    #[test]
+    fn is_cancelled_without_runtime_is_always_false() {
+        let ctx = test_context();
+        assert!(!ctx.is_cancelled());
+    }
+
+    #[test]
+    fn is_cancelled_reflects_the_runtime_flag() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let ctx = ActivityContext::new(activity_info_with(1, None, None), Some(runtime.clone()));
+
+        assert!(!ctx.is_cancelled());
+        runtime.set_cancelled(true);
+        assert!(ctx.is_cancelled());
+    }
+
+    #[test]
+    fn get_remaining_time_is_none_without_a_deadline() {
+        let ctx = test_context();
+        assert_eq!(ctx.get_remaining_time(), None);
+    }
+
+    #[test]
+    fn get_remaining_time_reports_positive_time_before_the_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ctx = ActivityContext::new(activity_info_with(1, Some(deadline), None), None);
+
+        let remaining = ctx
+            .get_remaining_time()
+            .expect("deadline was set, so remaining time must be Some");
+        assert!(remaining > Duration::from_secs(0));
+        assert!(remaining <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn get_remaining_time_saturates_at_zero_past_the_deadline() {
+        let deadline = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let ctx = ActivityContext::new(activity_info_with(1, Some(deadline), None), None);
+
+        assert_eq!(ctx.get_remaining_time(), Some(Duration::from_secs(0)));
+    }
+
+    #[test]
+    fn resources_returns_none_when_none_are_attached() {
+        let ctx = test_context();
+        assert!(ctx.resources::<String>().is_none());
+        assert!(ctx.resource_context().is_none());
+    }
+
+    #[test]
+    fn new_for_local_activity_falls_back_to_the_epoch_for_pre_epoch_scheduled_times() {
+        let workflow_info = crabdance_core::WorkflowInfo {
+            workflow_execution: crabdance_core::WorkflowExecution {
+                workflow_id: "wf".to_string(),
+                run_id: "run".to_string(),
+            },
+            workflow_type: crabdance_core::WorkflowType {
+                name: "T".to_string(),
+            },
+            task_list: "tl".to_string(),
+            start_time: chrono::Utc::now(),
+            execution_start_to_close_timeout: Duration::from_secs(0),
+            task_start_to_close_timeout: Duration::from_secs(0),
+            attempt: 1,
+            continued_execution_run_id: None,
+            parent_workflow_execution: None,
+            cron_schedule: None,
+            memo: None,
+            search_attributes: None,
+            domain: String::new(),
+            original_run_id: None,
+            parent_workflow_domain: None,
+            retry_policy: None,
+            first_execution_run_id: None,
+            binary_checksum: None,
+            decision_started_event_id: 0,
+            history_bytes_server: 0,
+            history_count: 0,
+            total_history_bytes: 0,
+            last_completion_result: None,
+        };
+
+        // A SystemTime before the Unix epoch makes `duration_since(UNIX_EPOCH)`
+        // fail; the pre-epoch fallback should land on the epoch itself rather than
+        // propagating the error or panicking.
+        let pre_epoch = std::time::UNIX_EPOCH - Duration::from_secs(1);
+
+        let ctx = ActivityContext::new_for_local_activity(
+            workflow_info,
+            "activity_type".to_string(),
+            "activity_id".to_string(),
+            1,
+            pre_epoch,
+        );
+
+        assert_eq!(
+            ctx.get_info().scheduled_time,
+            chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap(),
+            "pre-epoch scheduled_time should fall back to the Unix epoch"
+        );
+    }
+
+    #[test]
+    fn heartbeat_details_resume_across_retry_attempts() {
+        // Simulate attempt 1 recording a checkpoint via heartbeat.
+        let runtime = Arc::new(FakeRuntime::default());
+        let attempt_1 =
+            ActivityContext::new(activity_info_with(1, None, None), Some(runtime.clone()));
+        assert!(!attempt_1.has_heartbeat_details());
+        assert_eq!(attempt_1.get_heartbeat_details(), None);
+
+        attempt_1.record_heartbeat(Some(b"checkpoint-1"));
+
+        // The worker persists the most recent heartbeat details server-side and
+        // hands them back on the next attempt's `ActivityInfo`.
+        let last_heartbeat = runtime
+            .recorded_heartbeats()
+            .pop()
+            .flatten()
+            .expect("attempt 1 recorded a heartbeat");
+
+        let attempt_2 = ActivityContext::new(
+            activity_info_with(2, None, Some(last_heartbeat.clone())),
+            None,
+        );
+
+        assert!(attempt_2.has_heartbeat_details());
+        assert_eq!(
+            attempt_2.get_heartbeat_details(),
+            Some(last_heartbeat.as_slice())
+        );
+        assert_eq!(attempt_2.get_info().attempt, 2);
     }
 }

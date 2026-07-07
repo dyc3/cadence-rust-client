@@ -26,7 +26,7 @@
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{crate_name, FoundCrate};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, ToTokens};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::{parse_macro_input, Expr, FnArg, Ident, ItemFn, Lit, Meta, Pat, PatType, Token, Type};
@@ -38,18 +38,41 @@ fn parse_name_argument(args: TokenStream) -> syn::Result<Option<String>> {
 
     let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
     let args = parser.parse(args)?;
+    let mut name = None;
     for arg in args {
-        if let Meta::NameValue(meta) = arg {
-            if meta.path.is_ident("name") {
-                if let Expr::Lit(expr_lit) = meta.value {
-                    if let Lit::Str(value) = expr_lit.lit {
-                        return Ok(Some(value.value()));
-                    }
-                }
-            }
+        // Reject anything that is not `key = value`, e.g. a bare `#[workflow(foo)]`.
+        let Meta::NameValue(meta) = arg else {
+            return Err(syn::Error::new_spanned(arg, "expected `name = \"...\"`"));
+        };
+
+        // Reject unrecognized keys (e.g. a typo'd `#[workflow(nmae = "x")]`)
+        // instead of silently ignoring them.
+        if !meta.path.is_ident("name") {
+            return Err(syn::Error::new_spanned(
+                &meta.path,
+                format!(
+                    "unrecognized attribute key `{}`, expected `name`",
+                    meta.path.to_token_stream()
+                ),
+            ));
         }
+
+        // Reject non-string `name` values (e.g. `#[workflow(name = 42)]`).
+        let Expr::Lit(expr_lit) = &meta.value else {
+            return Err(syn::Error::new_spanned(
+                &meta.value,
+                "`name` must be a string literal",
+            ));
+        };
+        let Lit::Str(value) = &expr_lit.lit else {
+            return Err(syn::Error::new_spanned(
+                &expr_lit.lit,
+                "`name` must be a string literal",
+            ));
+        };
+        name = Some(value.value());
     }
-    Ok(None)
+    Ok(name)
 }
 
 fn crabdance_crate_ident() -> Ident {

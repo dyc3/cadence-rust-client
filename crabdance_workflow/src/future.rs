@@ -410,3 +410,66 @@ impl Future for YieldOnce {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use super::yield_once;
+
+    /// A waker that counts how many times it was woken, so a test can pin the
+    /// self-wake-once contract.
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// AC (#182): `yield_once` returns `Pending` exactly once — self-waking so
+    /// the enclosing task is re-polled on the dispatcher's next pass — then
+    /// resolves `Ready` on the second poll. This self-wake-once contract is what
+    /// the `workflow_select!` replay interleaving depends on (issue #65): a
+    /// racing branch yields between claiming its recorded decision and consuming
+    /// its recorded result, so its rivals are polled (and submit their own
+    /// decisions) in between.
+    #[test]
+    fn yield_once_pends_with_self_wake_then_ready() {
+        let waker_state = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(waker_state.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let mut fut = yield_once();
+
+        assert_eq!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Pending,
+            "first poll yields Pending"
+        );
+        assert_eq!(
+            waker_state.0.load(Ordering::SeqCst),
+            1,
+            "the first poll self-wakes exactly once so the task is re-polled"
+        );
+
+        assert_eq!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(()),
+            "the second poll resolves Ready"
+        );
+        assert_eq!(
+            waker_state.0.load(Ordering::SeqCst),
+            1,
+            "the resolving poll does not wake again"
+        );
+    }
+}

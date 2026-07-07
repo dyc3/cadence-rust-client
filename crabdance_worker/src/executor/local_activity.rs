@@ -1924,4 +1924,241 @@ mod tests {
 
         handle.abort();
     }
+
+    // ---- Local-activity cancellation paths (issue #177) ------------------------
+
+    /// Records whether it ran and blocks forever, so a test can cancel it
+    /// mid-attempt and assert the attempt was abandoned.
+    #[derive(Clone)]
+    struct BlockingActivity {
+        started: Arc<AtomicBool>,
+    }
+    impl Activity for BlockingActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let started = self.started.clone();
+            Box::pin(async move {
+                started.store(true, Ordering::SeqCst);
+                // Never completes on its own; only cancellation ends it.
+                std::future::pending::<()>().await;
+                unreachable!("blocking activity is only ended by cancellation")
+            })
+        }
+    }
+
+    /// Counts executions and always fails retryably, so a test can drive the
+    /// retry-backoff path and assert no further attempt runs after a cancel.
+    #[derive(Clone)]
+    struct CountingFailActivity {
+        runs: Arc<AtomicI32>,
+    }
+    impl Activity for CountingFailActivity {
+        fn execute(
+            &self,
+            _ctx: &ActivityContext,
+            _input: Option<Vec<u8>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ActivityError>> + Send>> {
+            let runs = self.runs.clone();
+            Box::pin(async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Err(ActivityError::execution_failed("boom"))
+            })
+        }
+    }
+
+    /// Build a task wired to `cancel`, sending its result to `result_tx`.
+    fn task_with_cancel(
+        activity_type: &str,
+        cancel: LocalActivityCancellation,
+        options: LocalActivityOptions,
+        result_tx: oneshot::Sender<LocalActivityResult>,
+    ) -> LocalActivityTask {
+        LocalActivityTask {
+            activity_id: "la-cancel".to_string(),
+            activity_type: activity_type.to_string(),
+            args: None,
+            options,
+            workflow_info: create_test_workflow_info(),
+            header: None,
+            attempt: 0,
+            scheduled_time: SystemTime::now(),
+            cancel,
+            result_sender: result_tx,
+        }
+    }
+
+    fn is_cancelled(result: &LocalActivityResult) -> bool {
+        matches!(result.result, Err(ActivityError::Cancelled { .. }))
+    }
+
+    #[tokio::test]
+    async fn test_cancel_before_execution_skips_the_attempt() {
+        // The pre-execution cancel check (top of the retry loop) must complete the
+        // activity as cancelled without ever invoking it.
+        let ran = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity(
+            "Blocking",
+            Box::new(BlockingActivity {
+                started: ran.clone(),
+            }),
+        );
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let cancel = LocalActivityCancellation::new();
+        cancel.cancel(); // pre-cancelled before the task is ever picked up
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = task_with_cancel(
+            "Blocking",
+            cancel,
+            LocalActivityOptions {
+                schedule_to_close_timeout: Duration::from_secs(30),
+                retry_policy: None,
+            },
+            result_tx,
+        );
+        queue.send(task).expect("send task");
+
+        let handle = tokio::spawn(async move { executor.run().await });
+        let result = result_rx.await.expect("receive result");
+
+        assert!(
+            is_cancelled(&result),
+            "pre-cancelled activity reports cancelled"
+        );
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a pre-cancelled activity must never execute"
+        );
+        drop(queue);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_cancel_mid_attempt_aborts_and_reports_cancelled() {
+        // A blocking attempt in flight must be abandoned the moment cancellation
+        // is requested, surfacing a cancelled result (the race-against-cancel).
+        let started = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity(
+            "Blocking",
+            Box::new(BlockingActivity {
+                started: started.clone(),
+            }),
+        );
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let cancel = LocalActivityCancellation::new();
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = task_with_cancel(
+            "Blocking",
+            cancel.clone(),
+            LocalActivityOptions {
+                schedule_to_close_timeout: Duration::from_secs(30),
+                retry_policy: None,
+            },
+            result_tx,
+        );
+        queue.send(task).expect("send task");
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        // Wait until the attempt is actually running, then cancel it mid-flight.
+        for _ in 0..1000 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(started.load(Ordering::SeqCst), "attempt must have started");
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), result_rx)
+            .await
+            .expect("a cancelled attempt must not run to the schedule-to-close deadline")
+            .expect("receive result");
+        assert!(
+            is_cancelled(&result),
+            "a mid-attempt cancel reports cancelled"
+        );
+        drop(queue);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_cancel_during_backoff_abandons_the_wait() {
+        // A failed attempt enters a long retry backoff; cancelling during the
+        // backoff must abandon the wait (not sleep it out) and complete cancelled
+        // without running a further attempt.
+        let runs = Arc::new(AtomicI32::new(0));
+        let registry = Arc::new(WorkflowRegistry::new());
+        registry.register_activity(
+            "CountingFail",
+            Box::new(CountingFailActivity { runs: runs.clone() }),
+        );
+        let queue = LocalActivityQueue::new();
+        let executor = LocalActivityExecutor::new(registry, queue.clone(), None);
+
+        let cancel = LocalActivityCancellation::new();
+        let (result_tx, result_rx) = oneshot::channel();
+        // A 60s initial backoff well within a 1h schedule-to-close, so the first
+        // failure enters the backoff wait rather than timing out.
+        let retry_policy = crabdance_core::RetryPolicy {
+            initial_interval: Duration::from_secs(60),
+            backoff_coefficient: 2.0,
+            maximum_interval: Duration::from_secs(300),
+            maximum_attempts: 5,
+            non_retryable_error_types: Vec::new(),
+            expiration_interval: Duration::from_secs(3600),
+        };
+        let task = task_with_cancel(
+            "CountingFail",
+            cancel.clone(),
+            LocalActivityOptions {
+                schedule_to_close_timeout: Duration::from_secs(3600),
+                retry_policy: Some(retry_policy),
+            },
+            result_tx,
+        );
+        queue.send(task).expect("send task");
+
+        let handle = tokio::spawn(async move { executor.run().await });
+
+        // Wait for the first attempt to fail and enter the backoff.
+        for _ in 0..1000 {
+            if runs.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "first attempt must have run"
+        );
+        cancel.cancel();
+
+        // The 60s backoff must be abandoned, so the result arrives promptly.
+        let result = tokio::time::timeout(Duration::from_secs(5), result_rx)
+            .await
+            .expect("cancellation must abandon the backoff wait, not sleep it out")
+            .expect("receive result");
+        assert!(
+            is_cancelled(&result),
+            "cancel during backoff reports cancelled"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "no further attempt runs after cancellation during backoff"
+        );
+        drop(queue);
+        handle.abort();
+    }
 }

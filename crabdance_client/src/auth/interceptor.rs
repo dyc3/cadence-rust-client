@@ -74,6 +74,18 @@ mod tests {
         }
     }
 
+    /// Provider whose token fetch always fails.
+    struct FailingAuthProvider;
+
+    #[async_trait]
+    impl AuthProvider for FailingAuthProvider {
+        async fn get_token(&self) -> Result<AuthToken, GenerateTokenError> {
+            Err(GenerateTokenError::JwtError(
+                jsonwebtoken::errors::ErrorKind::InvalidToken.into(),
+            ))
+        }
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "tonic's Interceptor::call forces a Result<_, Status>; Status is large"
@@ -98,6 +110,53 @@ mod tests {
         let header = request.metadata().get("cadence-authorization");
         assert!(header.is_some());
         assert_eq!(header.unwrap(), "test-jwt-token");
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "tonic's Interceptor::call forces a Result<_, Status>; Status is large"
+    )]
+    #[tokio::test]
+    async fn test_interceptor_provider_error_is_unauthenticated() {
+        let provider: Arc<dyn AuthProvider> = Arc::new(FailingAuthProvider);
+        let mut interceptor = AuthInterceptor::new(Some(provider));
+
+        let result = tokio::task::spawn_blocking(move || interceptor.call(Request::new(())))
+            .await
+            .unwrap();
+
+        let status = result.expect_err("token fetch failed, call must error");
+        assert_eq!(
+            status.code(),
+            tonic::Code::Unauthenticated,
+            "provider errors must surface as Unauthenticated"
+        );
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "tonic's Interceptor::call forces a Result<_, Status>; Status is large"
+    )]
+    #[tokio::test]
+    async fn test_interceptor_invalid_header_bytes_is_internal() {
+        // A newline is not a legal HTTP header value byte, so parsing into a
+        // MetadataValue must fail and the interceptor must report Internal
+        // rather than injecting a malformed header.
+        let provider: Arc<dyn AuthProvider> = Arc::new(MockAuthProvider {
+            token: "bad\ntoken".to_string(),
+        });
+        let mut interceptor = AuthInterceptor::new(Some(provider));
+
+        let result = tokio::task::spawn_blocking(move || interceptor.call(Request::new(())))
+            .await
+            .unwrap();
+
+        let status = result.expect_err("invalid header bytes must error");
+        assert_eq!(
+            status.code(),
+            tonic::Code::Internal,
+            "invalid token bytes must surface as Internal"
+        );
     }
 
     #[allow(

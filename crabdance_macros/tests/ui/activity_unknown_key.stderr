@@ -1,0 +1,5 @@
+error: unrecognized attribute key `nmae`, expected `name`
+ --> tests/ui/activity_unknown_key.rs:5:12
+  |
+5 | #[activity(nmae = "send")]
+  |            ^^^^

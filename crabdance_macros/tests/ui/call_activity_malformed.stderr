@@ -1,0 +1,7 @@
+error: expected `,`
+ --> tests/ui/call_activity_malformed.rs:6:13
+  |
+6 |     let _ = call_activity!(ctx);
+  |             ^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `call_activity` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,0 +1,5 @@
+error: `name` must be a string literal
+ --> tests/ui/activity_name_not_string.rs:4:19
+  |
+4 | #[activity(name = 42)]
+  |                   ^^

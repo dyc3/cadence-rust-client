@@ -249,6 +249,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_high_attempt_delay_is_clamped_to_maximum_interval() {
+        // Budget 60s -> maximum_interval = 6s. At a high attempt count the raw
+        // exponential (20ms * 1.2^N) explodes past the cap, so the returned
+        // delay must be clamped to `maximum_interval` (modulo the 80%-100%
+        // jitter applied afterwards).
+        let policy = ServiceRetryPolicy::dynamic(Duration::from_secs(60));
+        let max_interval = policy.maximum_interval;
+        assert_eq!(max_interval, Duration::from_secs(6));
+
+        let delay = policy
+            .compute_next_delay(Duration::ZERO, 100)
+            .expect("plenty of budget remains");
+        // Jitter is 80% base + up to 20% slack, so the delay never exceeds the
+        // clamp and stays at least 80% of it.
+        assert!(
+            delay <= max_interval,
+            "delay {delay:?} exceeded maximum interval {max_interval:?}"
+        );
+        assert!(
+            delay >= max_interval.mul_f64(0.8),
+            "delay {delay:?} fell below the clamped floor"
+        );
+    }
+
+    #[test]
+    fn test_zero_budget_falls_back_to_default_expiration() {
+        let policy = ServiceRetryPolicy::dynamic(Duration::ZERO);
+        assert_eq!(policy.expiration_interval, DEFAULT_EXPIRATION_INTERVAL);
+        // maximum_interval is derived from the fallback expiration (60s / 10).
+        assert_eq!(policy.maximum_interval, Duration::from_secs(6));
+    }
+
+    #[test]
+    fn test_collapsed_remaining_budget_stops_retrying() {
+        // Expiration 1s, but 990ms already elapsed: the remaining 10ms is below
+        // the 20ms initial interval, so the next interval collapses under the
+        // floor and the policy signals "stop" with `None`.
+        let policy = ServiceRetryPolicy::dynamic(Duration::from_secs(1));
+        assert!(policy
+            .compute_next_delay(Duration::from_millis(990), 0)
+            .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_service_busy_waits_at_least_one_second_between_attempts() {
+        // A ResourceExhausted (service-busy) failure must add the >=1s
+        // retry-after floor before re-issuing. Virtual clock keeps this fast:
+        // `sleep` advances tokio's paused time without wall-clock blocking.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let start = tokio::time::Instant::now();
+
+        let result: Result<(), TransportError> = retry_unary(Duration::from_secs(30), || {
+            let counter = counter.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(Status::new(Code::ResourceExhausted, "busy"))
+                } else {
+                    Ok(Response::new(()))
+                }
+            }
+        })
+        .await;
+
+        let elapsed = start.elapsed();
+        let floor = SERVICE_BUSY_RETRY_AFTER;
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "should retry exactly once");
+        assert!(
+            elapsed >= floor,
+            "service-busy retry advanced only {elapsed:?}, expected >= {floor:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_persistent_transient_error_gives_up_after_budget() {
         let calls = Arc::new(AtomicUsize::new(0));

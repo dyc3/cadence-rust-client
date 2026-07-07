@@ -447,6 +447,14 @@ impl PollerManager {
         self.join_handles.push(handle);
     }
 
+    /// Number of `(decision, activity)` pollers registered — used by worker
+    /// tests to assert the `disable_workflow_worker` / `disable_activity_worker`
+    /// gating without reaching into private fields.
+    #[cfg(test)]
+    pub(crate) fn poller_counts(&self) -> (usize, usize) {
+        (self.decision_pollers.len(), self.activity_pollers.len())
+    }
+
     /// Start all pollers
     pub fn start(&mut self) {
         // Start decision pollers
@@ -937,5 +945,213 @@ mod tests {
             elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(60),
             "stop must return at the drain deadline (elapsed {elapsed:?})"
         );
+    }
+
+    // ---- Poll-method behavior (issue #179) -------------------------------------
+
+    mod poll_methods {
+        use crabdance_proto::shared::{TaskListKind, WorkflowType};
+
+        use crate::executor::cache::WorkflowCache;
+        use crate::executor::workflow::WorkflowExecutor;
+        use crate::handlers::activity::ActivityTaskHandler;
+        use crate::handlers::decision::DecisionTaskHandler;
+        use crate::local_activity_queue::LocalActivityQueue;
+        use crate::registry::WorkflowRegistry;
+        use crate::test_support::{Stubbed, WorkflowServiceStub};
+        use crate::WorkerOptions;
+
+        use super::*;
+
+        /// A decision task carrying `token`; an empty token means "no work".
+        fn decision_response(token: Vec<u8>) -> PollForDecisionTaskResponse {
+            PollForDecisionTaskResponse {
+                task_token: token,
+                workflow_execution: None,
+                workflow_type: Some(WorkflowType {
+                    name: "Wf".to_string(),
+                }),
+                history: None,
+                previous_started_event_id: 0,
+                started_event_id: 0,
+                attempt: 0,
+                backlog_count_hint: 0,
+                queries: None,
+                next_page_token: Some(Vec::new()),
+                query: None,
+                workflow_execution_task_list: None,
+                scheduled_timestamp: None,
+                started_timestamp: None,
+                next_event_id: 0,
+                total_history_bytes: 0,
+            }
+        }
+
+        fn activity_response(token: Vec<u8>) -> PollForActivityTaskResponse {
+            PollForActivityTaskResponse {
+                task_token: token,
+                workflow_execution: None,
+                activity_id: "a-1".to_string(),
+                activity_type: None,
+                input: None,
+                scheduled_timestamp: None,
+                started_timestamp: None,
+                schedule_to_close_timeout_seconds: None,
+                start_to_close_timeout_seconds: None,
+                heartbeat_timeout_seconds: None,
+                attempt: 0,
+                scheduled_timestamp_of_this_attempt: None,
+                heartbeat_details: None,
+                workflow_type: None,
+                workflow_domain: None,
+                header: None,
+            }
+        }
+
+        type Service = Arc<dyn WorkflowService<Error = TransportError> + Send + Sync>;
+
+        fn decision_poller(service: Service, sticky: bool) -> DecisionTaskPoller {
+            let registry = Arc::new(WorkflowRegistry::new());
+            let executor = Arc::new(WorkflowExecutor::new(
+                registry,
+                Arc::new(WorkflowCache::new(1)),
+                WorkerOptions::default(),
+                "tl".to_string(),
+                LocalActivityQueue::new(),
+                None,
+            ));
+            let handler = Arc::new(DecisionTaskHandler::new(
+                service.clone(),
+                executor,
+                "id".to_string(),
+                "checksum".to_string(),
+            ));
+            let poller = DecisionTaskPoller::new(service, "domain", "tl", "id", handler);
+            if sticky {
+                poller.with_sticky_task_list("tl-sticky")
+            } else {
+                poller
+            }
+        }
+
+        fn activity_poller(service: Service) -> ActivityTaskPoller {
+            let handler = Arc::new(ActivityTaskHandler::new(
+                service.clone(),
+                Arc::new(WorkflowRegistry::new()),
+                "id".to_string(),
+                None,
+            ));
+            ActivityTaskPoller::new(service, "domain", "tl", "id", handler)
+        }
+
+        /// Errors on the sticky list, hands out a task on the normal list — the
+        /// sticky-then-normal fallback in `poll_decision_task`.
+        #[derive(Default)]
+        struct StickyErrThenNormalTask;
+        #[async_trait]
+        impl WorkflowServiceStub for StickyErrThenNormalTask {
+            async fn poll_for_decision_task(
+                &self,
+                request: PollForDecisionTaskRequest,
+            ) -> Result<PollForDecisionTaskResponse, TransportError> {
+                match request.task_list.map(|t| t.kind) {
+                    Some(TaskListKind::Sticky) => {
+                        Err(TransportError::InvalidEndpoint("sticky unavailable".into()))
+                    }
+                    _ => Ok(decision_response(vec![42])),
+                }
+            }
+        }
+
+        /// Every poll returns an empty task token ("no work").
+        #[derive(Default)]
+        struct EmptyToken;
+        #[async_trait]
+        impl WorkflowServiceStub for EmptyToken {
+            async fn poll_for_decision_task(
+                &self,
+                _request: PollForDecisionTaskRequest,
+            ) -> Result<PollForDecisionTaskResponse, TransportError> {
+                Ok(decision_response(Vec::new()))
+            }
+            async fn poll_for_activity_task(
+                &self,
+                _request: PollForActivityTaskRequest,
+            ) -> Result<PollForActivityTaskResponse, TransportError> {
+                Ok(activity_response(Vec::new()))
+            }
+        }
+
+        /// Every poll RPC fails.
+        #[derive(Default)]
+        struct PollErrors;
+        #[async_trait]
+        impl WorkflowServiceStub for PollErrors {
+            async fn poll_for_decision_task(
+                &self,
+                _request: PollForDecisionTaskRequest,
+            ) -> Result<PollForDecisionTaskResponse, TransportError> {
+                Err(TransportError::InvalidEndpoint("poll failed".into()))
+            }
+            async fn poll_for_activity_task(
+                &self,
+                _request: PollForActivityTaskRequest,
+            ) -> Result<PollForActivityTaskResponse, TransportError> {
+                Err(TransportError::InvalidEndpoint("poll failed".into()))
+            }
+        }
+
+        #[tokio::test]
+        async fn test_sticky_error_falls_through_to_normal_list() {
+            let service = Arc::new(Stubbed(StickyErrThenNormalTask));
+            let poller = decision_poller(service, true);
+            let task = poller
+                .poll()
+                .await
+                .expect("a sticky error must not surface as fatal")
+                .expect("the normal-list task must be returned after the sticky error");
+            assert_eq!(task.task_token, vec![42], "the fallen-through normal task");
+        }
+
+        #[tokio::test]
+        async fn test_empty_decision_token_is_benign_no_work() {
+            let service = Arc::new(Stubbed(EmptyToken));
+            let poller = decision_poller(service, false);
+            let result = poller.poll().await.expect("empty token is not an error");
+            assert!(
+                result.is_none(),
+                "an empty task token means no work, not a task"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_decision_poll_error_is_swallowed_to_no_work() {
+            let service = Arc::new(Stubbed(PollErrors));
+            let poller = decision_poller(service, false);
+            let result = poller
+                .poll()
+                .await
+                .expect("a poll RPC error must be swallowed to Ok(None), not surfaced");
+            assert!(result.is_none());
+        }
+
+        #[tokio::test]
+        async fn test_empty_activity_token_is_benign_no_work() {
+            let service = Arc::new(Stubbed(EmptyToken));
+            let poller = activity_poller(service);
+            let result = poller.poll().await.expect("empty token is not an error");
+            assert!(result.is_none(), "an empty activity token means no work");
+        }
+
+        #[tokio::test]
+        async fn test_activity_poll_error_is_swallowed_to_no_work() {
+            let service = Arc::new(Stubbed(PollErrors));
+            let poller = activity_poller(service);
+            let result = poller
+                .poll()
+                .await
+                .expect("a poll RPC error must be swallowed to Ok(None)");
+            assert!(result.is_none());
+        }
     }
 }

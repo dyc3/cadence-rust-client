@@ -485,3 +485,39 @@ impl Default for WorkerIdentity {
         }
     }
 }
+
+#[cfg(test)]
+mod worker_identity_tests {
+    use super::*;
+
+    #[test]
+    fn test_worker_identity_default_uses_hostname_env_and_pid() {
+        // HOSTNAME is process-global; both scenarios (present/absent) run in one
+        // test, sequentially, to avoid racing another test over the same env var,
+        // and the original value is restored afterward.
+        let original = std::env::var("HOSTNAME");
+
+        std::env::set_var("HOSTNAME", "test-host-42");
+        let identity = WorkerIdentity::default();
+        assert_eq!(
+            identity.name,
+            format!(
+                "cadence-rust-worker@test-host-42-pid-{}",
+                std::process::id()
+            )
+        );
+        assert_eq!(identity.version, env!("CARGO_PKG_VERSION"));
+
+        std::env::remove_var("HOSTNAME");
+        let identity = WorkerIdentity::default();
+        assert_eq!(
+            identity.name,
+            format!("cadence-rust-worker@unknown-pid-{}", std::process::id())
+        );
+
+        match original {
+            Ok(value) => std::env::set_var("HOSTNAME", value),
+            Err(_) => std::env::remove_var("HOSTNAME"),
+        }
+    }
+}

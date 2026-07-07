@@ -99,7 +99,6 @@ impl<T> ChannelInner<T> {
     }
 
     /// Wake all blocked senders
-    #[expect(dead_code)]
     fn wake_senders(&mut self) {
         for waker in self.blocked_sends.drain(..) {
             waker.wake();
@@ -192,11 +191,16 @@ impl<T> Sender<T> {
         Ok(())
     }
 
-    /// Close the channel from the sender side
+    /// Close the channel from the sender side.
+    ///
+    /// Wakes every blocked receiver (they observe close as `recv -> None`) *and*
+    /// every blocked sender (they observe close as `SendError`), so nothing is
+    /// left parked on a channel that can no longer make progress.
     pub fn close(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.closed = true;
         inner.wake_receivers();
+        inner.wake_senders();
     }
 }
 
@@ -362,7 +366,101 @@ pub fn channel<T>(buffer_size: usize) -> (Sender<T>, Receiver<T>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
     use super::*;
+
+    /// A waker that counts how many times it was woken, so a test can assert
+    /// that `close()` woke every parked half.
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Arc<CountingWaker>, Waker) {
+        let state = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(state.clone());
+        (state, waker)
+    }
+
+    /// Closing a channel wakes *every* blocked receiver — not just one — so all
+    /// parked receivers observe `recv -> None` and none is left stranded.
+    #[test]
+    fn test_close_wakes_all_blocked_receivers() {
+        let (tx, rx) = channel::<i32>(1);
+        let rx2 = rx.clone();
+
+        let (w1, waker1) = counting_waker();
+        let (w2, waker2) = counting_waker();
+        let mut cx1 = Context::from_waker(&waker1);
+        let mut cx2 = Context::from_waker(&waker2);
+
+        // Both receivers park on the empty channel.
+        let mut f1 = rx.recv();
+        let mut f2 = rx2.recv();
+        assert_eq!(Pin::new(&mut f1).poll(&mut cx1), Poll::Pending);
+        assert_eq!(Pin::new(&mut f2).poll(&mut cx2), Poll::Pending);
+        assert_eq!(w1.0.load(Ordering::SeqCst), 0);
+        assert_eq!(w2.0.load(Ordering::SeqCst), 0);
+
+        tx.close();
+
+        assert_eq!(
+            w1.0.load(Ordering::SeqCst),
+            1,
+            "close must wake the first blocked receiver"
+        );
+        assert_eq!(
+            w2.0.load(Ordering::SeqCst),
+            1,
+            "close must wake the second blocked receiver too"
+        );
+        assert_eq!(Pin::new(&mut f1).poll(&mut cx1), Poll::Ready(None));
+        assert_eq!(Pin::new(&mut f2).poll(&mut cx2), Poll::Ready(None));
+    }
+
+    /// Closing a channel wakes a blocked sender (exercising `wake_senders`), which
+    /// then observes the close as a `SendError` carrying its unsent value.
+    #[test]
+    fn test_close_wakes_blocked_sender() {
+        let (tx, _rx) = channel::<i32>(1);
+
+        // Fill the single buffer slot so the next send blocks.
+        tx.try_send(1).unwrap();
+
+        let (w, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut send_fut = tx.send(2);
+        assert_eq!(
+            Pin::new(&mut send_fut).poll(&mut cx),
+            Poll::Pending,
+            "a full buffer blocks the sender"
+        );
+        assert_eq!(w.0.load(Ordering::SeqCst), 0);
+
+        tx.close();
+
+        assert_eq!(
+            w.0.load(Ordering::SeqCst),
+            1,
+            "close must wake the blocked sender"
+        );
+        match Pin::new(&mut send_fut).poll(&mut cx) {
+            Poll::Ready(Err(SendError(value))) => {
+                assert_eq!(value, 2, "the SendError returns the unsent value")
+            }
+            other => panic!("expected SendError after close, got {other:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn test_buffered_channel_send_recv() {

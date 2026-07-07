@@ -264,6 +264,82 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_cancellation_already_requested() {
+        let err = transport_error_from_status(status_with_detail(
+            Code::AlreadyExists,
+            "cancellation already requested",
+            "CancellationAlreadyRequestedError",
+        ));
+        assert!(matches!(
+            err,
+            TransportError::Server(ServerError::CancellationAlreadyRequested { .. })
+        ));
+    }
+
+    #[test]
+    fn test_decode_domain_already_exists() {
+        let err = transport_error_from_status(status_with_detail(
+            Code::AlreadyExists,
+            "domain already exists",
+            "DomainAlreadyExistsError",
+        ));
+        assert!(matches!(
+            err,
+            TransportError::Server(ServerError::DomainAlreadyExists { .. })
+        ));
+    }
+
+    #[test]
+    fn test_decode_client_version_not_supported() {
+        let err = transport_error_from_status(status_with_detail(
+            Code::FailedPrecondition,
+            "client too old",
+            "ClientVersionNotSupportedError",
+        ));
+        assert!(matches!(
+            err,
+            TransportError::Server(ServerError::ClientVersionNotSupported { .. })
+        ));
+    }
+
+    #[test]
+    fn test_decode_failed_precondition_fallthrough_stays_opaque() {
+        // FeatureNotEnabledError has no dedicated variant, so decoding returns
+        // None and the caller keeps the raw gRPC status. It must remain a
+        // non-retryable opaque status (caller-caused, not transient).
+        let err = transport_error_from_status(status_with_detail(
+            Code::FailedPrecondition,
+            "feature disabled",
+            "FeatureNotEnabledError",
+        ));
+        match err {
+            TransportError::GrpcStatus { code, .. } => {
+                assert_eq!(code, Code::FailedPrecondition);
+            }
+            other => panic!("expected opaque GrpcStatus, got {other:?}"),
+        }
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn test_decode_bare_already_exists_is_already_started() {
+        let err = transport_error_from_status(Status::new(Code::AlreadyExists, "already started"));
+        assert!(matches!(
+            err,
+            TransportError::Server(ServerError::WorkflowExecutionAlreadyStarted { .. })
+        ));
+    }
+
+    #[test]
+    fn test_decode_bare_not_found_is_entity_not_exists() {
+        let err = transport_error_from_status(Status::new(Code::NotFound, "not found"));
+        assert!(matches!(
+            err,
+            TransportError::Server(ServerError::EntityNotExists { .. })
+        ));
+    }
+
+    #[test]
     fn test_undecodable_status_falls_back_to_grpc_status() {
         let err = transport_error_from_status(Status::new(Code::Unavailable, "down"));
         match err {
