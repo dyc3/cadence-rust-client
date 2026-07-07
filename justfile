@@ -38,6 +38,26 @@ test-onboarding-reminder:
 test-payment-confirmation:
     cargo test -p crabdance --features integration --test payment_confirmation_integration -- --test-threads=1 --nocapture
 
+# Run child-workflow lifecycle integration test
+test-child-workflow-lifecycle:
+    cargo test -p crabdance --features integration --test child_workflow_lifecycle_integration -- --test-threads=1 --nocapture
+
+# Run continue-as-new integration test
+test-continue-as-new:
+    cargo test -p crabdance --features integration --test continue_as_new_integration -- --test-threads=1 --nocapture
+
+# Run activity retry-policy integration test
+test-activity-retry-policy:
+    cargo test -p crabdance --features integration --test activity_retry_policy_integration -- --test-threads=1 --nocapture
+
+# Run terminate-vs-cancel integration test
+test-terminate-vs-cancel:
+    cargo test -p crabdance --features integration --test terminate_vs_cancel_integration -- --test-threads=1 --nocapture
+
+# Run signal-with-start integration test
+test-signal-with-start:
+    cargo test -p crabdance --features integration --test signal_with_start_integration -- --test-threads=1 --nocapture
+
 # Run all integration tests (alias for `integration`)
 test-all-integration: integration
 
