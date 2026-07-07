@@ -304,3 +304,94 @@ fn test_default_arm_loses_to_ready_signal() {
         .expect("select completes");
     assert_eq!(winner, b"signal", "a ready branch beats the default arm");
 }
+
+/// AC (#182): a `workflow_select!` branch over a *closed* channel resolves
+/// immediately with `None` (Go's `TestSelectOnClosedChannel`). Here the closed
+/// recv is ready at first poll, so it beats the default arm.
+#[test]
+fn test_select_branch_over_closed_channel_recv_returns_none() {
+    let driver = WorkflowDriver::new(test_workflow_info(), echo_resolver());
+    let ctx = driver.context();
+
+    let wf_ctx = ctx.clone();
+    let outcome = driver.run(async move {
+        let (tx, rx) = wf_ctx.new_channel::<i32>(1);
+        tx.close();
+        let winner = workflow_select! {
+            v = rx.recv() => match v {
+                Some(_) => "value",
+                None => "closed",
+            },
+            default => "default",
+        };
+        Ok(winner.as_bytes().to_vec())
+    });
+
+    let winner = outcome
+        .into_completed()
+        .expect("should complete")
+        .expect("select completes");
+    assert_eq!(
+        winner, b"closed",
+        "a closed channel's recv is immediately ready with None, beating the default"
+    );
+}
+
+/// AC (#182): an `await_condition(|| false)` branch that loses a
+/// `workflow_select!` is dropped while parked. Its `ConditionFuture::Drop`
+/// prunes the registry entry, so the quiescence re-arm stops waking a dead
+/// waiter — the workflow continues (a second, satisfiable condition) and the
+/// pump settles rather than spinning until the driver's iteration guard trips.
+#[test]
+fn test_losing_await_condition_branch_is_pruned_and_settles() {
+    let info = test_workflow_info();
+    let start_nanos = info.start_time.timestamp_nanos_opt().unwrap();
+    let driver = WorkflowDriver::new(info, echo_resolver());
+    let ctx = driver.context();
+
+    let flag = Arc::new(AtomicBool::new(false));
+
+    let wf_ctx = ctx.clone();
+    let wf_flag = flag.clone();
+    let root = async move {
+        let mut go = wf_ctx.get_signal_channel("go");
+        // The signal branch (listed first) wins; the never-true condition loses
+        // and its future is dropped.
+        let first = workflow_select! {
+            _ = go.recv() => "signal",
+            _ = wf_ctx.await_condition(|| false) => "condition",
+        };
+
+        // Keep running after the loser was dropped: a second condition, flipped
+        // by a later callback, forces more quiescence re-arms. A stale, un-pruned
+        // loser entry would keep waking a dead waiter across these re-arms.
+        let pred_flag = wf_flag.clone();
+        wf_ctx
+            .await_condition(move || pred_flag.load(Ordering::SeqCst))
+            .await?;
+
+        Ok(first.as_bytes().to_vec())
+    };
+
+    let cb_flag = flag.clone();
+    let callbacks: Vec<DelayedCallback> = vec![
+        (
+            start_nanos + 1_000_000_000,
+            Box::new(|cb_ctx| cb_ctx.add_signal("go", Vec::new())),
+        ),
+        (
+            start_nanos + 2_000_000_000,
+            Box::new(move |_ctx| cb_flag.store(true, Ordering::SeqCst)),
+        ),
+    ];
+
+    let outcome = driver.run_with_callbacks(root, callbacks);
+    let winner = outcome
+        .into_completed()
+        .expect("should complete without spinning")
+        .expect("select and follow-on condition resolve");
+    assert_eq!(
+        winner, b"signal",
+        "the signal branch wins; the never-true condition loses and is pruned"
+    );
+}

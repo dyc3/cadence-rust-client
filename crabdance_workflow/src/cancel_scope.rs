@@ -670,3 +670,138 @@ impl Future for ScopedOpFuture {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::replay_clock::ReplayClock;
+
+    /// AC (#181): position-gated visibility is the load-bearing replay trick for
+    /// cancellation determinism (ADR 0004). A cancel request recorded at event
+    /// `N` stays invisible until the deterministic clock reaches the
+    /// decision-task boundary at which it was recorded — pre-cancel code observes
+    /// "not cancelled" on every re-execution — and becomes visible exactly at
+    /// that boundary. The root scope's `is_cancelled()` flips at the same
+    /// instant, not merely once `requested_at` is set.
+    #[test]
+    fn cancel_gate_visibility_straddles_recorded_boundary() {
+        // Decision tasks started at events 3, 9, 15. The cancel request was
+        // recorded at event 7, so the workflow originally observed it at the
+        // boundary that follows: decision task started at event 9 (t = 2_000).
+        let clock = Arc::new(ReplayClock::from_history(
+            vec![(3, 1_000), (9, 2_000), (15, 3_000)],
+            /* previous_started_event_id */ 15,
+            0,
+        ));
+        let gate = Arc::new(CancelGate::requested_at(7));
+        let root = ScopeNode::root(gate.clone(), clock.clone());
+
+        // The clock sits at the first boundary (event 3 @ t = 1_000): it has not
+        // yet reached boundary 9, so the event-7 cancel is invisible and the
+        // root scope reports not-cancelled. A regression that made cancellation
+        // visible as soon as `requested_at` was set would fail here.
+        assert!(
+            !gate.visible(&clock),
+            "cancel invisible before its boundary"
+        );
+        assert!(
+            !root.is_cancelled(),
+            "root not cancelled before the boundary"
+        );
+
+        // Consuming an item recorded at event 7 advances the clock to boundary 9
+        // (t = 2_000) — the deterministic point the workflow observed the cancel.
+        clock.advance_past(7);
+
+        assert!(
+            gate.visible(&clock),
+            "cancel visible once its recorded boundary is reached"
+        );
+        assert!(
+            root.is_cancelled(),
+            "root cancelled at the same boundary the cancel became visible"
+        );
+    }
+
+    /// A connected child scope inherits the root's position-gated visibility
+    /// through its parent edge: it observes the workflow cancellation at the same
+    /// boundary, though it was never cancelled directly and holds no gate itself.
+    #[test]
+    fn child_scope_inherits_position_gated_root_cancel() {
+        let clock = Arc::new(ReplayClock::from_history(
+            vec![(3, 1_000), (9, 2_000)],
+            9,
+            0,
+        ));
+        let gate = Arc::new(CancelGate::requested_at(7));
+        let root = ScopeNode::root(gate, clock.clone());
+        let child = ScopeNode::child(&root, /* connected */ true);
+
+        assert!(
+            !child.is_cancelled(),
+            "child not born cancelled before the boundary"
+        );
+        clock.advance_past(7);
+        assert!(
+            child.is_cancelled(),
+            "child observes the root's position-gated cancel through its parent edge"
+        );
+    }
+
+    /// AC (#181): held-back-then-released ordering. A recorded result observed
+    /// after the cancel request is blocked while the cancellation is undelivered,
+    /// and released the instant it is delivered — so a re-execution can never
+    /// consume a post-cancel outcome before observing the cancellation itself. A
+    /// result recorded *before* the cancel is never held back.
+    #[test]
+    fn cancel_gate_holds_back_post_cancel_result_until_delivered() {
+        let gate = CancelGate::requested_at(7);
+
+        assert!(
+            !gate.blocks_result(5),
+            "a pre-cancel result is consumed normally"
+        );
+        assert!(
+            gate.blocks_result(12),
+            "a post-cancel result is held back until the cancellation is observed"
+        );
+
+        gate.mark_delivered();
+
+        assert!(
+            !gate.blocks_result(12),
+            "delivering the cancellation releases the held-back result"
+        );
+    }
+
+    /// A delivered cancellation is visible immediately, regardless of the
+    /// deterministic clock: delivery (at the quiesce point) is itself the
+    /// observation point on every re-execution.
+    #[test]
+    fn delivered_cancel_is_visible_regardless_of_clock() {
+        let clock = ReplayClock::from_history(vec![(3, 1_000), (9, 2_000)], 9, 0);
+        let gate = CancelGate::requested_at(7);
+
+        assert!(!gate.visible(&clock), "not yet visible by position");
+        gate.mark_delivered();
+        assert!(
+            gate.visible(&clock),
+            "a delivered cancel is visible even before its recorded boundary"
+        );
+    }
+
+    /// A gate with no recorded cancel request is never visible, never holds back
+    /// a result, and reports no request.
+    #[test]
+    fn no_cancel_request_is_never_visible_or_blocking() {
+        let clock = ReplayClock::live(0);
+        let gate = CancelGate::none();
+
+        assert!(!gate.is_requested());
+        assert!(!gate.visible(&clock));
+        assert!(!gate.blocks_result(1_000));
+        assert_eq!(gate.requested_at_event_id(), None);
+    }
+}
