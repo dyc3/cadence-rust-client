@@ -174,98 +174,14 @@ impl TestActivityContext {
     }
 }
 
-/// Workflow replayer for backwards compatibility testing
-pub struct WorkflowReplayer;
-
-impl WorkflowReplayer {
-    /// Create a new workflow replayer
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Replay workflow history
-    pub async fn replay_workflow_history(
-        &self,
-        _history: WorkflowHistory,
-    ) -> Result<(), ReplayError> {
-        // TODO: Implement history replay
-        Ok(())
-    }
-
-    /// Replay workflow history from JSON
-    pub async fn replay_workflow_history_from_json(&self, _json: &str) -> Result<(), ReplayError> {
-        // TODO: Implement JSON history replay
-        Ok(())
-    }
-
-    /// Replay partial workflow history
-    pub async fn replay_partial_workflow_history(
-        &self,
-        _history: WorkflowHistory,
-        _last_event_id: i64,
-    ) -> Result<(), ReplayError> {
-        // TODO: Implement partial history replay
-        Ok(())
-    }
-}
-
-impl Default for WorkflowReplayer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Workflow history for replay
-pub struct WorkflowHistory {
-    pub events: Vec<HistoryEvent>,
-}
-
-/// History event for replay
-pub struct HistoryEvent {
-    pub event_id: i64,
-    pub event_type: String,
-    pub timestamp: i64,
-}
-
-/// Replay error
-#[derive(Debug, thiserror::Error)]
-pub enum ReplayError {
-    #[error("Non-deterministic workflow detected: {0}")]
-    NonDeterministic(String),
-    #[error("Invalid history: {0}")]
-    InvalidHistory(String),
-    #[error("Replay failed: {0}")]
-    ReplayFailed(String),
-}
-
-/// Workflow shadower for detecting non-deterministic changes
-pub struct WorkflowShadower;
-
-impl WorkflowShadower {
-    /// Create a new workflow shadower
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Run the shadower
-    pub async fn run(&self) -> Result<(), ShadowerError> {
-        // TODO: Implement shadowing
-        Ok(())
-    }
-}
-
-impl Default for WorkflowShadower {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Shadower error
-#[derive(Debug, thiserror::Error)]
-pub enum ShadowerError {
-    #[error("Shadowing failed: {0}")]
-    ShadowingFailed(String),
-}
+// NOTE: The no-op `WorkflowReplayer` / `WorkflowShadower` / `WorkflowHistory`
+// stubs that used to live here were removed (issue #173). Their methods returned
+// `Ok(())` without doing any work, so replaying a divergent history through them
+// gave a false green pass. The real, working replay entry point for this crate is
+// [`crate::replay::replay_workflow`] (re-exported from the crate root), which drives
+// the workflow against a `RecordedHistory` and fails on any command-sequence or
+// terminal-outcome divergence. For history-driven replay/shadowing against a live
+// domain, use `crabdance_worker::replayer::{WorkflowReplayer, WorkflowShadower}`.
 
 #[cfg(test)]
 mod tests {
