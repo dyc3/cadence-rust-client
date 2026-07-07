@@ -1,0 +1,5 @@
+error: activity function must accept a context argument
+ --> tests/ui/activity_missing_ctx.rs:5:1
+  |
+5 | async fn my_activity() -> Result<(), Err> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

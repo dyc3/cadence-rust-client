@@ -1,0 +1,5 @@
+error: expected an identifier argument
+ --> tests/ui/workflow_destructured_arg.rs:5:22
+  |
+5 | async fn my_workflow((a, b): (u8, u8)) -> Result<(), Err> {
+  |                      ^^^^^^

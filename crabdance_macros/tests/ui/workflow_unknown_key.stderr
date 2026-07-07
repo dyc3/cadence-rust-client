@@ -1,0 +1,5 @@
+error: unrecognized attribute key `nmae`, expected `name`
+ --> tests/ui/workflow_unknown_key.rs:5:12
+  |
+5 | #[workflow(nmae = "welcome")]
+  |            ^^^^

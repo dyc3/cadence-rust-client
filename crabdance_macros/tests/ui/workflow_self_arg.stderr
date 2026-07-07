@@ -1,0 +1,5 @@
+error: expected a typed argument
+ --> tests/ui/workflow_self_arg.rs:8:26
+  |
+8 |     async fn my_workflow(self, input: String) -> Result<(), Err> {
+  |                          ^^^^
