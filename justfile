@@ -38,6 +38,10 @@ test-onboarding-reminder:
 test-payment-confirmation:
     cargo test -p crabdance --features integration --test payment_confirmation_integration -- --test-threads=1 --nocapture
 
+# Run live memo + search-attribute round-trip integration test (#200)
+test-search-attributes-memo:
+    cargo test -p crabdance --features integration --test search_attributes_memo_integration -- --test-threads=1 --nocapture
+
 # Run all integration tests (alias for `integration`)
 test-all-integration: integration
 
