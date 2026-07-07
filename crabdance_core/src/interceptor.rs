@@ -220,6 +220,59 @@ mod tests {
         assert_eq!(recorder.before_calls.load(Ordering::SeqCst), 0);
     }
 
+    /// Records its `label` into a shared log on `before`/`after`, so a chain of
+    /// these pins the documented ordering: "before in registration order, after
+    /// in reverse".
+    struct LabeledInterceptor {
+        label: &'static str,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Interceptor for LabeledInterceptor {
+        fn before(&self, _ctx: &InterceptorContext) -> Result<(), CadenceError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("before:{}", self.label));
+            Ok(())
+        }
+        fn after(&self, _ctx: &InterceptorContext, _outcome: &Outcome) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("after:{}", self.label));
+        }
+    }
+
+    #[test]
+    fn test_chain_of_two_runs_before_in_order_and_after_in_reverse() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let a = Arc::new(LabeledInterceptor {
+            label: "A",
+            log: log.clone(),
+        });
+        let b = Arc::new(LabeledInterceptor {
+            label: "B",
+            log: log.clone(),
+        });
+        let chain = InterceptorChain::new(vec![a, b]);
+        let ctx = InterceptorContext::new(Operation::Activity, "DoThing");
+
+        assert!(chain.before(&ctx).is_ok());
+        chain.after(
+            &ctx,
+            &Outcome {
+                duration: Duration::ZERO,
+                success: true,
+            },
+        );
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["before:A", "before:B", "after:B", "after:A"]
+        );
+    }
+
     #[test]
     fn test_empty_chain_is_passthrough() {
         let chain = InterceptorChain::default();

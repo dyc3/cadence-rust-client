@@ -456,3 +456,95 @@ impl<'de> Deserializer<'de> for &mut RawAwareDeserializer<'_, 'de> {
         (&mut *self.inner).deserialize_enum(name, variants, visitor)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+
+    #[test]
+    fn test_write_value_escapes_html_and_control_chars_directly() {
+        // Direct pin of `GoCompatFormatter`, bypassing `JsonDataConverter`
+        // entirely — no trailing newline, no data-converter framing.
+        let mut buf = Vec::new();
+        write_value(&mut buf, &"<a>&\u{2028}\u{2029}\u{8}\u{c}").unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "\"\\u003ca\\u003e\\u0026\\u2028\\u2029\\u0008\\u000c\""
+        );
+    }
+
+    #[derive(Serialize)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[derive(Serialize)]
+    enum Tagged {
+        Wrap(i32),
+    }
+
+    #[test]
+    fn test_extract_raw_bytes_returns_bytes_for_byte_string_shape() {
+        let bytes = serde_bytes::Bytes::new(&[1, 2, 3]);
+        assert_eq!(extract_raw_bytes(&bytes), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn test_extract_raw_bytes_returns_none_for_struct_shape() {
+        let value = Point { x: 1, y: 2 };
+        assert_eq!(extract_raw_bytes(&value), None);
+    }
+
+    #[test]
+    fn test_extract_raw_bytes_returns_none_for_enum_shape() {
+        let value = Tagged::Wrap(5);
+        assert_eq!(extract_raw_bytes(&value), None);
+    }
+
+    #[test]
+    fn test_extract_raw_bytes_returns_none_for_seq_shape() {
+        // A plain `Vec<u8>` serializes as a JSON array of numbers (`serialize_seq`),
+        // not a byte string — the parity boundary documented on `extract_raw_bytes`.
+        let value: Vec<u8> = vec![1, 2, 3];
+        assert_eq!(extract_raw_bytes(&value), None);
+    }
+
+    #[test]
+    fn test_raw_aware_deserializer_forwards_map_to_inner_json() {
+        let data = br#"{"a":1,"b":2}"#;
+        let mut json = serde_json::Deserializer::from_slice(data);
+        let mut raw_aware = RawAwareDeserializer::new(&mut json, data);
+        let map: BTreeMap<String, i32> = Deserialize::deserialize(&mut raw_aware).unwrap();
+
+        let mut expected = BTreeMap::new();
+        expected.insert("a".to_string(), 1);
+        expected.insert("b".to_string(), 2);
+        assert_eq!(map, expected);
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    enum Shape {
+        Circle(f64),
+        Square { side: f64 },
+    }
+
+    #[test]
+    fn test_raw_aware_deserializer_forwards_enum_to_inner_json() {
+        let data = br#"{"Circle":2.5}"#;
+        let mut json = serde_json::Deserializer::from_slice(data);
+        let mut raw_aware = RawAwareDeserializer::new(&mut json, data);
+        let shape: Shape = Deserialize::deserialize(&mut raw_aware).unwrap();
+        assert_eq!(shape, Shape::Circle(2.5));
+
+        let data = br#"{"Square":{"side":3.0}}"#;
+        let mut json = serde_json::Deserializer::from_slice(data);
+        let mut raw_aware = RawAwareDeserializer::new(&mut json, data);
+        let shape: Shape = Deserialize::deserialize(&mut raw_aware).unwrap();
+        assert_eq!(shape, Shape::Square { side: 3.0 });
+    }
+}
